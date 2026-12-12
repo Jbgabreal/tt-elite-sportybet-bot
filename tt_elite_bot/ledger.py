@@ -133,6 +133,30 @@ class Ledger:
                     loss_ngn REAL NOT NULL DEFAULT 0,
                     stake_ngn REAL NOT NULL DEFAULT 0
                 );
+
+                CREATE TABLE IF NOT EXISTS dashboard_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS activity_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    level TEXT NOT NULL DEFAULT 'info',
+                    category TEXT NOT NULL DEFAULT 'general',
+                    message TEXT NOT NULL,
+                    payload_json TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS scan_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    booking_codes_json TEXT,
+                    tickets_json TEXT,
+                    watch_json TEXT
+                );
                 """
             )
 
@@ -508,3 +532,217 @@ class Ledger:
         if not flags:
             return 0.0
         return max(f.weight for f in flags)
+
+    # --- dashboard settings ---
+
+    def get_dashboard_setting(
+        self, key: str, default: Optional[str] = None
+    ) -> Optional[str]:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT value FROM dashboard_settings WHERE key = ?", (key,)
+            ).fetchone()
+            return row["value"] if row else default
+
+    def set_dashboard_setting(self, key: str, value: str) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                "INSERT INTO dashboard_settings(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+
+    def get_all_dashboard_settings(self) -> dict[str, str]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT key, value FROM dashboard_settings"
+            ).fetchall()
+            return {r["key"]: r["value"] for r in rows}
+
+    # --- activity / scan history ---
+
+    def log_activity(
+        self,
+        message: str,
+        *,
+        level: str = "info",
+        category: str = "general",
+        payload: Optional[dict[str, Any]] = None,
+    ) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO activity_log(created_at, level, category, message, payload_json)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    _utc_now(),
+                    level,
+                    category,
+                    message,
+                    json.dumps(payload) if payload is not None else None,
+                ),
+            )
+
+    def list_activity(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, created_at, level, category, message, payload_json
+                FROM activity_log
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                out.append(
+                    {
+                        "id": r["id"],
+                        "created_at": r["created_at"],
+                        "level": r["level"],
+                        "category": r["category"],
+                        "message": r["message"],
+                        "payload": json.loads(r["payload_json"])
+                        if r["payload_json"]
+                        else None,
+                    }
+                )
+            return out
+
+    def record_scan(
+        self,
+        *,
+        status: str,
+        reason: str,
+        booking_codes: Optional[list[str]] = None,
+        tickets: Optional[list[dict[str, Any]]] = None,
+        watch: Optional[list[dict[str, Any]]] = None,
+    ) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO scan_history(
+                    created_at, status, reason, booking_codes_json, tickets_json, watch_json
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    _utc_now(),
+                    status,
+                    reason,
+                    json.dumps(booking_codes or []),
+                    json.dumps(tickets or []),
+                    json.dumps(watch or []),
+                ),
+            )
+
+    def list_scans(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, created_at, status, reason, booking_codes_json,
+                       tickets_json, watch_json
+                FROM scan_history
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                out.append(
+                    {
+                        "id": r["id"],
+                        "created_at": r["created_at"],
+                        "status": r["status"],
+                        "reason": r["reason"],
+                        "booking_codes": json.loads(r["booking_codes_json"] or "[]"),
+                        "tickets": json.loads(r["tickets_json"] or "[]"),
+                        "watch": json.loads(r["watch_json"] or "[]"),
+                    }
+                )
+            return out
+
+    def list_tickets(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT ticket_id, booking_code, total_odds, stake_ngn, result,
+                       status, placed_at, settled_at, legs_json, session_date
+                FROM tickets
+                ORDER BY placed_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                out.append(
+                    {
+                        "ticket_id": r["ticket_id"],
+                        "booking_code": r["booking_code"],
+                        "total_odds": r["total_odds"],
+                        "stake_ngn": r["stake_ngn"],
+                        "result": r["result"],
+                        "status": r["status"],
+                        "placed_at": r["placed_at"],
+                        "settled_at": r["settled_at"],
+                        "legs": json.loads(r["legs_json"] or "[]"),
+                        "session_date": r["session_date"],
+                    }
+                )
+            return out
+
+    def list_scorelines(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT match_id, player_a, player_b, winner, score_a, score_b,
+                       session_date, settled_at
+                FROM leg_scorelines
+                ORDER BY settled_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def pnl_summary(self) -> dict[str, Any]:
+        """Aggregate P&L from settled tickets (wins credit stake*(odds-1))."""
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT result, stake_ngn, total_odds, status
+                FROM tickets
+                """
+            ).fetchall()
+        open_count = 0
+        wins = 0
+        losses = 0
+        voids = 0
+        staked = 0.0
+        pnl = 0.0
+        for r in rows:
+            stake = float(r["stake_ngn"])
+            odds = float(r["total_odds"])
+            if r["status"] == "open" or r["result"] is None:
+                open_count += 1
+                continue
+            staked += stake
+            if r["result"] == "win":
+                wins += 1
+                pnl += stake * (odds - 1.0)
+            elif r["result"] == "loss":
+                losses += 1
+                pnl -= stake
+            else:
+                voids += 1
+        return {
+            "open_tickets": open_count,
+            "wins": wins,
+            "losses": losses,
+            "voids": voids,
+            "staked_ngn": round(staked, 2),
+            "pnl_ngn": round(pnl, 2),
+        }

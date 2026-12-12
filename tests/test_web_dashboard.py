@@ -1,0 +1,255 @@
+"""FastAPI dashboard routes, settings safety, and secret leakage guards."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from tt_elite_bot.config import load_settings
+from tt_elite_bot.ledger import Ledger
+from tt_elite_bot.strategy import AccaTicket, CleanLeg, MatchCandidate, evaluate_window
+from tt_elite_bot.web.app import create_app
+from tt_elite_bot.web.schemas import LIVE_CONFIRM_PHRASE
+from tt_elite_bot.web.service import DashboardService
+from tests.conftest import make_match
+
+
+@pytest.fixture
+def web_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("SQLITE_PATH", str(tmp_path / "dash.db"))
+    monkeypatch.setenv("USER_DATA_DIR", str(tmp_path / "profile"))
+    monkeypatch.setenv("ARTIFACTS_DIR", str(tmp_path / "artifacts"))
+    monkeypatch.setenv("MODE", "dry_run")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "SECRET-TOKEN-DO-NOT-LEAK-123")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "999001")
+    settings = load_settings(
+        sqlite_path=tmp_path / "dash.db",
+        user_data_dir=tmp_path / "profile",
+        artifacts_dir=tmp_path / "artifacts",
+        telegram_bot_token="SECRET-TOKEN-DO-NOT-LEAK-123",
+        telegram_chat_id="999001",
+        mode="dry_run",
+    )
+    service = DashboardService(settings)
+    app = create_app(settings, service=service)
+    client = TestClient(app)
+    return client, service, settings
+
+
+def test_index_serves_dashboard(web_env) -> None:
+    client, _, _ = web_env
+    res = client.get("/")
+    assert res.status_code == 200
+    assert "TT Elite" in res.text
+    assert "Open SportyBet Login" in res.text
+    assert "Scan Now" in res.text
+
+
+def test_status_never_leaks_telegram_token(web_env) -> None:
+    client, _, settings = web_env
+    res = client.get("/api/status")
+    assert res.status_code == 200
+    body = res.text
+    assert settings.telegram_bot_token not in body
+    assert "SECRET-TOKEN" not in body
+    data = res.json()
+    assert data["telegram"]["configured"] is True
+    assert "token" not in data["telegram"]
+    assert data["settings"]["execution_mode"] == "dry_run"
+    assert data["settings"]["live_confirmed"] is False
+
+
+def test_dry_run_is_default_and_live_requires_dual_confirm(web_env) -> None:
+    client, service, _ = web_env
+    settings = client.get("/api/settings").json()
+    assert settings["execution_mode"] == "dry_run"
+
+    # Missing checkbox + phrase
+    bad = client.put(
+        "/api/settings",
+        json={"execution_mode": "live", "live_confirm_phrase": "nope", "live_confirm_checkbox": False},
+    )
+    assert bad.status_code == 400
+    assert client.get("/api/settings").json()["execution_mode"] == "dry_run"
+
+    # Phrase only
+    bad2 = client.put(
+        "/api/settings",
+        json={
+            "execution_mode": "live",
+            "live_confirm_phrase": LIVE_CONFIRM_PHRASE,
+            "live_confirm_checkbox": False,
+        },
+    )
+    assert bad2.status_code == 400
+
+    ok = client.put(
+        "/api/settings",
+        json={
+            "execution_mode": "live",
+            "live_confirm_phrase": LIVE_CONFIRM_PHRASE,
+            "live_confirm_checkbox": True,
+        },
+    )
+    assert ok.status_code == 200
+    assert ok.json()["execution_mode"] == "live"
+    assert ok.json()["live_confirmed"] is True
+
+    # Persisted in SQLite
+    raw = service.ledger.get_dashboard_setting("execution_mode")
+    assert raw == "live"
+
+    # Switch back without confirmation
+    back = client.put("/api/settings", json={"execution_mode": "dry_run"})
+    assert back.status_code == 200
+    assert back.json()["execution_mode"] == "dry_run"
+    assert back.json()["live_confirmed"] is False
+
+
+def test_settings_persistence_strategy_knobs(web_env) -> None:
+    client, service, _ = web_env
+    res = client.put(
+        "/api/settings",
+        json={
+            "auto_scan_enabled": True,
+            "auto_scan_interval_minutes": 45,
+            "strategy": {
+                "stake_pct": 0.12,
+                "banned_short_odds": 1.35,
+                "min_leg_odds": 1.45,
+                "max_leg_odds": 2.15,
+                "min_acca_odds": 3.0,
+                "preferred_acca_odds": 4.0,
+                "prefer_two_folds": True,
+                "max_acca_legs": 3,
+                "h2h_min_meetings": 5,
+                "h2h_strong_win_rate": 0.65,
+                "chase_same_day_streaks": False,
+                "max_consecutive_losses": 5,
+            },
+        },
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["auto_scan_enabled"] is True
+    assert data["auto_scan_interval_minutes"] == 45
+    assert data["strategy"]["stake_pct"] == 0.12
+    assert data["strategy"]["h2h_min_meetings"] == 5
+    assert service.ledger.get_dashboard_setting("auto_scan_enabled") == "1"
+
+
+def test_kill_switch_blocks_placement(web_env) -> None:
+    client, service, settings = web_env
+    service.ledger.activate_kill_switch("5 consecutive losses")
+    service.ledger.set_consecutive_losses(5)
+
+    ticket = AccaTicket(
+        legs=[
+            CleanLeg(
+                match=MatchCandidate("m1", "A", "B", "A", 1.80, "12:00"),
+                reason="ok",
+            ),
+            CleanLeg(
+                match=MatchCandidate("m2", "C", "D", "C", 1.85, "12:30"),
+                reason="ok",
+            ),
+        ],
+        total_odds=3.33,
+        stake_share=1.0,
+        label="acca-1",
+    )
+    service.set_pending_ticket_for_tests("acca-test", ticket, 1000.0)
+    service._balance_ngn = 20_000.0
+
+    res = client.post(
+        "/api/accas/acca-test/place",
+        json={"confirmed": True},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ok"] is False
+    assert body["blocked_by_kill_switch"] is True
+
+    reset = client.post("/api/kill-switch/reset")
+    assert reset.status_code == 200
+    assert not service.ledger.is_kill_switch_active()
+    assert service.ledger.get_consecutive_losses() == 0
+
+
+def test_place_requires_confirmation(web_env) -> None:
+    client, service, _ = web_env
+    ticket = AccaTicket(
+        legs=[
+            CleanLeg(match=MatchCandidate("m1", "A", "B", "A", 1.80), reason="ok"),
+            CleanLeg(match=MatchCandidate("m2", "C", "D", "C", 1.90), reason="ok"),
+        ],
+        total_odds=3.42,
+        stake_share=1.0,
+        label="acca-1",
+    )
+    service.set_pending_ticket_for_tests("x", ticket, 500.0)
+    res = client.post("/api/accas/x/place", json={"confirmed": False})
+    assert res.status_code == 200
+    assert res.json()["ok"] is False
+    assert "Confirmation required" in res.json()["message"]
+
+
+def test_history_and_activity_endpoints(web_env) -> None:
+    client, service, _ = web_env
+    service.ledger.record_open_ticket(
+        "t1",
+        booking_code="ABC123",
+        total_odds=3.5,
+        stake_ngn=1000,
+        legs=[{"match_id": "m1", "selection": "A", "odds": 1.8}],
+    )
+    service.ledger.log_activity("hello dashboard", category="test")
+    hist = client.get("/api/history").json()
+    assert hist["tickets"][0]["booking_code"] == "ABC123"
+    assert "pnl" in hist
+    act = client.get("/api/activity").json()
+    assert any("hello dashboard" in i["message"] for i in act["items"])
+
+
+def test_telegram_test_does_not_echo_token(web_env, monkeypatch) -> None:
+    client, _, settings = web_env
+
+    class FakeNotifier:
+        def __init__(self, *a, **k):
+            self.configured = True
+
+        def send(self, text, *, silent=False):
+            assert settings.telegram_bot_token not in text
+            return True
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr("tt_elite_bot.web.service.TelegramNotifier", FakeNotifier)
+    res = client.post("/api/telegram/test")
+    assert res.status_code == 200
+    assert settings.telegram_bot_token not in res.text
+    assert res.json()["ok"] is True
+
+
+def test_cli_web_flags_present() -> None:
+    from tt_elite_bot.cli import build_parser
+
+    flags = {a.option_strings[0] for a in build_parser()._actions if a.option_strings}
+    for needed in {"--web", "--host", "--port", "--no-browser"}:
+        assert needed in flags
+
+
+def test_scan_result_injection_roundtrip(web_env) -> None:
+    _, service, settings = web_env
+    cands = [
+        make_match("A1", "B1", "A1", 1.80, mid="m1"),
+        make_match("A2", "B2", "A2", 1.90, mid="m2"),
+    ]
+    result = evaluate_window(cands, settings)
+    assert result.status == "QUALIFY"
+    out = service.inject_scan_result_for_tests(result, balance_ngn=10_000)
+    assert out.accas
+    assert out.accas[0].stake_ngn == 1000.0  # 10% of 10k

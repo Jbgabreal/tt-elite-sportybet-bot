@@ -1,0 +1,410 @@
+(() => {
+  const $ = (id) => document.getElementById(id);
+
+  let pendingPlaceId = null;
+  let pollTimer = null;
+  let statusTimer = null;
+
+  function toast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.add("on");
+    setTimeout(() => el.classList.remove("on"), 3200);
+  }
+
+  function naira(v) {
+    if (v === null || v === undefined || Number.isNaN(v)) return "—";
+    return `₦${Number(v).toLocaleString("en-NG", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  }
+
+  function badgeForSession(status) {
+    if (status === "Signed In") return "ok";
+    if (status === "Signed Out") return "danger";
+    return "muted";
+  }
+
+  async function api(path, opts = {}) {
+    const res = await fetch(path, {
+      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+      ...opts,
+    });
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = { detail: text }; }
+    if (!res.ok) {
+      const detail = (data && (data.detail || data.message)) || res.statusText;
+      throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    }
+    return data;
+  }
+
+  function renderAccas(accas) {
+    const root = $("acca-list");
+    if (!accas || !accas.length) {
+      root.innerHTML = `<div class="empty">No qualifying accas yet. Run Scan Now.</div>`;
+      return;
+    }
+    root.innerHTML = accas.map((a) => {
+      const code = a.booking_code || "————";
+      const legs = a.legs.map((leg) => `
+        <li>
+          <div>
+            <strong>${escapeHtml(leg.selection)}</strong>
+            <div class="meta">${escapeHtml(leg.player_a)} vs ${escapeHtml(leg.player_b)} · ${escapeHtml(leg.start_time || "TBD")}</div>
+          </div>
+          <div class="meta">@ ${Number(leg.odds).toFixed(2)}</div>
+          <div class="note">${escapeHtml(leg.h2h_note || "")}${leg.form_note ? " · " + escapeHtml(leg.form_note) : ""}</div>
+        </li>
+      `).join("");
+      return `
+        <article class="acca-card" data-id="${escapeHtml(a.id)}">
+          <div class="acca-head">
+            <div>
+              <div class="code">${escapeHtml(code)}</div>
+              <div class="meta">${escapeHtml(a.label)} · odds ${Number(a.total_odds).toFixed(2)} · stake ${naira(a.stake_ngn)}</div>
+            </div>
+            <div class="actions">
+              <button class="secondary btn-copy" type="button" data-code="${escapeHtml(code)}">Copy</button>
+              <button class="primary btn-place" type="button" data-id="${escapeHtml(a.id)}">Place Bet</button>
+            </div>
+          </div>
+          <ul class="legs">${legs}</ul>
+        </article>
+      `;
+    }).join("");
+
+    root.querySelectorAll(".btn-copy").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const code = btn.getAttribute("data-code") || "";
+        try {
+          await navigator.clipboard.writeText(code);
+          toast(`Copied ${code}`);
+        } catch {
+          toast("Copy failed");
+        }
+      });
+    });
+    root.querySelectorAll(".btn-place").forEach((btn) => {
+      btn.addEventListener("click", () => openPlaceModal(btn.getAttribute("data-id"), accas));
+    });
+  }
+
+  function renderWatch(items) {
+    const root = $("watch-list");
+    if (!items || !items.length) {
+      root.innerHTML = `<div class="empty">Watch list empty.</div>`;
+      return;
+    }
+    root.innerHTML = items.map((w) => `
+      <div class="watch-card">
+        <strong>${escapeHtml(w.selection)}</strong>
+        <div class="meta">${escapeHtml(w.player_a)} vs ${escapeHtml(w.player_b)} @ ${Number(w.odds).toFixed(2)}</div>
+        <div class="hint">${escapeHtml(w.reason)}</div>
+      </div>
+    `).join("");
+  }
+
+  function openPlaceModal(id, accas) {
+    const acca = (accas || []).find((a) => a.id === id);
+    if (!acca) return;
+    pendingPlaceId = id;
+    const mode = $("execution-mode").value;
+    $("place-mode-note").textContent = mode === "live"
+      ? "LIVE AUTO-PLACE is enabled — confirming will attempt a real-money placement through Playwright (5R + odds guards still apply)."
+      : "Dry-Run mode — confirming captures a booking code only (zero money placed).";
+    $("place-summary").innerHTML = `
+      <div class="stat-row" style="grid-template-columns:1fr 1fr">
+        <div class="stat"><span class="label">Odds</span><span class="value">${Number(acca.total_odds).toFixed(2)}</span></div>
+        <div class="stat"><span class="label">Stake</span><span class="value">${naira(acca.stake_ngn)}</span></div>
+      </div>
+      <ul class="legs">${acca.legs.map((leg) => `
+        <li>
+          <div><strong>${escapeHtml(leg.selection)}</strong><div class="meta">${escapeHtml(leg.player_a)} vs ${escapeHtml(leg.player_b)}</div></div>
+          <div>@ ${Number(leg.odds).toFixed(2)}</div>
+        </li>`).join("")}</ul>
+    `;
+    $("place-modal").classList.add("on");
+  }
+
+  function closePlaceModal() {
+    pendingPlaceId = null;
+    $("place-modal").classList.remove("on");
+  }
+
+  function escapeHtml(s) {
+    return String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function applySettings(settings) {
+    $("auto-scan").checked = !!settings.auto_scan_enabled;
+    $("auto-interval").value = settings.auto_scan_interval_minutes;
+    $("execution-mode").value = settings.execution_mode;
+    $("live-confirm-box").classList.toggle("on", settings.execution_mode === "live" && !settings.live_confirmed);
+    $("stake-pct").value = settings.strategy.stake_pct;
+    $("prefer-two-folds").checked = !!settings.strategy.prefer_two_folds;
+    $("chase-streaks").checked = !!settings.strategy.chase_same_day_streaks;
+  }
+
+  function renderStatus(status) {
+    const sess = status.session;
+    $("session-status").innerHTML = `<span class="badge ${badgeForSession(sess.status)}">${escapeHtml(sess.status)}</span>`;
+    $("session-balance").textContent = naira(sess.balance_ngn ?? status.balance_ngn);
+    $("session-stake").textContent = naira(sess.next_stake_ngn ?? status.next_stake_ngn);
+    $("session-detail").textContent = sess.detail || "";
+
+    const ks = status.kill_switch;
+    $("streak-label").textContent = `Streak ${ks.streak} / ${ks.max_streak}${ks.active ? " — ACTIVE" : ""}`;
+    $("streak-label").style.color = ks.active ? "var(--danger)" : "var(--muted)";
+
+    $("telegram-status").textContent = status.telegram.configured
+      ? "Telegram: configured (token never shown)"
+      : "Telegram: not configured — set TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID in .env";
+
+    applySettings(status.settings);
+
+    const scan = status.scan;
+    $("scan-badge").textContent = scan.phase || "idle";
+    $("scan-badge").className = `badge ${scan.running ? "warn" : "muted"}`;
+    $("scan-message").textContent = scan.message || "Ready";
+    $("scan-spinner").classList.toggle("on", !!scan.running);
+    $("btn-scan").disabled = !!scan.running;
+
+    if (status.auto_scan_next_at && status.settings.auto_scan_enabled) {
+      const next = new Date(status.auto_scan_next_at);
+      const secs = Math.max(0, Math.round((next - Date.now()) / 1000));
+      const m = Math.floor(secs / 60);
+      const s = secs % 60;
+      $("auto-countdown").textContent = `Next run in ${m}m ${String(s).padStart(2, "0")}s`;
+    } else {
+      $("auto-countdown").textContent = status.settings.auto_scan_enabled ? "Scheduling…" : "Auto-scan off";
+    }
+
+    if (scan.pass_reason) {
+      $("pass-box").textContent = `PASS window: ${scan.pass_reason}`;
+    }
+  }
+
+  function renderHistory(hist) {
+    const pnl = hist.pnl || {};
+    $("pnl-row").innerHTML = `
+      <span class="badge muted">Open ${pnl.open_tickets ?? 0}</span>
+      <span class="badge ok">W ${pnl.wins ?? 0}</span>
+      <span class="badge danger">L ${pnl.losses ?? 0}</span>
+      <span class="badge muted">Void ${pnl.voids ?? 0}</span>
+      <span class="badge muted">Staked ${naira(pnl.staked_ngn)}</span>
+      <span class="badge ${(pnl.pnl_ngn || 0) >= 0 ? "ok" : "danger"}">P&amp;L ${naira(pnl.pnl_ngn)}</span>
+    `;
+    const root = $("ticket-list");
+    if (!hist.tickets || !hist.tickets.length) {
+      root.innerHTML = `<div class="empty">No tickets yet.</div>`;
+    } else {
+      root.innerHTML = hist.tickets.slice(0, 12).map((t) => {
+        const legs = (t.legs || []).map((leg) => {
+          const score = hist.scorelines.find((s) => s.match_id === leg.match_id);
+          let scoreNote = "";
+          if (score) {
+            const sweep = (score.score_a === 0 && score.score_b === 3) || (score.score_a === 3 && score.score_b === 0);
+            const five = (score.score_a === 2 && score.score_b === 3) || (score.score_a === 3 && score.score_b === 2);
+            scoreNote = ` · ${score.score_a}-${score.score_b}${sweep ? " (0–3 sweep)" : ""}${five ? " (2–3 five-setter)" : ""}`;
+          }
+          return `<div class="meta">${escapeHtml(leg.selection || "")} @ ${Number(leg.odds || 0).toFixed(2)}${escapeHtml(scoreNote)}</div>`;
+        }).join("");
+        return `
+          <div class="ticket-card">
+            <div class="acca-head">
+              <div>
+                <div class="code">${escapeHtml(t.booking_code || "————")}</div>
+                <div class="meta">${escapeHtml(t.status)} · ${escapeHtml(t.result || "open")} · ${naira(t.stake_ngn)} @ ${Number(t.total_odds).toFixed(2)}</div>
+              </div>
+              ${t.status === "open" ? `
+                <div class="actions">
+                  <button class="secondary btn-settle" data-id="${escapeHtml(t.ticket_id)}" data-result="win" type="button">Win</button>
+                  <button class="danger btn-settle" data-id="${escapeHtml(t.ticket_id)}" data-result="loss" type="button">Loss</button>
+                  <button class="secondary btn-settle" data-id="${escapeHtml(t.ticket_id)}" data-result="void" type="button">Void</button>
+                </div>` : ""}
+            </div>
+            ${legs}
+          </div>
+        `;
+      }).join("");
+      root.querySelectorAll(".btn-settle").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            const out = await api(`/api/tickets/${btn.getAttribute("data-id")}/settle`, {
+              method: "POST",
+              body: JSON.stringify({ result: btn.getAttribute("data-result") }),
+            });
+            toast(out.message);
+            await refreshAll();
+          } catch (err) {
+            toast(err.message);
+          }
+        });
+      });
+    }
+  }
+
+  function renderActivity(items) {
+    const root = $("activity-log");
+    if (!items || !items.length) {
+      root.innerHTML = `<div class="row">No activity yet.</div>`;
+      return;
+    }
+    root.innerHTML = items.slice(0, 80).map((it) => {
+      const cls = it.level === "error" ? "error" : it.level === "warning" ? "warn" : "";
+      return `<div class="row ${cls}">[${escapeHtml((it.created_at || "").slice(11, 19))}] ${escapeHtml(it.category)} · ${escapeHtml(it.message)}</div>`;
+    }).join("");
+  }
+
+  async function refreshScanResult() {
+    const result = await api("/api/scan/result");
+    renderAccas(result.accas || []);
+    renderWatch(result.watch_list || []);
+    if (result.status === "PASS") {
+      $("pass-box").textContent = `PASS window: ${result.reason}`;
+    } else if (result.status === "QUALIFY") {
+      $("pass-box").textContent = result.reason;
+    }
+  }
+
+  async function refreshAll() {
+    const [status, history, activity] = await Promise.all([
+      api("/api/status"),
+      api("/api/history"),
+      api("/api/activity"),
+    ]);
+    renderStatus(status);
+    renderHistory(history);
+    renderActivity(activity.items || []);
+    await refreshScanResult();
+  }
+
+  async function pollScanWhileRunning() {
+    const scan = await api("/api/scan/status");
+    $("scan-badge").textContent = scan.phase || "idle";
+    $("scan-message").textContent = scan.message || "";
+    $("scan-spinner").classList.toggle("on", !!scan.running);
+    $("btn-scan").disabled = !!scan.running;
+    if (!scan.running) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+      await refreshAll();
+      toast(`Scan ${scan.last_status || "done"}`);
+    }
+  }
+
+  $("execution-mode").addEventListener("change", () => {
+    const live = $("execution-mode").value === "live";
+    $("live-confirm-box").classList.toggle("on", live);
+  });
+
+  $("btn-login").addEventListener("click", async () => {
+    try {
+      const out = await api("/api/login", { method: "POST", body: "{}" });
+      toast(out.message);
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  $("btn-refresh").addEventListener("click", async () => {
+    try {
+      await api("/api/refresh", { method: "POST", body: "{}" });
+      await refreshAll();
+      toast("Balance refreshed");
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  $("btn-scan").addEventListener("click", async () => {
+    try {
+      await api("/api/scan", { method: "POST", body: "{}" });
+      if (!pollTimer) pollTimer = setInterval(pollScanWhileRunning, 1000);
+      toast("Scan started");
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  $("btn-save-settings").addEventListener("click", async () => {
+    const mode = $("execution-mode").value;
+    const body = {
+      auto_scan_enabled: $("auto-scan").checked,
+      auto_scan_interval_minutes: Number($("auto-interval").value || 30),
+      execution_mode: mode,
+      strategy: {
+        stake_pct: Number($("stake-pct").value || 0.1),
+        banned_short_odds: 1.35,
+        min_leg_odds: 1.45,
+        max_leg_odds: 2.15,
+        min_acca_odds: 3.0,
+        preferred_acca_odds: 4.0,
+        prefer_two_folds: $("prefer-two-folds").checked,
+        max_acca_legs: 3,
+        h2h_min_meetings: 4,
+        h2h_strong_win_rate: 0.65,
+        chase_same_day_streaks: $("chase-streaks").checked,
+        max_consecutive_losses: 5,
+      },
+    };
+    if (mode === "live") {
+      body.live_confirm_phrase = $("live-phrase").value;
+      body.live_confirm_checkbox = $("live-checkbox").checked;
+    }
+    try {
+      await api("/api/settings", { method: "PUT", body: JSON.stringify(body) });
+      $("live-phrase").value = "";
+      $("live-checkbox").checked = false;
+      await refreshAll();
+      toast("Settings saved");
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  $("btn-reset-streak").addEventListener("click", async () => {
+    try {
+      const out = await api("/api/kill-switch/reset", { method: "POST", body: "{}" });
+      toast(out.message);
+      await refreshAll();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  $("btn-telegram").addEventListener("click", async () => {
+    try {
+      const out = await api("/api/telegram/test", { method: "POST", body: "{}" });
+      toast(out.message);
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  $("btn-place-cancel").addEventListener("click", closePlaceModal);
+  $("btn-place-confirm").addEventListener("click", async () => {
+    if (!pendingPlaceId) return;
+    try {
+      const out = await api(`/api/accas/${pendingPlaceId}/place`, {
+        method: "POST",
+        body: JSON.stringify({ confirmed: true }),
+      });
+      toast(out.message);
+      closePlaceModal();
+      await refreshAll();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  refreshAll().catch((err) => toast(err.message));
+  statusTimer = setInterval(() => {
+    api("/api/status").then(renderStatus).catch(() => {});
+    api("/api/activity").then((a) => renderActivity(a.items || [])).catch(() => {});
+  }, 5000);
+})();

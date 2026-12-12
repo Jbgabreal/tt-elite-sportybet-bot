@@ -1,0 +1,969 @@
+"""Dashboard orchestration: settings, scan/login workers, safe status payloads."""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Optional
+
+from tt_elite_bot.config import ExecutionMode, Settings, load_settings
+from tt_elite_bot.guardrails import Guardrails
+from tt_elite_bot.h2h import H2HClient
+from tt_elite_bot.ledger import Ledger
+from tt_elite_bot.notifier import TelegramNotifier
+from tt_elite_bot.sportybet_driver import SessionWallError, SportyBetDriver
+from tt_elite_bot.strategy import (
+    AccaTicket,
+    CleanLeg,
+    MatchCandidate,
+    StrategyResult,
+    evaluate_window,
+)
+from tt_elite_bot.web.schemas import (
+    LIVE_CONFIRM_PHRASE,
+    AccaOut,
+    ActivityOut,
+    DashboardSettingsOut,
+    DashboardSettingsUpdate,
+    HistoryOut,
+    KillSwitchOut,
+    LegOut,
+    MessageOut,
+    PlaceBetRequest,
+    PlaceBetResponse,
+    ScanResultOut,
+    ScanStatusOut,
+    SessionStatusOut,
+    StatusOut,
+    StrategySettingsOut,
+    TelegramStatusOut,
+    WatchOut,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _iso(dt: Optional[datetime]) -> Optional[str]:
+    return dt.isoformat() if dt else None
+
+
+class DashboardService:
+    """Process-local state for the FastAPI dashboard."""
+
+    def __init__(
+        self,
+        settings: Optional[Settings] = None,
+        *,
+        driver_factory: Optional[Callable[..., SportyBetDriver]] = None,
+        runner_scan: Optional[Callable[[], ScanResultOut]] = None,
+    ) -> None:
+        self.base_settings = settings or load_settings()
+        self.ledger = Ledger(self.base_settings.sqlite_path)
+        self._driver_factory = driver_factory or (
+            lambda s, headed=True: SportyBetDriver(s, headed=headed)
+        )
+        self._runner_scan = runner_scan
+
+        self._lock = threading.RLock()
+        self._scan_lock = threading.Lock()
+        self._login_lock = threading.Lock()
+
+        self._session = SessionStatusOut(status="Unknown", detail="Not checked yet")
+        self._balance_ngn: Optional[float] = None
+        self._scan = ScanStatusOut(running=False, phase="idle", message="Ready")
+        self._last_result = ScanResultOut(status="IDLE", reason="No scan yet")
+        self._pending_accas: dict[str, AccaTicket] = {}
+        self._pending_stakes: dict[str, float] = {}
+        self._confirm_live = False
+
+        self._auto_scan_enabled = False
+        self._auto_scan_interval = self.base_settings.interval_minutes
+        self._auto_scan_next_at: Optional[datetime] = None
+        self._auto_thread: Optional[threading.Thread] = None
+        self._auto_stop = threading.Event()
+
+        self._load_persisted_settings()
+        self.ledger.log_activity("Dashboard service started", category="system")
+
+    # ------------------------------------------------------------------ settings
+
+    def _strategy_from_settings(self, s: Settings) -> StrategySettingsOut:
+        return StrategySettingsOut(
+            stake_pct=s.stake_pct,
+            banned_short_odds=s.banned_short_odds,
+            min_leg_odds=s.min_leg_odds,
+            max_leg_odds=s.max_leg_odds,
+            min_acca_odds=s.min_acca_odds,
+            preferred_acca_odds=s.preferred_acca_odds,
+            prefer_two_folds=s.prefer_two_folds,
+            max_acca_legs=s.max_acca_legs,
+            h2h_min_meetings=s.h2h_min_meetings,
+            h2h_strong_win_rate=s.h2h_strong_win_rate,
+            chase_same_day_streaks=s.chase_same_day_streaks,
+            max_consecutive_losses=s.max_consecutive_losses,
+        )
+
+    def _apply_strategy_to_settings(
+        self, s: Settings, strat: StrategySettingsOut
+    ) -> Settings:
+        return s.model_copy(
+            update={
+                "stake_pct": strat.stake_pct,
+                "banned_short_odds": strat.banned_short_odds,
+                "min_leg_odds": strat.min_leg_odds,
+                "max_leg_odds": strat.max_leg_odds,
+                "min_acca_odds": strat.min_acca_odds,
+                "preferred_acca_odds": strat.preferred_acca_odds,
+                "prefer_two_folds": strat.prefer_two_folds,
+                "max_acca_legs": strat.max_acca_legs,
+                "h2h_min_meetings": strat.h2h_min_meetings,
+                "h2h_strong_win_rate": strat.h2h_strong_win_rate,
+                "chase_same_day_streaks": strat.chase_same_day_streaks,
+                "max_consecutive_losses": strat.max_consecutive_losses,
+                "mode": ExecutionMode.LIVE
+                if self._confirm_live and s.mode == ExecutionMode.LIVE
+                else (
+                    ExecutionMode.LIVE
+                    if self.ledger.get_dashboard_setting("execution_mode", "dry_run")
+                    == "live"
+                    else ExecutionMode.DRY_RUN
+                ),
+                "interval_minutes": self._auto_scan_interval,
+            }
+        )
+
+    def effective_settings(self) -> Settings:
+        with self._lock:
+            mode = self.ledger.get_dashboard_setting("execution_mode", "dry_run")
+            strat = self.get_settings().strategy
+            return self.base_settings.model_copy(
+                update={
+                    "mode": ExecutionMode.LIVE if mode == "live" else ExecutionMode.DRY_RUN,
+                    "stake_pct": strat.stake_pct,
+                    "banned_short_odds": strat.banned_short_odds,
+                    "min_leg_odds": strat.min_leg_odds,
+                    "max_leg_odds": strat.max_leg_odds,
+                    "min_acca_odds": strat.min_acca_odds,
+                    "preferred_acca_odds": strat.preferred_acca_odds,
+                    "prefer_two_folds": strat.prefer_two_folds,
+                    "max_acca_legs": strat.max_acca_legs,
+                    "h2h_min_meetings": strat.h2h_min_meetings,
+                    "h2h_strong_win_rate": strat.h2h_strong_win_rate,
+                    "chase_same_day_streaks": strat.chase_same_day_streaks,
+                    "max_consecutive_losses": strat.max_consecutive_losses,
+                    "interval_minutes": self._auto_scan_interval,
+                }
+            )
+
+    def _load_persisted_settings(self) -> None:
+        raw = self.ledger.get_all_dashboard_settings()
+        self._auto_scan_enabled = raw.get("auto_scan_enabled", "0") == "1"
+        try:
+            self._auto_scan_interval = int(
+                raw.get("auto_scan_interval_minutes", str(self.base_settings.interval_minutes))
+            )
+        except ValueError:
+            self._auto_scan_interval = self.base_settings.interval_minutes
+        self._confirm_live = raw.get("live_confirmed", "0") == "1"
+        if "strategy_json" in raw:
+            try:
+                data = json.loads(raw["strategy_json"])
+                # Merge into base_settings for defaults continuity
+                self.base_settings = self.base_settings.model_copy(update=data)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                logger.warning("Invalid persisted strategy_json; using defaults")
+
+    def get_settings(self) -> DashboardSettingsOut:
+        with self._lock:
+            mode = self.ledger.get_dashboard_setting("execution_mode", "dry_run") or "dry_run"
+            return DashboardSettingsOut(
+                auto_scan_enabled=self._auto_scan_enabled,
+                auto_scan_interval_minutes=self._auto_scan_interval,
+                execution_mode=mode if mode in {"dry_run", "live"} else "dry_run",
+                live_confirmed=self._confirm_live and mode == "live",
+                strategy=self._strategy_from_settings(self.base_settings),
+            )
+
+    def update_settings(self, patch: DashboardSettingsUpdate) -> DashboardSettingsOut:
+        with self._lock:
+            current = self.get_settings()
+
+            if patch.auto_scan_interval_minutes is not None:
+                self._auto_scan_interval = patch.auto_scan_interval_minutes
+                self.ledger.set_dashboard_setting(
+                    "auto_scan_interval_minutes", str(self._auto_scan_interval)
+                )
+
+            if patch.strategy is not None:
+                self.base_settings = self.base_settings.model_copy(
+                    update=patch.strategy.model_dump()
+                )
+                self.ledger.set_dashboard_setting(
+                    "strategy_json",
+                    json.dumps(patch.strategy.model_dump()),
+                )
+
+            if patch.execution_mode is not None:
+                mode = patch.execution_mode.strip().lower()
+                if mode not in {"dry_run", "live"}:
+                    raise ValueError("execution_mode must be dry_run or live")
+                if mode == "live":
+                    phrase_ok = (
+                        (patch.live_confirm_phrase or "").strip() == LIVE_CONFIRM_PHRASE
+                    )
+                    box_ok = bool(patch.live_confirm_checkbox)
+                    if not (phrase_ok and box_ok):
+                        raise PermissionError(
+                            "Switching to Live Auto-Place requires typing "
+                            f"'{LIVE_CONFIRM_PHRASE}' and checking the safety box"
+                        )
+                    self._confirm_live = True
+                    self.ledger.set_dashboard_setting("live_confirmed", "1")
+                    self.ledger.set_dashboard_setting("execution_mode", "live")
+                    self.ledger.log_activity(
+                        "Execution mode set to LIVE AUTO-PLACE (explicit confirmation)",
+                        level="warning",
+                        category="settings",
+                    )
+                else:
+                    self._confirm_live = False
+                    self.ledger.set_dashboard_setting("live_confirmed", "0")
+                    self.ledger.set_dashboard_setting("execution_mode", "dry_run")
+                    self.ledger.log_activity(
+                        "Execution mode set to Dry-Run / Booking Code Only",
+                        category="settings",
+                    )
+
+            if patch.auto_scan_enabled is not None:
+                self._auto_scan_enabled = patch.auto_scan_enabled
+                self.ledger.set_dashboard_setting(
+                    "auto_scan_enabled", "1" if self._auto_scan_enabled else "0"
+                )
+                if self._auto_scan_enabled:
+                    self._ensure_auto_scan_thread()
+                    self._schedule_next_auto_scan()
+                    self.ledger.log_activity(
+                        f"Auto-scan ON every {self._auto_scan_interval} min",
+                        category="settings",
+                    )
+                else:
+                    self._auto_scan_next_at = None
+                    self.ledger.log_activity("Auto-scan OFF", category="settings")
+
+            return self.get_settings()
+
+    # ------------------------------------------------------------------ status
+
+    def _next_stake(self, balance: Optional[float]) -> Optional[float]:
+        if balance is None:
+            return None
+        settings = self.effective_settings()
+        guards = Guardrails(settings, self.ledger)
+        plan = guards.size_stake(balance, share=1.0)
+        return plan.stake_ngn
+
+    def get_status(self) -> StatusOut:
+        with self._lock:
+            settings = self.get_settings()
+            ks_active = self.ledger.is_kill_switch_active()
+            streak = self.ledger.get_consecutive_losses()
+            telegram = TelegramNotifier(self.effective_settings())
+            configured = telegram.configured
+            telegram.close()
+            return StatusOut(
+                session=self._session,
+                kill_switch=KillSwitchOut(
+                    active=ks_active,
+                    streak=streak,
+                    max_streak=settings.strategy.max_consecutive_losses,
+                    reason=self.ledger.get_meta("kill_switch_reason") or "",
+                ),
+                telegram=TelegramStatusOut(configured=configured),
+                settings=settings,
+                scan=self._scan,
+                auto_scan_next_at=_iso(self._auto_scan_next_at),
+                balance_ngn=self._balance_ngn,
+                next_stake_ngn=self._next_stake(self._balance_ngn),
+            )
+
+    # ------------------------------------------------------------------ login / refresh
+
+    def open_login(self) -> MessageOut:
+        if not self._login_lock.acquire(blocking=False):
+            return MessageOut(ok=False, message="Login window already opening")
+
+        def _worker() -> None:
+            try:
+                settings = self.effective_settings()
+                settings = settings.model_copy(update={"headed": True})
+                self.ledger.log_activity(
+                    "Opening SportyBet headed login browser", category="session"
+                )
+                with self._driver_factory(settings, headed=True) as driver:
+                    driver.login_interactive()
+                    try:
+                        bal = driver.read_balance_and_bets()
+                        with self._lock:
+                            self._balance_ngn = bal.available_ngn
+                            self._session = SessionStatusOut(
+                                status="Signed In",
+                                balance_ngn=bal.available_ngn,
+                                next_stake_ngn=self._next_stake(bal.available_ngn),
+                                open_bets=bal.open_bets,
+                                detail="Session saved to persistent Chromium profile",
+                            )
+                    except SessionWallError as exc:
+                        with self._lock:
+                            self._session = SessionStatusOut(
+                                status="Signed Out"
+                                if exc.kind == "signed_out"
+                                else "Unknown",
+                                detail=str(exc),
+                            )
+                self.ledger.log_activity(
+                    "Login interactive finished", category="session"
+                )
+            except Exception as exc:
+                logger.exception("Login failed")
+                self.ledger.log_activity(
+                    f"Login failed: {exc}", level="error", category="session"
+                )
+                with self._lock:
+                    self._session = SessionStatusOut(
+                        status="Unknown", detail=f"Login error: {exc}"
+                    )
+            finally:
+                self._login_lock.release()
+
+        threading.Thread(target=_worker, name="sportybet-login", daemon=True).start()
+        return MessageOut(
+            ok=True,
+            message="Opening headed Chromium — sign in manually (OTP/captcha OK). "
+            "Never enter your SportyBet password in this dashboard.",
+        )
+
+    def refresh_balance(self) -> SessionStatusOut:
+        settings = self.effective_settings()
+        try:
+            with self._driver_factory(settings, headed=settings.headed) as driver:
+                wall = driver.detect_session_wall()
+                if wall:
+                    status = "Signed Out" if wall == "signed_out" else "Unknown"
+                    detail = f"Session wall: {wall}"
+                    sess = SessionStatusOut(status=status, detail=detail)
+                    with self._lock:
+                        self._session = sess
+                        self._balance_ngn = None
+                    self.ledger.log_activity(detail, level="warning", category="session")
+                    return sess
+
+                bal = driver.read_balance_and_bets()
+                sess = SessionStatusOut(
+                    status="Signed In",
+                    balance_ngn=bal.available_ngn,
+                    next_stake_ngn=self._next_stake(bal.available_ngn),
+                    open_bets=bal.open_bets,
+                    detail="Balance refreshed",
+                )
+                with self._lock:
+                    self._session = sess
+                    self._balance_ngn = bal.available_ngn
+                self.ledger.log_activity(
+                    f"Balance refreshed: ₦{bal.available_ngn:,.2f}",
+                    category="session",
+                )
+                return sess
+        except SessionWallError as exc:
+            sess = SessionStatusOut(
+                status="Signed Out" if exc.kind == "signed_out" else "Unknown",
+                detail=str(exc),
+            )
+            with self._lock:
+                self._session = sess
+                self._balance_ngn = None
+            self.ledger.log_activity(str(exc), level="warning", category="session")
+            return sess
+        except Exception as exc:
+            logger.exception("Refresh failed")
+            sess = SessionStatusOut(status="Unknown", detail=f"Refresh error: {exc}")
+            with self._lock:
+                self._session = sess
+            self.ledger.log_activity(
+                f"Refresh failed: {exc}", level="error", category="session"
+            )
+            return sess
+
+    # ------------------------------------------------------------------ scan
+
+    def get_scan_status(self) -> ScanStatusOut:
+        with self._lock:
+            return self._scan.model_copy()
+
+    def get_scan_result(self) -> ScanResultOut:
+        with self._lock:
+            return self._last_result.model_copy(deep=True)
+
+    def _set_scan(self, **kwargs: Any) -> None:
+        with self._lock:
+            self._scan = self._scan.model_copy(update=kwargs)
+
+    def _serialize_leg(self, leg: CleanLeg) -> LegOut:
+        return LegOut(
+            match_id=leg.match_id,
+            player_a=leg.match.player_a,
+            player_b=leg.match.player_b,
+            selection=leg.selection,
+            odds=leg.odds,
+            start_time=leg.match.start_time,
+            h2h_note=leg.reason,
+            h2h_win_rate=leg.h2h_win_rate,
+            h2h_meetings=leg.h2h_meetings,
+            h2h_strong=leg.h2h_strong,
+            h2h_coin_flip=leg.h2h_coin_flip,
+            form_note=leg.form_note,
+        )
+
+    def _serialize_ticket(
+        self,
+        ticket: AccaTicket,
+        *,
+        acca_id: str,
+        stake_ngn: float,
+        booking_code: Optional[str] = None,
+    ) -> AccaOut:
+        return AccaOut(
+            id=acca_id,
+            label=ticket.label,
+            booking_code=booking_code,
+            total_odds=ticket.total_odds,
+            stake_ngn=stake_ngn,
+            stake_share=ticket.stake_share,
+            legs=[self._serialize_leg(leg) for leg in ticket.legs],
+        )
+
+    def _serialize_watch(self, result: StrategyResult) -> list[WatchOut]:
+        return [
+            WatchOut(
+                match_id=w.match.match_id,
+                player_a=w.match.player_a,
+                player_b=w.match.player_b,
+                selection=w.match.selection,
+                odds=w.match.odds,
+                reason=w.reason,
+                h2h_win_rate=w.h2h_win_rate,
+                h2h_meetings=w.h2h_meetings,
+                form_note=w.form_note,
+            )
+            for w in result.watch_list
+        ]
+
+    def _run_scan_pipeline(self) -> ScanResultOut:
+        settings = self.effective_settings()
+        guards = Guardrails(settings, self.ledger)
+
+        ks = guards.check_kill_switch()
+        if not ks.allowed:
+            msg = ks.reasons[0]
+            self.ledger.log_activity(msg, level="error", category="scan")
+            return ScanResultOut(status="HALT", reason=msg)
+
+        if self._runner_scan is not None:
+            return self._runner_scan()
+
+        h2h = H2HClient(
+            primary_base=settings.h2h_primary_base,
+            secondary_base=settings.h2h_secondary_base,
+            lookback=settings.h2h_lookback,
+        )
+        try:
+            self._set_scan(phase="browser", message="Opening SportyBet…")
+            with self._driver_factory(settings, headed=settings.headed) as driver:
+                self._set_scan(phase="balance", message="Reading balance…")
+                try:
+                    bal = driver.read_balance_and_bets()
+                except SessionWallError as exc:
+                    with self._lock:
+                        self._session = SessionStatusOut(
+                            status="Signed Out"
+                            if exc.kind == "signed_out"
+                            else "Unknown",
+                            detail=str(exc),
+                        )
+                    return ScanResultOut(status="ABORT_SESSION", reason=str(exc))
+
+                with self._lock:
+                    self._balance_ngn = bal.available_ngn
+                    self._session = SessionStatusOut(
+                        status="Signed In",
+                        balance_ngn=bal.available_ngn,
+                        next_stake_ngn=self._next_stake(bal.available_ngn),
+                        open_bets=bal.open_bets,
+                        detail="OK",
+                    )
+
+                self._set_scan(phase="scrape", message="Scraping TT Elite matches…")
+                candidates = driver.scrape_upcoming_matches()
+
+                self._set_scan(phase="strategy", message="Evaluating strategy window…")
+                result = evaluate_window(
+                    candidates,
+                    settings,
+                    ledger=self.ledger,
+                    h2h_client=h2h,
+                )
+
+                accas: list[AccaOut] = []
+                booking_codes: list[str] = []
+                pending: dict[str, AccaTicket] = {}
+                stakes: dict[str, float] = {}
+
+                if result.status == "QUALIFY":
+                    self._set_scan(phase="book", message="Building booking codes…")
+                    for ticket in result.tickets:
+                        plan = guards.size_stake(
+                            bal.available_ngn, share=ticket.stake_share
+                        )
+                        acca_id = str(uuid.uuid4())
+                        code: Optional[str] = None
+                        try:
+                            book = driver.book_bet(ticket.legs, plan.stake_ngn)
+                            code = book.booking_code
+                            booking_codes.append(code)
+                        except Exception as exc:
+                            logger.warning("book_bet during scan failed: %s", exc)
+                            self.ledger.log_activity(
+                                f"Booking code failed for {ticket.label}: {exc}",
+                                level="warning",
+                                category="scan",
+                            )
+                        pending[acca_id] = ticket
+                        stakes[acca_id] = plan.stake_ngn
+                        accas.append(
+                            self._serialize_ticket(
+                                ticket,
+                                acca_id=acca_id,
+                                stake_ngn=plan.stake_ngn,
+                                booking_code=code,
+                            )
+                        )
+
+                    with self._lock:
+                        self._pending_accas = pending
+                        self._pending_stakes = stakes
+
+                watch = self._serialize_watch(result)
+                rejected = [
+                    {
+                        "match": f"{m.player_a} vs {m.player_b}",
+                        "selection": m.selection,
+                        "reason": reason,
+                    }
+                    for m, reason in result.rejected
+                ]
+                out = ScanResultOut(
+                    status=result.status,
+                    reason=result.reason,
+                    accas=accas,
+                    watch_list=watch,
+                    rejected=rejected,
+                    booking_codes=booking_codes,
+                )
+                self.ledger.record_scan(
+                    status=out.status,
+                    reason=out.reason,
+                    booking_codes=booking_codes,
+                    tickets=[a.model_dump() for a in accas],
+                    watch=[w.model_dump() for w in watch],
+                )
+                self.ledger.log_activity(
+                    f"Scan {out.status}: {out.reason}",
+                    category="scan",
+                    payload={"booking_codes": booking_codes},
+                )
+                return out
+        finally:
+            h2h.close()
+
+    def start_scan(self, *, background: bool = True) -> ScanStatusOut:
+        if not self._scan_lock.acquire(blocking=False):
+            return self.get_scan_status()
+
+        def _worker() -> None:
+            started = _utc_now()
+            self._set_scan(
+                running=True,
+                phase="starting",
+                message="Scan started",
+                started_at=_iso(started),
+                finished_at=None,
+                last_status=None,
+                pass_reason=None,
+            )
+            try:
+                result = self._run_scan_pipeline()
+                with self._lock:
+                    self._last_result = result
+                self._set_scan(
+                    running=False,
+                    phase="done",
+                    message=result.reason,
+                    finished_at=_iso(_utc_now()),
+                    last_status=result.status,
+                    pass_reason=result.reason if result.status == "PASS" else None,
+                )
+            except Exception as exc:
+                logger.exception("Scan failed")
+                self.ledger.log_activity(
+                    f"Scan failed: {exc}", level="error", category="scan"
+                )
+                fail = ScanResultOut(status="ERROR", reason=str(exc))
+                with self._lock:
+                    self._last_result = fail
+                self._set_scan(
+                    running=False,
+                    phase="error",
+                    message=str(exc),
+                    finished_at=_iso(_utc_now()),
+                    last_status="ERROR",
+                )
+            finally:
+                self._scan_lock.release()
+                if self._auto_scan_enabled:
+                    self._schedule_next_auto_scan()
+
+        if background:
+            threading.Thread(target=_worker, name="tt-scan", daemon=True).start()
+            return self.get_scan_status()
+
+        try:
+            _worker()
+        except Exception:
+            # _worker already handles + releases
+            pass
+        return self.get_scan_status()
+
+    # ------------------------------------------------------------------ place bet
+
+    def place_bet(self, acca_id: str, req: PlaceBetRequest) -> PlaceBetResponse:
+        if not req.confirmed:
+            return PlaceBetResponse(
+                ok=False,
+                dry_run=True,
+                message="Confirmation required — review legs/odds/stake in the modal",
+            )
+
+        with self._lock:
+            ticket = self._pending_accas.get(acca_id)
+            stake = self._pending_stakes.get(acca_id)
+            settings_view = self.get_settings()
+
+        if ticket is None or stake is None:
+            return PlaceBetResponse(
+                ok=False,
+                dry_run=True,
+                message="Unknown or expired acca — run Scan Now again",
+            )
+
+        if req.stake_ngn is not None:
+            stake = req.stake_ngn
+
+        settings = self.effective_settings()
+        guards = Guardrails(settings, self.ledger)
+
+        ks = guards.check_kill_switch()
+        if not ks.allowed:
+            self.ledger.log_activity(
+                f"Place blocked by kill switch: {ks.reasons[0]}",
+                level="error",
+                category="place",
+            )
+            return PlaceBetResponse(
+                ok=False,
+                dry_run=True,
+                message=ks.reasons[0],
+                blocked_by_kill_switch=True,
+            )
+
+        live_mode = (
+            settings_view.execution_mode == "live" and settings_view.live_confirmed
+        )
+        dry_run = not live_mode
+        confirm_live = live_mode
+
+        if live_mode:
+            decision = guards.assert_live_allowed(confirm_live=True)
+            if not decision.allowed:
+                return PlaceBetResponse(
+                    ok=False,
+                    dry_run=True,
+                    message="; ".join(decision.reasons),
+                )
+
+        ticket_id = str(uuid.uuid4())
+        pre = guards.preflight(
+            balance_ngn=self._balance_ngn or 0.0,
+            ticket=ticket,
+            confirm_live=confirm_live,
+            ticket_id=ticket_id,
+            require_live=live_mode,
+        )
+        if not pre.allowed or pre.stake is None:
+            msg = "; ".join(pre.reasons) or "preflight denied"
+            return PlaceBetResponse(ok=False, dry_run=dry_run, message=msg)
+
+        stake = pre.stake.stake_ngn
+        legs_payload = [
+            {
+                "match_id": leg.match_id,
+                "player_a": leg.match.player_a,
+                "player_b": leg.match.player_b,
+                "selection": leg.selection,
+                "odds": leg.odds,
+            }
+            for leg in ticket.legs
+        ]
+
+        try:
+            with self._driver_factory(settings, headed=True) as driver:
+                book = driver.book_bet(ticket.legs, stake)
+                if dry_run:
+                    self.ledger.record_open_ticket(
+                        ticket_id,
+                        booking_code=book.booking_code,
+                        total_odds=ticket.total_odds,
+                        stake_ngn=stake,
+                        legs=legs_payload,
+                    )
+                    self.ledger.increment_daily_bet(stake)
+                    TelegramNotifier(settings).alert_booking(
+                        booking_code=book.booking_code,
+                        stake_ngn=stake,
+                        ticket=ticket,
+                        mode="dry_run",
+                        dry_run=True,
+                    )
+                    self.ledger.log_activity(
+                        f"Dry-run booked {book.booking_code} stake=₦{stake:.2f}",
+                        category="place",
+                    )
+                    return PlaceBetResponse(
+                        ok=True,
+                        dry_run=True,
+                        message=(
+                            f"Booking code {book.booking_code} captured — "
+                            "no money placed (Dry-Run mode)"
+                        ),
+                        booking_code=book.booking_code,
+                        ticket_id=ticket_id,
+                    )
+
+                def _drift(expected_legs, **kwargs):
+                    return guards.check_odds_drift(expected_legs, **kwargs)
+
+                place = driver.place_bet(
+                    ticket.legs,
+                    stake,
+                    drift_checker=_drift,
+                    expected_total_odds=ticket.total_odds,
+                )
+                if place.aborted:
+                    msg = f"Live place aborted: {place.reason}"
+                    self.ledger.log_activity(msg, level="warning", category="place")
+                    return PlaceBetResponse(
+                        ok=False,
+                        dry_run=False,
+                        message=msg,
+                        booking_code=book.booking_code,
+                    )
+
+                self.ledger.record_open_ticket(
+                    ticket_id,
+                    booking_code=book.booking_code,
+                    total_odds=ticket.total_odds,
+                    stake_ngn=stake,
+                    legs=legs_payload,
+                )
+                self.ledger.increment_daily_bet(stake)
+                TelegramNotifier(settings).alert_booking(
+                    booking_code=book.booking_code,
+                    stake_ngn=stake,
+                    ticket=ticket,
+                    mode="live",
+                    dry_run=False,
+                )
+                self.ledger.log_activity(
+                    f"LIVE placed {book.booking_code} stake=₦{stake:.2f}",
+                    level="warning",
+                    category="place",
+                )
+                return PlaceBetResponse(
+                    ok=True,
+                    dry_run=False,
+                    message=f"Live bet placed — code {book.booking_code}",
+                    booking_code=book.booking_code,
+                    ticket_id=ticket_id,
+                )
+        except SessionWallError as exc:
+            return PlaceBetResponse(
+                ok=False, dry_run=dry_run, message=f"Session wall: {exc}"
+            )
+        except Exception as exc:
+            logger.exception("Place bet failed")
+            return PlaceBetResponse(ok=False, dry_run=dry_run, message=str(exc))
+
+    # ------------------------------------------------------------------ misc actions
+
+    def reset_kill_switch(self) -> MessageOut:
+        settings = self.effective_settings()
+        Guardrails(settings, self.ledger).reset_kill_switch()
+        self.ledger.log_activity("Kill switch / loss streak reset", category="risk")
+        return MessageOut(ok=True, message="Kill switch cleared; streak reset to 0")
+
+    def test_telegram(self) -> MessageOut:
+        settings = self.effective_settings()
+        notifier = TelegramNotifier(settings)
+        try:
+            if not notifier.configured:
+                return MessageOut(
+                    ok=False,
+                    message="Telegram not configured (set TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID in .env)",
+                )
+            ok = notifier.send(
+                "✅ <b>TT Elite dashboard</b>\nTest alert from local web UI."
+            )
+            self.ledger.log_activity(
+                "Telegram test " + ("sent" if ok else "failed"),
+                level="info" if ok else "error",
+                category="telegram",
+            )
+            return MessageOut(
+                ok=ok,
+                message="Test alert sent" if ok else "Telegram send failed",
+            )
+        finally:
+            notifier.close()
+
+    def settle_ticket(self, ticket_id: str, result: str) -> MessageOut:
+        result = result.lower().strip()
+        if result not in {"win", "loss", "void"}:
+            raise ValueError("result must be win|loss|void")
+        settings = self.effective_settings()
+        guards = Guardrails(settings, self.ledger)
+        streak, tripped = guards.on_ticket_settled(ticket_id, result)
+        msg = f"Settled {ticket_id} as {result}. streak={streak}"
+        if tripped:
+            msg += " — KILL SWITCH TRIPPED"
+            TelegramNotifier(settings).alert_kill_switch(
+                streak, self.ledger.get_meta("kill_switch_reason") or ""
+            )
+        self.ledger.log_activity(msg, category="settle")
+        return MessageOut(ok=True, message=msg)
+
+    def get_history(self) -> HistoryOut:
+        return HistoryOut(
+            tickets=self.ledger.list_tickets(),
+            scorelines=self.ledger.list_scorelines(),
+            scans=self.ledger.list_scans(),
+            pnl=self.ledger.pnl_summary(),
+        )
+
+    def get_activity(self, limit: int = 100) -> ActivityOut:
+        return ActivityOut(items=self.ledger.list_activity(limit=limit))
+
+    # ------------------------------------------------------------------ auto-scan
+
+    def _schedule_next_auto_scan(self) -> None:
+        with self._lock:
+            self._auto_scan_next_at = _utc_now() + timedelta(
+                minutes=max(1, self._auto_scan_interval)
+            )
+
+    def _ensure_auto_scan_thread(self) -> None:
+        if self._auto_thread and self._auto_thread.is_alive():
+            return
+        self._auto_stop.clear()
+
+        def _loop() -> None:
+            while not self._auto_stop.is_set():
+                if not self._auto_scan_enabled:
+                    self._auto_stop.wait(2.0)
+                    continue
+                now = _utc_now()
+                next_at = self._auto_scan_next_at
+                if next_at is None:
+                    self._schedule_next_auto_scan()
+                    continue
+                if now >= next_at:
+                    if not self._scan.running:
+                        self.ledger.log_activity(
+                            "Auto-scan triggered", category="scan"
+                        )
+                        self.start_scan(background=True)
+                    self._schedule_next_auto_scan()
+                self._auto_stop.wait(2.0)
+
+        self._auto_thread = threading.Thread(
+            target=_loop, name="tt-auto-scan", daemon=True
+        )
+        self._auto_thread.start()
+
+    def start_background_tasks(self) -> None:
+        if self._auto_scan_enabled:
+            self._ensure_auto_scan_thread()
+            if self._auto_scan_next_at is None:
+                self._schedule_next_auto_scan()
+
+    def shutdown(self) -> None:
+        self._auto_stop.set()
+        self.ledger.log_activity("Dashboard service stopped", category="system")
+
+    # ------------------------------------------------------------------ test helpers
+
+    def inject_scan_result_for_tests(
+        self,
+        result: StrategyResult,
+        *,
+        balance_ngn: float = 10_000.0,
+    ) -> ScanResultOut:
+        """Build pending accas from a StrategyResult without Playwright."""
+        settings = self.effective_settings()
+        guards = Guardrails(settings, self.ledger)
+        accas: list[AccaOut] = []
+        pending: dict[str, AccaTicket] = {}
+        stakes: dict[str, float] = {}
+        for ticket in result.tickets:
+            acca_id = str(uuid.uuid4())
+            plan = guards.size_stake(balance_ngn, share=ticket.stake_share)
+            pending[acca_id] = ticket
+            stakes[acca_id] = plan.stake_ngn
+            accas.append(
+                self._serialize_ticket(
+                    ticket, acca_id=acca_id, stake_ngn=plan.stake_ngn
+                )
+            )
+        with self._lock:
+            self._pending_accas = pending
+            self._pending_stakes = stakes
+            self._balance_ngn = balance_ngn
+            out = ScanResultOut(
+                status=result.status,
+                reason=result.reason,
+                accas=accas,
+                watch_list=self._serialize_watch(result),
+            )
+            self._last_result = out
+        return out
+
+    def set_pending_ticket_for_tests(
+        self, acca_id: str, ticket: AccaTicket, stake_ngn: float
+    ) -> None:
+        with self._lock:
+            self._pending_accas[acca_id] = ticket
+            self._pending_stakes[acca_id] = stake_ngn

@@ -18,6 +18,9 @@ dependencies = [
   "beautifulsoup4>=4.12.0",
   "lxml>=5.0.0",
   "python-dotenv>=1.0.0",
+  "fastapi>=0.110.0",
+  "uvicorn>=0.27.0",
+  "jinja2>=3.1.0",
 ]
 
 [project.optional-dependencies]
@@ -28,6 +31,9 @@ tt-elite-bot = "tt_elite_bot.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["tt_elite_bot*"]
+
+[tool.setuptools.package-data]
+tt_elite_bot = ["web/templates/*", "web/static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
