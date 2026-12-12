@@ -70,10 +70,51 @@ class H2HReport:
     auto_pass: bool = False
     reason: str = ""
     url: str = ""
+    # All-time H2H aggregates (series totals). Always populated when verified.
+    meetings: int = 0
+    wins_a: int = 0
+    wins_b: int = 0
+    # Recent H2H window (up to last ``recent_window`` individual meetings).
+    recent_meetings: int = 0
+    recent_wins_a: int = 0
+    recent_wins_b: int = 0
+    recent_window: int = 10
+    # True when ``matches`` / strategy scoring use the recent window rather
+    # than synthetic all-time totals (requires per-match history).
+    uses_recent: bool = False
 
     @property
     def match_count(self) -> int:
+        """Primary sample size for strategy (recent window when available)."""
+        if self.uses_recent and self.recent_meetings > 0:
+            return self.recent_meetings
+        if self.meetings > 0:
+            return self.meetings
         return len(self.matches)
+
+    @property
+    def recent_win_rate_a(self) -> Optional[float]:
+        if self.recent_meetings <= 0:
+            return None
+        return self.recent_wins_a / self.recent_meetings
+
+    @property
+    def recent_win_rate_b(self) -> Optional[float]:
+        if self.recent_meetings <= 0:
+            return None
+        return self.recent_wins_b / self.recent_meetings
+
+    @property
+    def all_time_win_rate_a(self) -> Optional[float]:
+        if self.meetings <= 0:
+            return None
+        return self.wins_a / self.meetings
+
+    @property
+    def all_time_win_rate_b(self) -> Optional[float]:
+        if self.meetings <= 0:
+            return None
+        return self.wins_b / self.meetings
 
 
 @dataclass(frozen=True)
@@ -246,12 +287,16 @@ def report_from_win_counts(
     source: str,
     url: str = "",
     lookback: int = 15,
+    recent_window: int = 10,
 ) -> H2HReport:
     """
     Build a verified H2HReport from aggregate win counts.
 
     Synthetic meeting rows use the caller's SportyBet display names so
     selection matching stays stable for ``Last, First`` strings.
+
+    Aggregate-only sources (ogtt board, series totals without a meeting list)
+    have no chronological history, so recent == all-time fallback.
     """
     wins_a = max(0, int(wins_a))
     wins_b = max(0, int(wins_b))
@@ -260,17 +305,17 @@ def report_from_win_counts(
     # win-rate math matches the board (e.g. 37-21 over 58, not a 15-meeting slice).
     _ = lookback  # reserved for chronological HTML parsers
     hard_cap = 200
+    synth_wins_a, synth_wins_b = wins_a, wins_b
     if meetings > hard_cap and meetings > 0:
         # Rare: proportionally downsample huge histories without flipping the leader.
         ratio_a = wins_a / meetings
         keep_a = max(1 if wins_a else 0, round(hard_cap * ratio_a))
         keep_b = hard_cap - keep_a
-        wins_a, wins_b = keep_a, keep_b
-        meetings = wins_a + wins_b
+        synth_wins_a, synth_wins_b = keep_a, keep_b
     matches: list[H2HMatch] = []
-    for _ in range(wins_a):
+    for _ in range(synth_wins_a):
         matches.append(H2HMatch(winner=player_a, loser=player_b, score="3-1"))
-    for _ in range(wins_b):
+    for _ in range(synth_wins_b):
         matches.append(H2HMatch(winner=player_b, loser=player_a, score="3-1"))
     rate = (wins_a / meetings) if meetings else 0.0
     reason = (
@@ -287,6 +332,97 @@ def report_from_win_counts(
         auto_pass=meetings < 2,
         reason=reason,
         url=url,
+        meetings=meetings,
+        wins_a=wins_a,
+        wins_b=wins_b,
+        # No per-match chronology → cannot prefer a recent window.
+        recent_meetings=0,
+        recent_wins_a=0,
+        recent_wins_b=0,
+        recent_window=max(1, int(recent_window)),
+        uses_recent=False,
+    )
+
+
+def report_from_recent_and_all_time(
+    player_a: str,
+    player_b: str,
+    *,
+    recent_matches: Sequence[H2HMatch],
+    wins_a: int,
+    wins_b: int,
+    meetings: Optional[int] = None,
+    source: str,
+    url: str = "",
+    recent_window: int = 10,
+    min_recent_for_window: int = 4,
+) -> H2HReport:
+    """
+    Build an H2HReport that prefers a recent meeting window when available.
+
+    When ``recent_matches`` has ≥ ``min_recent_for_window`` individual results,
+    those (capped to ``recent_window``, newest-first) become the primary
+    ``matches`` used by strategy scoring. All-time series totals are retained
+    for notes / diagnostics. Aggregate-only fallbacks should use
+    :func:`report_from_win_counts` instead.
+    """
+    wins_a = max(0, int(wins_a))
+    wins_b = max(0, int(wins_b))
+    all_time = int(meetings) if meetings is not None else (wins_a + wins_b)
+    all_time = max(all_time, wins_a + wins_b)
+    window = max(1, int(recent_window))
+    recent = list(recent_matches)[:window]
+    recent_wins_a = sum(
+        1 for m in recent if selection_in_name(player_a, m.winner)
+    )
+    recent_wins_b = sum(
+        1 for m in recent if selection_in_name(player_b, m.winner)
+    )
+    # Prefer counting only rows that matched either side; fall back to len.
+    recent_n = recent_wins_a + recent_wins_b
+    if recent_n <= 0:
+        recent_n = len(recent)
+
+    use_recent = recent_n >= min_recent_for_window
+    if use_recent:
+        primary = recent
+        rate = recent_wins_a / recent_n if recent_n else 0.0
+        reason = (
+            f"{source}: recent {recent_wins_a}-{recent_wins_b} "
+            f"({rate:.0%} in last {recent_n}"
+            f"; all-time {wins_a}-{wins_b} / {all_time})"
+        )
+    else:
+        # Fall back to all-time synthetic rows when chronology is too thin.
+        fallback = report_from_win_counts(
+            player_a,
+            player_b,
+            wins_a=wins_a,
+            wins_b=wins_b,
+            source=source,
+            url=url,
+            recent_window=window,
+        )
+        fallback.meetings = all_time
+        return fallback
+
+    return H2HReport(
+        player_a=player_a,
+        player_b=player_b,
+        source=source,
+        matches=primary,
+        verified=all_time >= 2 or recent_n >= 2,
+        auto_pass=(all_time < 2 and recent_n < 2),
+        reason=reason,
+        url=url,
+        meetings=all_time,
+        wins_a=wins_a,
+        wins_b=wins_b,
+        recent_meetings=recent_n,
+        recent_wins_a=recent_wins_a,
+        recent_wins_b=recent_wins_b,
+        recent_window=window,
+        uses_recent=True,
     )
 
 
@@ -399,6 +535,7 @@ def card_to_report(
     player_b: str,
     *,
     lookback: int = 15,
+    recent_window: int = 10,
 ) -> H2HReport:
     """Map an ogtt board card onto SportyBet-ordered player_a/player_b."""
     # Decide which card side is player_a
@@ -417,6 +554,7 @@ def card_to_report(
         source="ogtabletennis",
         url=card.url,
         lookback=lookback,
+        recent_window=recent_window,
     )
 
 
@@ -628,6 +766,75 @@ def parse_pongdata_h2h_series(
     return lead_n, trail_n, meetings
 
 
+def parse_pongdata_h2h_meetings(
+    html: str,
+    player_a: str,
+    player_b: str,
+    *,
+    limit: Optional[int] = None,
+) -> list[H2HMatch]:
+    """
+    Parse the newest-first ``List of meetings`` table on a pongdata H2H page.
+
+    Columns: Date | Winner | Sets | Score. Winner is the display name of the
+    match winner (Given Family). Returns SportyBet-ordered winner/loser names
+    when the winner matches player_a / player_b; otherwise keeps the page name.
+    """
+    if not html:
+        return []
+    soup = BeautifulSoup(html, "lxml")
+    out: list[H2HMatch] = []
+    for table in soup.select("table"):
+        headers = [
+            fold_ascii(c.get_text(" ", strip=True))
+            for c in table.find_all("th")
+        ]
+        if not headers or "date" not in headers or "winner" not in headers:
+            continue
+        for tr in table.select("tr"):
+            cells = [c.get_text(" ", strip=True) for c in tr.find_all("td")]
+            if len(cells) < 2:
+                continue
+            date_s = cells[0].strip()
+            winner_raw = cells[1].strip()
+            score = cells[3].strip() if len(cells) >= 4 else (
+                cells[2].strip() if len(cells) >= 3 else ""
+            )
+            score = score.replace("–", "-").replace("—", "-")
+            score = re.sub(r"\s+", "", score)
+            if not winner_raw:
+                continue
+            # Skip header-like rows that slipped into td cells.
+            if fold_ascii(date_s) == "date" or fold_ascii(winner_raw) == "winner":
+                continue
+            if names_match(winner_raw, player_a) or surname_token(
+                winner_raw
+            ) == surname_token(player_a):
+                winner, loser = player_a, player_b
+            elif names_match(winner_raw, player_b) or surname_token(
+                winner_raw
+            ) == surname_token(player_b):
+                winner, loser = player_b, player_a
+            else:
+                # Unknown third label — keep page winner, opponent unknown.
+                winner, loser = winner_raw, player_b
+                if names_match(winner_raw, player_b):
+                    loser = player_a
+            out.append(
+                H2HMatch(
+                    winner=winner,
+                    loser=loser,
+                    score=score or "3-1",
+                    date=date_s or None,
+                )
+            )
+        if out:
+            break
+    if limit is not None and limit > 0:
+        return out[:limit]
+    return out
+
+
 def parse_pongdata_player_matches(
     html: str,
     *,
@@ -773,6 +980,95 @@ _DEFAULT_HEADERS = {
 _OGTT_MATCHES_BOARD = "https://ogtabletennis.com/matches"
 
 
+def _copy_h2h_report(
+    cached: H2HReport,
+    *,
+    player_a: str,
+    player_b: str,
+) -> H2HReport:
+    """Shallow-copy a cached report onto a (possibly swapped) SportyBet order."""
+    same_order = names_match(cached.player_a, player_a) or (
+        surname_token(cached.player_a) == surname_token(player_a)
+        and surname_token(cached.player_b) == surname_token(player_b)
+    )
+    if same_order:
+        wins_a, wins_b = cached.wins_a, cached.wins_b
+        recent_a, recent_b = cached.recent_wins_a, cached.recent_wins_b
+    else:
+        wins_a, wins_b = cached.wins_b, cached.wins_a
+        recent_a, recent_b = cached.recent_wins_b, cached.recent_wins_a
+    return H2HReport(
+        player_a=player_a,
+        player_b=player_b,
+        source=cached.source,
+        matches=list(cached.matches),
+        verified=cached.verified,
+        auto_pass=cached.auto_pass,
+        reason=cached.reason,
+        url=cached.url,
+        meetings=cached.meetings,
+        wins_a=wins_a,
+        wins_b=wins_b,
+        recent_meetings=cached.recent_meetings,
+        recent_wins_a=recent_a,
+        recent_wins_b=recent_b,
+        recent_window=cached.recent_window,
+        uses_recent=cached.uses_recent,
+    )
+
+
+def bind_selection_reason(report: H2HReport, selection: str) -> H2HReport:
+    """Rewrite ``report.reason`` for a SportyBet selection (side-specific note)."""
+    if not (selection and report.verified and not report.auto_pass):
+        return report
+    wins = sum(
+        1 for m in report.matches if selection_in_name(selection, m.winner)
+    )
+    losses = sum(
+        1 for m in report.matches if selection_in_name(selection, m.loser)
+    )
+    meetings = wins + losses or report.match_count
+    rate = wins / meetings if meetings else 0.0
+
+    # All-time W-L for the selection (when aggregates are known).
+    if report.meetings > 0 and (report.wins_a + report.wins_b) > 0:
+        if selection_in_name(selection, report.player_a) or names_match(
+            selection, report.player_a
+        ):
+            all_w, all_l = report.wins_a, report.wins_b
+        elif selection_in_name(selection, report.player_b) or names_match(
+            selection, report.player_b
+        ):
+            all_w, all_l = report.wins_b, report.wins_a
+        else:
+            all_w = all_l = None
+    else:
+        all_w = all_l = None
+
+    if report.uses_recent and report.recent_meetings > 0:
+        if (
+            all_w is not None
+            and all_l is not None
+            and report.meetings > report.recent_meetings
+        ):
+            report.reason = (
+                f"{report.source}: recent {wins}-{losses} "
+                f"({rate:.0%} in last {meetings}; "
+                f"all-time {all_w}-{all_l} / {report.meetings})"
+            )
+        else:
+            report.reason = (
+                f"{report.source}: {wins}-{losses} "
+                f"({rate:.0%} over {meetings} meetings)"
+            )
+    else:
+        report.reason = (
+            f"{report.source}: {wins}-{losses} "
+            f"({rate:.0%} over {meetings} meetings)"
+        )
+    return report
+
+
 class H2HClient:
     def __init__(
         self,
@@ -782,6 +1078,7 @@ class H2HClient:
         tertiary_base: str = "https://scores24.live/en/table-tennis/h2h",
         pongdata_base: str = "https://pongdata.com",
         lookback: int = 15,
+        recent_window: int = 10,
         timeout: float = 8.0,
         client: Optional[httpx.Client] = None,
         browser_fetch: Optional[BrowserFetchFn] = None,
@@ -792,6 +1089,7 @@ class H2HClient:
         self.tertiary_base = tertiary_base
         self.pongdata_base = (pongdata_base or "https://pongdata.com").rstrip("/")
         self.lookback = lookback
+        self.recent_window = max(1, int(recent_window))
         self._owns_client = client is None
         self.client = client or httpx.Client(
             timeout=timeout,
@@ -963,7 +1261,13 @@ class H2HClient:
         if card is None:
             self._note_failure(key, "ogtabletennis", "not found on matches board")
             return None
-        return card_to_report(card, player_a, player_b, lookback=self.lookback)
+        return card_to_report(
+            card,
+            player_a,
+            player_b,
+            lookback=self.lookback,
+            recent_window=self.recent_window,
+        )
 
     def _load_pongdata_today(self) -> list[PongdataFixture]:
         if self._pongdata_today is not None:
@@ -1025,15 +1329,36 @@ class H2HClient:
                 key, "pongdata", f"thin sample ({meetings} meetings)"
             )
             return None
-        report = report_from_win_counts(
+        # Prefer newest-first individual meetings (recent window) when present.
+        recent_matches = parse_pongdata_h2h_meetings(
+            html,
             player_a,
             player_b,
-            wins_a=wins_a,
-            wins_b=wins_b,
-            source="pongdata",
-            url=url,
-            lookback=self.lookback,
+            limit=self.recent_window,
         )
+        if len(recent_matches) >= 4:
+            report = report_from_recent_and_all_time(
+                player_a,
+                player_b,
+                recent_matches=recent_matches,
+                wins_a=wins_a,
+                wins_b=wins_b,
+                meetings=meetings,
+                source="pongdata",
+                url=url,
+                recent_window=self.recent_window,
+            )
+        else:
+            report = report_from_win_counts(
+                player_a,
+                player_b,
+                wins_a=wins_a,
+                wins_b=wins_b,
+                source="pongdata",
+                url=url,
+                lookback=self.lookback,
+                recent_window=self.recent_window,
+            )
         return report
 
     def _fetch_pongdata_player_matches(
@@ -1256,48 +1581,18 @@ class H2HClient:
         cached = self._cache.get(key)
         if cached is not None:
             # Re-bind selection note without re-fetching.
-            report = H2HReport(
-                player_a=player_a,
-                player_b=player_b,
-                source=cached.source,
-                matches=list(cached.matches),
-                verified=cached.verified,
-                auto_pass=cached.auto_pass,
-                reason=cached.reason,
-                url=cached.url,
+            report = _copy_h2h_report(
+                cached, player_a=player_a, player_b=player_b
             )
-            if selection and report.verified and not report.auto_pass:
-                wins = sum(
-                    1 for m in report.matches if selection_in_name(selection, m.winner)
-                )
-                losses = sum(
-                    1 for m in report.matches if selection_in_name(selection, m.loser)
-                )
-                meetings = wins + losses or report.match_count
-                rate = wins / meetings if meetings else 0.0
-                report.reason = (
-                    f"{report.source}: {wins}-{losses} "
-                    f"({rate:.0%} over {meetings} meetings)"
-                )
+            if selection:
+                bind_selection_reason(report, selection)
             return report
 
         self._failures.setdefault(key, [])
 
         def _bind_selection(report: H2HReport) -> H2HReport:
-            if not (selection and report.verified and not report.auto_pass):
-                return report
-            wins = sum(
-                1 for m in report.matches if selection_in_name(selection, m.winner)
-            )
-            losses = sum(
-                1 for m in report.matches if selection_in_name(selection, m.loser)
-            )
-            meetings = wins + losses or report.match_count
-            rate = wins / meetings if meetings else 0.0
-            report.reason = (
-                f"{report.source}: {wins}-{losses} "
-                f"({rate:.0%} over {meetings} meetings)"
-            )
+            if selection:
+                return bind_selection_reason(report, selection)
             return report
 
         # 1) Preferred: pongdata.com plain HTTP (works on Windows + Linux, no CF).
@@ -1366,6 +1661,7 @@ class H2HClient:
             self._cache[key] = report
             return report
 
+        # Preserve all-time / recent aggregates from the chosen source when present.
         report = H2HReport(
             player_a=player_a,
             player_b=player_b,
@@ -1375,19 +1671,24 @@ class H2HClient:
             auto_pass=False,
             reason=chosen.reason or "H2H verified",
             url=chosen.url,
+            meetings=chosen.meetings or len(matches),
+            wins_a=chosen.wins_a,
+            wins_b=chosen.wins_b,
+            recent_meetings=chosen.recent_meetings,
+            recent_wins_a=chosen.recent_wins_a,
+            recent_wins_b=chosen.recent_wins_b,
+            recent_window=chosen.recent_window or self.recent_window,
+            uses_recent=chosen.uses_recent,
         )
+        if report.wins_a == 0 and report.wins_b == 0 and matches:
+            report.wins_a = sum(
+                1 for m in matches if selection_in_name(player_a, m.winner)
+            )
+            report.wins_b = sum(
+                1 for m in matches if selection_in_name(player_b, m.winner)
+            )
+            report.meetings = report.wins_a + report.wins_b or len(matches)
         if selection:
-            wins = sum(
-                1 for m in matches if selection_in_name(selection, m.winner)
-            )
-            losses = sum(
-                1 for m in matches if selection_in_name(selection, m.loser)
-            )
-            meetings = wins + losses or len(matches)
-            rate = wins / meetings if meetings else 0.0
-            report.reason = (
-                f"{report.source}: {wins}-{losses} "
-                f"({rate:.0%} over {meetings} meetings)"
-            )
+            bind_selection_reason(report, selection)
         self._cache[key] = report
         return report

@@ -3,9 +3,9 @@
 Bukola 2026-12-12 strategy notes (tightened):
 - Do not chase 1–2 match same-day streaks; same-day form is primarily a veto
   against players swept 0–3 or collapsing today.
-- CLEAN legs require verified H2H with ≥65% win rate across ≥4 meetings.
-  Coin-flip / weak / sub-threshold H2H never enters clean_legs or accas —
-  watch-list (or reject) only.
+- CLEAN legs require verified **recent** H2H with ≥65% win rate across ≥4
+  meetings in the last-10 window (not stale all-time H2H). Coin-flip / weak /
+  sub-threshold H2H never enters clean_legs or accas — watch-list only.
 - Prefer clean 2-folds (3.00+) over stretching tickets.
 """
 
@@ -16,7 +16,12 @@ from itertools import combinations
 from typing import Optional, Sequence
 
 from tt_elite_bot.config import Settings
-from tt_elite_bot.h2h import H2HClient, H2HReport, selection_in_name
+from tt_elite_bot.h2h import (
+    H2HClient,
+    H2HReport,
+    names_match,
+    selection_in_name,
+)
 from tt_elite_bot.ledger import Ledger
 
 
@@ -128,13 +133,97 @@ def in_sweet_spot(odds: float, min_odds: float, max_odds: float) -> bool:
 def h2h_selection_record(
     report: H2HReport, selection: str
 ) -> tuple[int, int, int, Optional[float]]:
-    """Return (wins, losses, meetings, win_rate) for selection in verified H2H."""
+    """
+    Return (wins, losses, meetings, win_rate) for selection in verified H2H.
+
+    Uses the recent window (``report.matches`` when ``uses_recent``) as the
+    primary sample — Bukola rule: prefer last-N H2H over stale all-time.
+    """
     wins = sum(1 for m in report.matches if selection_in_name(selection, m.winner))
     losses = sum(1 for m in report.matches if selection_in_name(selection, m.loser))
     meetings = wins + losses
+    if meetings <= 0 and report.uses_recent and report.recent_meetings > 0:
+        # Aggregate recent fields when match rows failed name-matching.
+        if selection_in_name(selection, report.player_a) or names_match(
+            selection, report.player_a
+        ):
+            wins, losses = report.recent_wins_a, report.recent_wins_b
+        elif selection_in_name(selection, report.player_b) or names_match(
+            selection, report.player_b
+        ):
+            wins, losses = report.recent_wins_b, report.recent_wins_a
+        meetings = wins + losses
     if meetings <= 0:
         return 0, 0, 0, None
     return wins, losses, meetings, wins / meetings
+
+
+def h2h_all_time_record(
+    report: H2HReport, selection: str
+) -> tuple[Optional[int], Optional[int], int]:
+    """Return (wins, losses, meetings) for selection in all-time aggregates."""
+    meetings = int(report.meetings or 0)
+    if meetings <= 0 or (report.wins_a + report.wins_b) <= 0:
+        return None, None, meetings
+    if selection_in_name(selection, report.player_a) or names_match(
+        selection, report.player_a
+    ):
+        return report.wins_a, report.wins_b, meetings
+    if selection_in_name(selection, report.player_b) or names_match(
+        selection, report.player_b
+    ):
+        return report.wins_b, report.wins_a, meetings
+    return None, None, meetings
+
+
+def format_h2h_note(
+    *,
+    wins: int,
+    losses: int,
+    meetings: int,
+    win_rate: float,
+    report: Optional[H2HReport],
+    selection: str,
+    strong: bool,
+) -> str:
+    """
+    Human-readable H2H note for clean legs / dashboard ``h2h_note``.
+
+    When recent and all-time differ, show both, e.g.:
+    ``Strong recent H2H (7W-3L, 70% in last 10; all-time 88W-91L / 179)``.
+    When total meetings ≤ recent window, keep the compact form:
+    ``Strong H2H separation (6W-1L, 86% across 7)``.
+    """
+    all_w = all_l = None
+    all_n = 0
+    uses_recent = bool(report and report.uses_recent and report.recent_meetings > 0)
+    if report is not None:
+        all_w, all_l, all_n = h2h_all_time_record(report, selection)
+
+    if (
+        strong
+        and uses_recent
+        and all_w is not None
+        and all_l is not None
+        and all_n > meetings
+    ):
+        return (
+            f"Strong recent H2H ({wins}W-{losses}L, {win_rate:.0%} in last {meetings}; "
+            f"all-time {all_w}W-{all_l}L / {all_n})"
+        )
+    if strong:
+        return (
+            f"Strong H2H separation ({wins}W-{losses}L, {win_rate:.0%} "
+            f"across {meetings})"
+        )
+    if uses_recent and all_w is not None and all_l is not None and all_n > meetings:
+        return (
+            f"Coin-flip / weak recent H2H ({wins}W-{losses}L, {win_rate:.0%} "
+            f"in last {meetings}; all-time {all_w}W-{all_l}L / {all_n})"
+        )
+    return (
+        f"Coin-flip / weak H2H ({wins}W-{losses}L, {win_rate:.0%} across {meetings})"
+    )
 
 
 def is_strong_h2h_separation(
@@ -453,16 +542,28 @@ def verify_legs_h2h(
             continue
 
         # Strict gate: only strong H2H separation may enter clean_legs / accas.
+        # Separation checks use the recent window when available (see
+        # h2h_selection_record / report.uses_recent).
         if not strong:
             if meetings < min_meetings:
                 watch_reason = (
                     f"Insufficient H2H sample ({meetings} meetings < {min_meetings})"
                 )
             elif win_rate is not None:
-                watch_reason = (
-                    f"Coin-flip / weak H2H ({wins}W-{losses}L, "
-                    f"{win_rate:.0%} < {strong_rate:.0%})"
+                watch_reason = format_h2h_note(
+                    wins=wins,
+                    losses=losses,
+                    meetings=meetings,
+                    win_rate=win_rate,
+                    report=report,
+                    selection=c.selection,
+                    strong=False,
                 )
+                # Keep the threshold cue for watch-list messaging.
+                if "<" not in watch_reason:
+                    watch_reason = (
+                        f"{watch_reason} (< {strong_rate:.0%} required)"
+                    )
             else:
                 watch_reason = (
                     f"Weak / incomplete H2H ({wins}W-{losses}L across {meetings})"
@@ -494,8 +595,15 @@ def verify_legs_h2h(
             )
 
         reason = (
-            f"Strong H2H separation ({wins}W-{losses}L, {win_rate:.0%} "
-            f"across {meetings})"
+            format_h2h_note(
+                wins=wins,
+                losses=losses,
+                meetings=meetings,
+                win_rate=win_rate,
+                report=report,
+                selection=c.selection,
+                strong=True,
+            )
             if win_rate is not None
             else report.reason
         )
