@@ -1,0 +1,367 @@
+"""Regression tests for live Scan Now DOM/strategy bugs (PR #4)."""
+
+from __future__ import annotations
+
+from typing import Any, Optional
+from unittest.mock import MagicMock
+
+import httpx
+import pytest
+
+from tt_elite_bot.config import Settings
+from tt_elite_bot.h2h import H2HClient, H2HMatch, H2HReport
+from tt_elite_bot.sportybet_driver import (
+    BookResult,
+    SportyBetDriver,
+    consecutive_loss_streak_from_results,
+    parse_match_row_text,
+)
+from tt_elite_bot.strategy import (
+    CleanLeg,
+    MatchCandidate,
+    dedupe_rejected,
+    evaluate_window,
+    match_key_for,
+    pick_best_side_per_match,
+)
+from tests.conftest import make_match
+
+
+SAMPLE_ROW = "16:05\nID: 24350\nMisiak, Mateusz\nMaruszak, Piotr"
+
+
+class TestMatchRowParsing:
+    def test_multiline_sportybet_row(self) -> None:
+        parsed = parse_match_row_text(SAMPLE_ROW)
+        assert parsed is not None
+        assert parsed.start_time == "16:05"
+        assert parsed.game_id == "24350"
+        assert parsed.player_a == "Misiak, Mateusz"
+        assert parsed.player_b == "Maruszak, Piotr"
+        assert "\n" not in parsed.player_a
+        assert "\n" not in parsed.player_b
+        assert parsed.player_a != parsed.player_b
+
+    def test_rejects_identical_players(self) -> None:
+        assert (
+            parse_match_row_text("12:00\nID: 1\nSame Player\nSame Player") is None
+        )
+
+    def test_scrape_emits_distinct_odds_and_side_index(
+        self, tmp_settings: Settings
+    ) -> None:
+        """Driver scrape must attach game_id + distinct Home/Away odds."""
+        driver = SportyBetDriver(tmp_settings, headed=False)
+
+        class FakeBtn:
+            def __init__(self, text: str) -> None:
+                self._text = text
+
+            def inner_text(self, timeout: int = 0) -> str:
+                return self._text
+
+            def click(self, timeout: int = 0) -> None:
+                return None
+
+        class FakeOdds:
+            def __init__(self, odds: list[str]) -> None:
+                self._odds = odds
+
+            def count(self) -> int:
+                return len(self._odds)
+
+            def nth(self, i: int) -> FakeBtn:
+                return FakeBtn(self._odds[i])
+
+        class FakeNames:
+            def count(self) -> int:
+                return 0  # force multiline fallback
+
+        class FakeRow:
+            def inner_text(self, timeout: int = 0) -> str:
+                return SAMPLE_ROW + "\n1.42\n2.20"
+
+            def locator(self, sel: str):
+                if "odd" in sel or "outcome" in sel:
+                    return FakeOdds(["1.42", "2.20"])
+                if "team" in sel or "player" in sel or "participant" in sel:
+                    return FakeNames()
+                return FakeNames()
+
+        class FakeRows:
+            def count(self) -> int:
+                return 1
+
+            def nth(self, i: int) -> FakeRow:
+                return FakeRow()
+
+        class FakePage:
+            def locator(self, sel: str):
+                return FakeRows()
+
+            def screenshot(self, **kwargs: Any) -> None:
+                return None
+
+            def goto(self, *a: Any, **k: Any) -> None:
+                return None
+
+        driver._page = FakePage()
+        driver.assert_session_ok = lambda: None  # type: ignore[method-assign]
+        driver.goto_tournament = lambda: None  # type: ignore[method-assign]
+        driver.screenshot = lambda label: tmp_settings.artifacts_dir / "x.png"  # type: ignore[method-assign]
+
+        cands = driver.scrape_upcoming_matches()
+        assert len(cands) == 2
+        home, away = cands
+        assert home.player_a == "Misiak, Mateusz"
+        assert home.player_b == "Maruszak, Piotr"
+        assert home.selection == "Misiak, Mateusz"
+        assert away.selection == "Maruszak, Piotr"
+        assert home.odds == 1.42
+        assert away.odds == 2.20
+        assert home.odds != away.odds
+        assert home.game_id == "24350"
+        assert away.game_id == "24350"
+        assert home.side_index == 0
+        assert away.side_index == 1
+        assert home.start_time == "16:05"
+        assert match_key_for(home) == match_key_for(away) == "id:24350"
+
+
+class TestH2HFailClosed:
+    def test_403_timeout_zero_meetings_pass_with_zero_legs(
+        self, tmp_settings: Settings
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(403, text="Just a moment...")
+
+        transport = httpx.MockTransport(handler)
+        client = httpx.Client(transport=transport)
+        h2h = H2HClient(
+            primary_base="https://ogtabletennis.com/matches",
+            secondary_base="https://www.aiscore.com/head-to-head/table-tennis",
+            tertiary_base="https://scores24.live/en/table-tennis/h2h",
+            client=client,
+        )
+        legs = [
+            make_match("A1", "B1", "A1", 1.70, mid="m1|a", game_id="1"),
+            make_match("A2", "B2", "A2", 1.80, mid="m2|a", game_id="2"),
+            make_match("A3", "B3", "A3", 1.90, mid="m3|a", game_id="3"),
+        ]
+        result = evaluate_window(legs, tmp_settings, h2h_client=h2h)
+        h2h.close()
+        assert result.status == "PASS"
+        assert result.clean_legs == []
+        assert result.tickets == []
+        assert len(result.rejected) >= 1
+        assert all("fail-closed" in r.lower() for _, r in result.rejected)
+
+    def test_zero_meetings_auto_pass_rejected(self, tmp_settings: Settings) -> None:
+        class FakeH2H:
+            def verify(self, player_a, player_b, selection=None):
+                return H2HReport(
+                    player_a=player_a,
+                    player_b=player_b,
+                    source="test",
+                    matches=[],
+                    verified=False,
+                    auto_pass=True,
+                    reason="Auto-PASS: 0/1-match H2H or unverifiable matchup",
+                )
+
+        result = evaluate_window(
+            [
+                make_match("A1", "B1", "A1", 1.70, mid="m1"),
+                make_match("A2", "B2", "A2", 1.80, mid="m2"),
+            ],
+            tmp_settings,
+            h2h_client=FakeH2H(),  # type: ignore[arg-type]
+        )
+        assert result.status == "PASS"
+        assert result.clean_legs == []
+        assert result.tickets == []
+
+    def test_browser_fetch_fallback_used_on_httpx_403(self) -> None:
+        calls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(403, text="blocked")
+
+        html = (
+            "<html><body>"
+            "<p>Alice 3-1 Bob</p><p>Alice 3-0 Bob</p><p>Bob 3-2 Alice</p>"
+            "</body></html>"
+        )
+
+        def browser_fetch(url: str) -> Optional[str]:
+            calls.append(url)
+            return html
+
+        transport = httpx.MockTransport(handler)
+        client = httpx.Client(transport=transport)
+        h2h = H2HClient(
+            primary_base="https://ogtabletennis.com/matches",
+            secondary_base="https://www.aiscore.com/head-to-head/table-tennis",
+            client=client,
+            browser_fetch=browser_fetch,
+        )
+        report = h2h.verify("Alice", "Bob", selection="Alice")
+        h2h.close()
+        assert calls, "browser_fetch should run after httpx 403"
+        assert report.verified
+        assert report.match_count >= 2
+        assert not report.auto_pass
+
+
+class TestNoRepeatedMatches:
+    def test_at_most_one_side_per_match(self, tmp_settings: Settings) -> None:
+        both_sides = [
+            make_match(
+                "Misiak, Mateusz",
+                "Maruszak, Piotr",
+                "Misiak, Mateusz",
+                1.55,
+                mid="id:24350|a",
+                game_id="24350",
+                side_index=0,
+            ),
+            make_match(
+                "Misiak, Mateusz",
+                "Maruszak, Piotr",
+                "Maruszak, Piotr",
+                2.10,
+                mid="id:24350|b",
+                game_id="24350",
+                side_index=1,
+            ),
+            make_match("A2", "B2", "A2", 1.80, mid="m2", game_id="99"),
+            make_match("A3", "B3", "A3", 1.90, mid="m3", game_id="100"),
+        ]
+        kept, discarded = pick_best_side_per_match(both_sides)
+        keys = [match_key_for(c) for c in kept]
+        assert len(keys) == len(set(keys))
+        assert sum(1 for c in kept if c.game_id == "24350") == 1
+        assert discarded
+
+    def test_zero_shared_matches_across_accas(self, tmp_settings: Settings) -> None:
+        # Two sides of same fixture must never appear across / within accas.
+        legs = [
+            make_match("A1", "B1", "A1", 1.60, mid="id:1|a", game_id="1", side_index=0),
+            make_match("A1", "B1", "B1", 1.65, mid="id:1|b", game_id="1", side_index=1),
+            make_match("A2", "B2", "A2", 1.70, mid="id:2|a", game_id="2"),
+            make_match("A3", "B3", "A3", 1.60, mid="id:3|a", game_id="3"),
+            make_match("A4", "B4", "A4", 1.65, mid="id:4|a", game_id="4"),
+            make_match("A5", "B5", "A5", 1.70, mid="id:5|a", game_id="5"),
+            make_match("A6", "B6", "A6", 1.75, mid="id:6|a", game_id="6"),
+        ]
+        result = evaluate_window(legs, tmp_settings, h2h_client=None)
+        assert result.status == "QUALIFY"
+        seen: set[str] = set()
+        for ticket in result.tickets:
+            keys = [leg.match_key for leg in ticket.legs]
+            assert len(keys) == len(set(keys)), "duplicate match inside one acca"
+            for key in keys:
+                assert key not in seen, "match repeated across accas"
+                seen.add(key)
+
+    def test_rejected_list_deduped(self) -> None:
+        m1 = make_match("A", "B", "A", 1.20, mid="id:1|a", game_id="1")
+        m2 = make_match("A", "B", "B", 1.20, mid="id:1|b", game_id="1")
+        rejected = [
+            (m1, "banned short-priced favorite trap odds=1.20"),
+            (m2, "banned short-priced favorite trap odds=1.20"),
+        ]
+        out = dedupe_rejected(rejected)
+        assert len(out) == 1
+
+
+class TestBookingCodeNoStake:
+    def test_book_bet_does_not_require_stake_input(
+        self, tmp_settings: Settings
+    ) -> None:
+        driver = SportyBetDriver(tmp_settings, headed=False)
+        clicked: list[str] = []
+        stake_calls: list[float] = []
+
+        driver.assert_session_ok = lambda: None  # type: ignore[method-assign]
+        driver.goto_tournament = lambda: None  # type: ignore[method-assign]
+        driver.clear_betslip = lambda: None  # type: ignore[method-assign]
+        driver.screenshot = lambda label: tmp_settings.artifacts_dir / "b.png"  # type: ignore[method-assign]
+        driver._read_booking_code = lambda: "ABC123"  # type: ignore[method-assign]
+        driver.read_betslip = lambda: ([], 3.42, 0.0)  # type: ignore[method-assign]
+
+        def fake_click(leg: CleanLeg) -> None:
+            clicked.append(leg.selection)
+
+        def fake_set_stake(stake_ngn: float) -> None:
+            stake_calls.append(stake_ngn)
+            raise RuntimeError("Stake input not found")
+
+        driver._click_selection = fake_click  # type: ignore[method-assign]
+        driver.set_stake = fake_set_stake  # type: ignore[method-assign]
+
+        class FakeBookBtn:
+            def count(self) -> int:
+                return 1
+
+            @property
+            def first(self):
+                return self
+
+            def click(self, timeout: int = 0) -> None:
+                return None
+
+        class FakePage:
+            def locator(self, sel: str):
+                return FakeBookBtn()
+
+        driver._page = FakePage()
+
+        legs = [
+            CleanLeg(
+                match=make_match(
+                    "A", "B", "A", 1.80, mid="id:1|a", game_id="1", side_index=0
+                )
+            ),
+            CleanLeg(
+                match=make_match(
+                    "C", "D", "C", 1.90, mid="id:2|a", game_id="2", side_index=0
+                )
+            ),
+        ]
+        result = driver.book_bet(legs, stake_ngn=1000.0, navigate=False, require_stake=False)
+        assert isinstance(result, BookResult)
+        assert result.booking_code == "ABC123"
+        assert clicked == ["A", "C"]
+        assert stake_calls == [], "dry-run Booking Code must not touch stake input"
+
+
+class TestLossStreakFromHistory:
+    def test_streak_stops_at_first_win(self) -> None:
+        # Newest first: Lost, Lost, Lost, Won, Lost → streak 3
+        assert (
+            consecutive_loss_streak_from_results(
+                ["lost", "lost", "lost", "won", "lost"]
+            )
+            == 3
+        )
+
+    def test_streak_skips_voids(self) -> None:
+        assert (
+            consecutive_loss_streak_from_results(
+                ["void", "lost", "lost", "won"]
+            )
+            == 2
+        )
+
+    def test_streak_zero_when_latest_won(self) -> None:
+        assert consecutive_loss_streak_from_results(["won", "lost", "lost"]) == 0
+
+    def test_settings_manual_override(self, tmp_settings: Settings, tmp_path) -> None:
+        from tt_elite_bot.web.schemas import DashboardSettingsUpdate
+        from tt_elite_bot.web.service import DashboardService
+
+        service = DashboardService(tmp_settings)
+        assert service.ledger.get_consecutive_losses() == 0
+        service.update_settings(DashboardSettingsUpdate(loss_streak_override=3))
+        assert service.ledger.get_consecutive_losses() == 3

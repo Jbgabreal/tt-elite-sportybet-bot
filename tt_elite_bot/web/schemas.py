@@ -58,6 +58,10 @@ class DashboardSettingsUpdate(BaseModel):
     live_confirm_phrase: Optional[str] = None
     live_confirm_checkbox: Optional[bool] = None
     strategy: Optional[StrategySettingsOut] = None
+    # Manual override for consecutive-loss streak (Settings sync).
+    loss_streak_override: Optional[int] = Field(default=None, ge=0, le=50)
+    # When true, next Refresh/Scan should pull streak from SportyBet Bet History.
+    sync_loss_streak: Optional[bool] = None
 
 
 LIVE_CONFIRM_PHRASE = "ENABLE LIVE AUTO-PLACE"

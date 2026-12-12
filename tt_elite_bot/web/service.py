@@ -266,7 +266,56 @@ class DashboardService:
                     self._auto_scan_next_at = None
                     self.ledger.log_activity("Auto-scan OFF", category="settings")
 
+            if patch.loss_streak_override is not None:
+                streak = int(patch.loss_streak_override)
+                self.ledger.set_consecutive_losses(streak)
+                # Manual override clears an active kill switch only when under max.
+                max_streak = self.get_settings().strategy.max_consecutive_losses
+                if streak < max_streak and self.ledger.is_kill_switch_active():
+                    self.ledger.reset_kill_switch()
+                    self.ledger.set_consecutive_losses(streak)
+                elif streak >= max_streak and not self.ledger.is_kill_switch_active():
+                    self.ledger.activate_kill_switch(
+                        reason=(
+                            f"Manual streak override {streak} "
+                            f"(limit {max_streak})"
+                        )
+                    )
+                self.ledger.log_activity(
+                    f"Loss streak manually set to {streak}",
+                    category="settings",
+                )
+
+            if patch.sync_loss_streak:
+                self.ledger.set_dashboard_setting("sync_loss_streak_next", "1")
+                self.ledger.log_activity(
+                    "Loss streak sync from SportyBet Bet History requested",
+                    category="settings",
+                )
+
             return self.get_settings()
+
+    def _apply_history_streak(self, streak: int, *, source: str) -> None:
+        """Persist streak from Bet History and trip/clear kill switch as needed."""
+        settings = self.effective_settings()
+        max_streak = settings.max_consecutive_losses
+        self.ledger.set_consecutive_losses(streak)
+        if streak >= max_streak:
+            if not self.ledger.is_kill_switch_active():
+                self.ledger.activate_kill_switch(
+                    reason=(
+                        f"{streak} consecutive losses from SportyBet Bet History "
+                        f"(limit {max_streak}) via {source}"
+                    )
+                )
+        elif self.ledger.is_kill_switch_active():
+            # History says under limit — clear auto-tripped switch but keep streak.
+            self.ledger.reset_kill_switch()
+            self.ledger.set_consecutive_losses(streak)
+        self.ledger.log_activity(
+            f"Synced loss streak={streak} from Bet History ({source})",
+            category="risk",
+        )
 
     # ------------------------------------------------------------------ status
 
@@ -387,12 +436,29 @@ class DashboardService:
             with self._driver_factory(settings, headed=settings.headed) as driver:
                 # read_balance_and_bets navigates to the tournament page first
                 bal = driver.read_balance_and_bets(navigate=True)
+                # Always sync consecutive-loss streak from SportyBet Bet History
+                # on Refresh so the dashboard matches the real account (e.g. 3/5).
+                try:
+                    streak = driver.sync_loss_streak_from_history(navigate=True)
+                    self._apply_history_streak(streak, source="refresh")
+                    # Return to tournament page after history navigation
+                    driver.goto_tournament()
+                except Exception as exc:
+                    logger.warning("Bet history streak sync on refresh failed: %s", exc)
+                    self.ledger.log_activity(
+                        f"Bet history streak sync failed: {exc}",
+                        level="warning",
+                        category="risk",
+                    )
                 sess = SessionStatusOut(
                     status="Signed In",
                     balance_ngn=bal.available_ngn,
                     next_stake_ngn=self._next_stake(bal.available_ngn),
                     open_bets=bal.open_bets,
-                    detail="Balance refreshed",
+                    detail=(
+                        f"Balance refreshed; loss streak="
+                        f"{self.ledger.get_consecutive_losses()}"
+                    ),
                 )
                 with self._lock:
                     self._session = sess
@@ -518,11 +584,15 @@ class DashboardService:
         h2h = H2HClient(
             primary_base=settings.h2h_primary_base,
             secondary_base=settings.h2h_secondary_base,
+            tertiary_base=settings.h2h_tertiary_base,
             lookback=settings.h2h_lookback,
         )
         try:
             self._set_scan(phase="browser", message="Opening SportyBet…")
             with self._driver_factory(settings, headed=settings.headed) as driver:
+                # Prefer Playwright request context for H2H (Cloudflare-safe).
+                h2h.set_browser_fetch(driver.fetch_url_text)
+
                 self._set_scan(phase="balance", message="Reading balance…")
                 try:
                     bal = driver.read_balance_and_bets()
@@ -536,6 +606,20 @@ class DashboardService:
                         )
                     return ScanResultOut(status="ABORT_SESSION", reason=str(exc))
 
+                # Sync consecutive-loss streak from SportyBet Bet History on Scan.
+                self._set_scan(phase="history", message="Syncing Bet History streak…")
+                try:
+                    streak = driver.sync_loss_streak_from_history(navigate=True)
+                    self._apply_history_streak(streak, source="scan")
+                    driver.goto_tournament()
+                except Exception as exc:
+                    logger.warning("Bet history streak sync on scan failed: %s", exc)
+                    self.ledger.log_activity(
+                        f"Bet history streak sync failed: {exc}",
+                        level="warning",
+                        category="risk",
+                    )
+
                 with self._lock:
                     self._balance_ngn = bal.available_ngn
                     self._session = SessionStatusOut(
@@ -543,8 +627,17 @@ class DashboardService:
                         balance_ngn=bal.available_ngn,
                         next_stake_ngn=self._next_stake(bal.available_ngn),
                         open_bets=bal.open_bets,
-                        detail="OK",
+                        detail=(
+                            f"OK; loss streak={self.ledger.get_consecutive_losses()}"
+                        ),
                     )
+
+                # Re-check kill switch after history sync (may have tripped).
+                ks_after = guards.check_kill_switch()
+                if not ks_after.allowed:
+                    msg = ks_after.reasons[0]
+                    self.ledger.log_activity(msg, level="error", category="scan")
+                    return ScanResultOut(status="HALT", reason=msg)
 
                 self._set_scan(phase="scrape", message="Scraping TT Elite matches…")
                 candidates = driver.scrape_upcoming_matches()

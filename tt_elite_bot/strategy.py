@@ -29,6 +29,24 @@ class MatchCandidate:
     odds: float
     start_time: Optional[str] = None
     market: str = "match_winner"
+    game_id: Optional[str] = None
+    side_index: int = 0  # 0 = Home (Winner button 1), 1 = Away (Winner button 2)
+
+
+def match_key_for(match: MatchCandidate) -> str:
+    """
+    Stable identity for a fixture (not a side).
+
+    Prefer SportyBet ``game_id`` when present; otherwise a sorted player-pair key.
+    Never use ``|a`` / ``|b`` side suffixes — those must not allow the same match
+    into two accas or both sides into one ticket.
+    """
+    if match.game_id:
+        return f"id:{str(match.game_id).strip()}"
+    a = (match.player_a or "").strip().lower()
+    b = (match.player_b or "").strip().lower()
+    left, right = sorted([a, b])
+    return f"pair:{left}|{right}"
 
 
 @dataclass
@@ -55,6 +73,10 @@ class CleanLeg:
     @property
     def selection(self) -> str:
         return self.match.selection
+
+    @property
+    def match_key(self) -> str:
+        return match_key_for(self.match)
 
 
 @dataclass
@@ -165,6 +187,63 @@ def filter_odds(
     return kept, rejected
 
 
+def pick_best_side_per_match(
+    candidates: Sequence[MatchCandidate],
+    *,
+    sweet_mid: float = 1.70,
+) -> tuple[list[MatchCandidate], list[tuple[MatchCandidate, str]]]:
+    """
+    At most ONE side per fixture may remain a candidate.
+
+    When both Home and Away clear earlier filters, keep the side whose odds are
+    closest to the sweet-spot mid-point (tie-break: higher odds). The discarded
+    side is recorded as rejected so the UI can show why.
+    """
+    best: dict[str, MatchCandidate] = {}
+    discarded: list[tuple[MatchCandidate, str]] = []
+    for c in candidates:
+        key = match_key_for(c)
+        prev = best.get(key)
+        if prev is None:
+            best[key] = c
+            continue
+        # Prefer the closer-to-mid side; never keep both.
+        c_dist = abs(c.odds - sweet_mid)
+        p_dist = abs(prev.odds - sweet_mid)
+        take_new = c_dist < p_dist or (c_dist == p_dist and c.odds > prev.odds)
+        if take_new:
+            discarded.append(
+                (
+                    prev,
+                    f"same-match side skipped (kept {c.selection} @ {c.odds:.2f})",
+                )
+            )
+            best[key] = c
+        else:
+            discarded.append(
+                (
+                    c,
+                    f"same-match side skipped (kept {prev.selection} @ {prev.odds:.2f})",
+                )
+            )
+    return list(best.values()), discarded
+
+
+def dedupe_rejected(
+    rejected: Sequence[tuple[MatchCandidate, str]],
+) -> list[tuple[MatchCandidate, str]]:
+    """Each rejected fixture appears once (by match key + reason)."""
+    seen: set[tuple[str, str]] = set()
+    out: list[tuple[MatchCandidate, str]] = []
+    for match, reason in rejected:
+        key = (match_key_for(match), reason)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((match, reason))
+    return out
+
+
 def apply_session_learning(
     candidates: Sequence[MatchCandidate],
     ledger: Ledger,
@@ -207,7 +286,13 @@ def verify_legs_h2h(
     """
     Attach H2H reports and apply separation weighting.
 
-    - Auto-PASS (keep) on 0/1-match or unverifiable H2H.
+    FAIL CLOSED (Bukola live-scan hard rule):
+    - When an H2H client is wired, any unverifiable / failed lookup OR
+      ``h2h_total < 2`` (0–1 meetings / auto_pass) is strictly REJECTED —
+      never a clean leg, never in an acca. Scan status becomes PASS.
+    - When ``h2h_client`` is None (unit tests / H2H disabled), verification is
+      skipped and odds-qualified legs stay eligible.
+
     - Strong separation (~65%+ across ≥4–5 meetings) is preferred.
     - Coin-flip H2H stays eligible for 2-folds but is watch-listed and must not
       stretch a ticket to chase higher total odds.
@@ -239,17 +324,34 @@ def verify_legs_h2h(
             elif any(f.flag == "hot" for f in flags):
                 form_note = "same-day hot (not chased — veto-only form policy)"
 
-        # Auto-pass unverifiable / thin H2H — still a clean leg
-        if report is None or report.auto_pass or not report.verified:
+        # No H2H client → skip verification (tests / explicit disable).
+        if h2h_client is None:
             clean.append(
                 CleanLeg(
                     match=c,
-                    h2h=report,
-                    reason=(report.reason if report else "H2H skipped/auto-pass"),
+                    h2h=None,
+                    reason="H2H skipped (no client)",
                     session_penalty=penalty,
                     form_note=form_note,
                 )
             )
+            continue
+
+        # FAIL CLOSED: unverifiable / auto_pass / <2 meetings never become clean.
+        h2h_total = report.match_count if report is not None else 0
+        unverifiable = (
+            report is None
+            or report.auto_pass
+            or not report.verified
+            or h2h_total < 2
+        )
+        if unverifiable:
+            detail = (
+                report.reason
+                if report and report.reason
+                else "0/1-match H2H or unverifiable matchup"
+            )
+            rejected.append((c, f"H2H fail-closed: {detail}"))
             continue
 
         wins, losses, meetings, win_rate = h2h_selection_record(report, c.selection)
@@ -385,6 +487,8 @@ def _best_subset(
 
     for size in range(min_legs, min(max_legs, n) + 1):
         for combo in combinations(legs, size):
+            if _combo_has_duplicate_matches(combo):
+                continue
             total = product_odds([leg.odds for leg in combo])
             penalty = sum(leg.session_penalty for leg in combo)
             strong_count = sum(1 for leg in combo if leg.h2h_strong)
@@ -423,17 +527,26 @@ def _best_subset(
     return best
 
 
+def _combo_has_duplicate_matches(combo: Sequence[CleanLeg]) -> bool:
+    keys = [leg.match_key for leg in combo]
+    return len(keys) != len(set(keys))
+
+
 def build_independent_accas(
     clean_legs: Sequence[CleanLeg],
     settings: Settings,
 ) -> list[AccaTicket]:
     """
-    Build one or more independent accas with ZERO shared legs.
+    Build one or more independent accas with ZERO shared matches.
+
+    Tracks ``used_match_keys`` (game_id or sorted player pair) so two accas can
+    never share a fixture — even if side ``match_id`` suffixes differ.
     Split the 10% risk evenly across tickets when multiple are built.
     """
     remaining = sorted(clean_legs, key=lambda leg: leg.odds)
     tickets: list[AccaTicket] = []
     max_legs = max(2, int(settings.max_acca_legs))
+    used_match_keys: set[str] = set()
 
     while len(remaining) >= 2:
         subset = _best_subset(
@@ -445,7 +558,13 @@ def build_independent_accas(
         )
         if not subset:
             break
-        used_ids = {leg.match_id for leg in subset}
+        # Belt-and-suspenders: never allow two sides of one match in a ticket.
+        if _combo_has_duplicate_matches(subset):
+            # Drop the extra side(s) and retry with remaining unique keys only.
+            remaining = _unique_match_legs(remaining)
+            continue
+        keys = {leg.match_key for leg in subset}
+        used_match_keys.update(keys)
         tickets.append(
             AccaTicket(
                 legs=subset,
@@ -453,7 +572,7 @@ def build_independent_accas(
                 stake_share=0.0,  # filled below
             )
         )
-        remaining = [leg for leg in remaining if leg.match_id not in used_ids]
+        remaining = [leg for leg in remaining if leg.match_key not in used_match_keys]
 
         if len(remaining) < 2:
             break
@@ -475,6 +594,25 @@ def build_independent_accas(
         ticket.stake_share = share
         ticket.label = f"acca-{i + 1}-of-{len(tickets)}"
     return tickets
+
+
+def _unique_match_legs(legs: Sequence[CleanLeg]) -> list[CleanLeg]:
+    """Keep one CleanLeg per match_key (prefer stronger H2H, then mid odds)."""
+    best: dict[str, CleanLeg] = {}
+    for leg in legs:
+        key = leg.match_key
+        prev = best.get(key)
+        if prev is None:
+            best[key] = leg
+            continue
+        if leg.h2h_strong and not prev.h2h_strong:
+            best[key] = leg
+            continue
+        if prev.h2h_strong and not leg.h2h_strong:
+            continue
+        if abs(leg.odds - 1.70) < abs(prev.odds - 1.70):
+            best[key] = leg
+    return list(best.values())
 
 
 def evaluate_window(
@@ -501,11 +639,16 @@ def evaluate_window(
     else:
         session_ok = list(odds_ok)
 
+    # At most one side per fixture before H2H (avoids double-fetch + dual legs).
+    single_side, side_rej = pick_best_side_per_match(session_ok)
+    rejected.extend(side_rej)
+
     clean, h2h_rej, h2h_watch = verify_legs_h2h(
-        session_ok, h2h_client, ledger, settings=settings
+        single_side, h2h_client, ledger, settings=settings
     )
     rejected.extend(h2h_rej)
     watch_list.extend(h2h_watch)
+    rejected = dedupe_rejected(rejected)
 
     if len(clean) < 2:
         return StrategyResult(

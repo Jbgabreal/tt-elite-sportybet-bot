@@ -47,8 +47,12 @@ def make_match(
     *,
     start: str = "12:00",
     mid: str | None = None,
+    game_id: str | None = None,
+    side_index: int | None = None,
 ) -> MatchCandidate:
     match_id = mid or f"{a}|{b}|{selection}|{odds}".lower()
+    if side_index is None:
+        side_index = 0 if selection == a else 1
     return MatchCandidate(
         match_id=match_id,
         player_a=a,
@@ -56,4 +60,6 @@ def make_match(
         selection=selection,
         odds=odds,
         start_time=start,
+        game_id=game_id,
+        side_index=side_index,
     )
