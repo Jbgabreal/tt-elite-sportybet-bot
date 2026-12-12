@@ -703,3 +703,289 @@ class TestPongdataParsing:
         h2h.close()
         assert n >= 1
         assert ledger.was_swept_0_3("Misiak, Mateusz")
+
+
+# /today board that omits Mucha vs Pyrek (evening / timezone miss) but still
+# lists each player in other fixtures so board-id resolution can work.
+PONGDATA_TODAY_WITHOUT_MUCHA_PYREK = (
+    "<html><body>today "
+    r'{\"t\":1797108900,\"a\":\"Damian Fira\",\"b\":\"Mateusz Sikon\",\"meetings\":14,\"live\":false,\"href\":\"/players/h2h/fira-d-detuz356ou-vs-sikon-m-u3au1gjojy\"},'
+    r'{\"t\":1797123600,\"a\":\"Grzegorz Mucha\",\"b\":\"Michal Natkaniec\",\"meetings\":10,\"live\":false,\"href\":\"/players/h2h/mucha-g-vqtqgx8md1-vs-natkaniec-m-6ld14ix6fe\"},'
+    r'{\"t\":1797126300,\"a\":\"Dawid Pyrek\",\"b\":\"Michal Natkaniec\",\"meetings\":15,\"live\":false,\"href\":\"/players/h2h/natkaniec-m-6ld14ix6fe-vs-pyrek-d-uryg6ldsdq\"}'
+    " </body></html>"
+)
+
+PONGDATA_TOMORROW_WITH_MUCHA_PYREK = (
+    "<html><body>tomorrow "
+    r'{\"t\":1797200000,\"a\":\"Dawid Pyrek\",\"b\":\"Grzegorz Mucha\",\"meetings\":10,\"live\":false,\"href\":\"/players/h2h/mucha-g-vqtqgx8md1-vs-pyrek-d-uryg6ldsdq\"}'
+    " </body></html>"
+)
+
+PONGDATA_PLAYERS_HTML = (
+    "<html><body>players "
+    r'{\"n\":\"Grzegorz Mucha\",\"a\":\"Mucha G.\",\"s\":\"mucha-g-vqtqgx8md1\",\"l\":\"elite\",\"g\":\"D−\",\"r\":272},'
+    r'{\"n\":\"Dawid Pyrek\",\"a\":\"Pyrek D.\",\"s\":\"pyrek-d-uryg6ldsdq\",\"l\":\"elite\",\"g\":\"F+\",\"r\":286},'
+    r'{\"n\":\"Damian Fira\",\"a\":\"Fira D.\",\"s\":\"fira-d-detuz356ou\",\"l\":\"elite\",\"g\":\"C\",\"r\":10}'
+    " </body></html>"
+)
+
+PONGDATA_H2H_MUCHA_FULL = """
+<html><head>
+<meta name="description" content="Grzegorz Mucha v Dawid Pyrek. Mucha leads 8–2 over 10 meetings."/>
+</head><body>
+<table>
+<tr><th>Meetings</th><td>10</td></tr>
+<tr><th>Series</th><td>Grzegorz Mucha leads 8–2</td></tr>
+</table>
+<table>
+<tr><th>Date</th><th>Winner</th><th>Sets</th><th>Score</th></tr>
+<tr><td>Dec 6, 2026</td><td>Grzegorz Mucha</td><td>11-7 11-5 11-9</td><td>3 – 0</td></tr>
+<tr><td>Dec 6, 2026</td><td>Grzegorz Mucha</td><td>11-8 9-11 11-6 11-4</td><td>3 – 1</td></tr>
+<tr><td>Nov 29, 2026</td><td>Dawid Pyrek</td><td>9-11 11-7 6-11 8-11</td><td>1 – 3</td></tr>
+<tr><td>Nov 29, 2026</td><td>Grzegorz Mucha</td><td>11-4 11-8 11-6</td><td>3 – 0</td></tr>
+<tr><td>Nov 22, 2026</td><td>Grzegorz Mucha</td><td>11-9 11-7 9-11 11-5</td><td>3 – 1</td></tr>
+<tr><td>Nov 22, 2026</td><td>Grzegorz Mucha</td><td>12-10 11-8 11-9</td><td>3 – 0</td></tr>
+<tr><td>Nov 15, 2026</td><td>Dawid Pyrek</td><td>7-11 11-9 8-11 9-11</td><td>1 – 3</td></tr>
+<tr><td>Nov 15, 2026</td><td>Grzegorz Mucha</td><td>11-6 11-8 11-4</td><td>3 – 0</td></tr>
+<tr><td>Nov 8, 2026</td><td>Grzegorz Mucha</td><td>11-9 6-11 11-7 11-8</td><td>3 – 1</td></tr>
+<tr><td>Nov 8, 2026</td><td>Grzegorz Mucha</td><td>11-5 11-9 11-7</td><td>3 – 0</td></tr>
+</table>
+</body></html>
+"""
+
+PONGDATA_MUCHA_MATCHES = """
+<html><body>
+<table>
+<tr><th>Date</th><th>Opponent</th><th>Score</th></tr>
+<tr class="loss"><td>Dec 12, 2026</td><td>Adrian Panczyk C 11-9 11-2 11-7</td><td class="c"><b>0 – 3</b></td></tr>
+<tr class="win"><td>Dec 12, 2026</td><td>Michal Natkaniec D 11-8 11-6 11-5</td><td class="c"><b>3 – 0</b></td></tr>
+</table>
+</body></html>
+"""
+
+
+class TestPongdataTodayMissFallbacks:
+    def test_tomorrow_board_recovers_missing_today_pair(self) -> None:
+        from tt_elite_bot.h2h import H2HClient
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if url.endswith("/today"):
+                return httpx.Response(200, text=PONGDATA_TODAY_WITHOUT_MUCHA_PYREK)
+            if url.endswith("/tomorrow"):
+                return httpx.Response(200, text=PONGDATA_TOMORROW_WITH_MUCHA_PYREK)
+            if "mucha-g" in url and "pyrek-d" in url:
+                return httpx.Response(200, text=PONGDATA_H2H_MUCHA_FULL)
+            return httpx.Response(404)
+
+        transport = httpx.MockTransport(handler)
+        client = httpx.Client(transport=transport)
+        h2h = H2HClient(
+            primary_base="https://ogtabletennis.com/matches",
+            secondary_base="https://www.aiscore.com/head-to-head/table-tennis",
+            pongdata_base="https://pongdata.com",
+            recent_window=10,
+            client=client,
+        )
+        report = h2h.verify(
+            "Mucha, Grzegorz", "Pyrek, Dawid", selection="Mucha, Grzegorz"
+        )
+        h2h.close()
+        assert report.verified and not report.auto_pass
+        assert report.source == "pongdata"
+        assert report.meetings == 10
+        assert report.uses_recent
+        assert report.recent_wins_a == 8
+        assert report.recent_wins_b == 2
+
+    def test_slug_directory_fallback_for_missing_today_pair(
+        self, tmp_path
+    ) -> None:
+        from tt_elite_bot.h2h import H2HClient, recent_set_dominance
+
+        fetched: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            fetched.append(url)
+            if url.endswith("/today"):
+                # Pair absent; also omit each player so board ids cannot help.
+                return httpx.Response(
+                    200,
+                    text=(
+                        "<html><body>today "
+                        r'{\"t\":1797108900,\"a\":\"Damian Fira\",\"b\":\"Mateusz Sikon\",'
+                        r'\"meetings\":14,\"live\":false,'
+                        r'\"href\":\"/players/h2h/fira-d-detuz356ou-vs-sikon-m-u3au1gjojy\"}'
+                        " </body></html>"
+                    ),
+                )
+            if url.endswith("/tomorrow"):
+                return httpx.Response(404)
+            if url.endswith("/players"):
+                return httpx.Response(200, text=PONGDATA_PLAYERS_HTML)
+            if "mucha-g-vqtqgx8md1-vs-pyrek-d-uryg6ldsdq" in url or (
+                "pyrek-d-uryg6ldsdq-vs-mucha-g-vqtqgx8md1" in url
+            ):
+                return httpx.Response(200, text=PONGDATA_H2H_MUCHA_FULL)
+            if "/players/mucha-g-vqtqgx8md1/matches" in url:
+                return httpx.Response(200, text=PONGDATA_MUCHA_MATCHES)
+            return httpx.Response(403, text="Just a moment...")
+
+        transport = httpx.MockTransport(handler)
+        client = httpx.Client(transport=transport)
+        h2h = H2HClient(
+            primary_base="https://ogtabletennis.com/matches",
+            secondary_base="https://www.aiscore.com/head-to-head/table-tennis",
+            pongdata_base="https://pongdata.com",
+            recent_window=10,
+            client=client,
+            slug_cache_path=tmp_path / "pongdata_player_slugs.json",
+            rendered_fetch=lambda url: (_ for _ in ()).throw(
+                AssertionError("ogtt should not be needed")
+            ),
+        )
+        report = h2h.verify(
+            "Mucha, Grzegorz", "Pyrek, Dawid", selection="Mucha, Grzegorz"
+        )
+        assert report.verified and not report.auto_pass
+        assert report.source == "pongdata"
+        assert report.meetings == 10
+        assert report.wins_a == 8 and report.wins_b == 2
+        assert report.uses_recent
+        assert report.recent_meetings == 10
+        assert report.recent_wins_a == 8
+        set_wr, _sw, _sl, _share, _dw, scored = recent_set_dominance(
+            report.matches, "Mucha, Grzegorz"
+        )
+        assert scored >= 8
+        assert set_wr is not None and set_wr >= 0.7
+        assert any("/players/h2h/" in u for u in fetched)
+        assert (tmp_path / "pongdata_player_slugs.json").exists()
+
+        # Second client in the same day reuses the slug file (no /players hit).
+        fetched.clear()
+
+        def handler2(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            fetched.append(url)
+            if url.endswith("/today"):
+                return httpx.Response(
+                    200,
+                    text=(
+                        "<html><body>today "
+                        r'{\"t\":1797108900,\"a\":\"Damian Fira\",\"b\":\"Mateusz Sikon\",'
+                        r'\"meetings\":14,\"live\":false,'
+                        r'\"href\":\"/players/h2h/fira-d-detuz356ou-vs-sikon-m-u3au1gjojy\"}'
+                        " </body></html>"
+                    ),
+                )
+            if url.endswith("/tomorrow"):
+                return httpx.Response(404)
+            if url.endswith("/players"):
+                raise AssertionError("player directory should be day-cached")
+            if "mucha-g" in url and "pyrek-d" in url:
+                return httpx.Response(200, text=PONGDATA_H2H_MUCHA_FULL)
+            return httpx.Response(404)
+
+        client2 = httpx.Client(transport=httpx.MockTransport(handler2))
+        h2h2 = H2HClient(
+            primary_base="https://ogtabletennis.com/matches",
+            secondary_base="https://www.aiscore.com/head-to-head/table-tennis",
+            pongdata_base="https://pongdata.com",
+            client=client2,
+            slug_cache_path=tmp_path / "pongdata_player_slugs.json",
+        )
+        report2 = h2h2.verify("Mucha, Grzegorz", "Pyrek, Dawid")
+        h2h.close()
+        h2h2.close()
+        assert report2.verified
+        assert not any(u.endswith("/players") for u in fetched)
+
+    def test_board_id_fallback_without_directory(self) -> None:
+        """Resolve slugs from other /today fixtures when the pair itself is absent."""
+        from tt_elite_bot.h2h import H2HClient
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if url.endswith("/today"):
+                return httpx.Response(200, text=PONGDATA_TODAY_WITHOUT_MUCHA_PYREK)
+            if url.endswith("/tomorrow"):
+                return httpx.Response(404)
+            if url.endswith("/players"):
+                raise AssertionError("directory not needed when board ids exist")
+            if "mucha-g" in url and "pyrek-d" in url:
+                return httpx.Response(200, text=PONGDATA_H2H_MUCHA_FULL)
+            return httpx.Response(404)
+
+        transport = httpx.MockTransport(handler)
+        client = httpx.Client(transport=transport)
+        h2h = H2HClient(
+            primary_base="https://ogtabletennis.com/matches",
+            secondary_base="https://www.aiscore.com/head-to-head/table-tennis",
+            pongdata_base="https://pongdata.com",
+            client=client,
+        )
+        report = h2h.verify("Pyrek, Dawid", "Mucha, Grzegorz")
+        h2h.close()
+        assert report.verified
+        assert report.source == "pongdata"
+        assert report.meetings == 10
+
+    def test_fail_closed_when_slugs_unresolved(self) -> None:
+        from tt_elite_bot.h2h import H2HClient
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if url.endswith("/today"):
+                return httpx.Response(
+                    200,
+                    text=(
+                        "<html><body>today "
+                        r'{\"t\":1,\"a\":\"Damian Fira\",\"b\":\"Mateusz Sikon\",'
+                        r'\"meetings\":14,\"live\":false,'
+                        r'\"href\":\"/players/h2h/fira-d-detuz356ou-vs-sikon-m-u3au1gjojy\"}'
+                        " </body></html>"
+                    ),
+                )
+            if url.endswith("/tomorrow"):
+                return httpx.Response(404)
+            if url.endswith("/players"):
+                return httpx.Response(
+                    200,
+                    text=(
+                        "<html><body>players "
+                        r'{\"n\":\"Damian Fira\",\"a\":\"Fira D.\",\"s\":\"fira-d-detuz356ou\"}'
+                        " </body></html>"
+                    ),
+                )
+            return httpx.Response(403, text="Just a moment...")
+
+        transport = httpx.MockTransport(handler)
+        client = httpx.Client(transport=transport)
+        h2h = H2HClient(
+            primary_base="https://ogtabletennis.com/matches",
+            secondary_base="https://www.aiscore.com/head-to-head/table-tennis",
+            pongdata_base="https://pongdata.com",
+            client=client,
+        )
+        report = h2h.verify("Mucha, Grzegorz", "Pyrek, Dawid")
+        h2h.close()
+        assert report.auto_pass
+        assert not report.verified
+        assert "unresolved slugs" in report.reason.lower() or "not found on /today" in report.reason.lower()
+
+    def test_parse_players_directory(self) -> None:
+        from tt_elite_bot.h2h import (
+            parse_pongdata_players,
+            resolve_pongdata_player_slug,
+        )
+
+        players = parse_pongdata_players(PONGDATA_PLAYERS_HTML)
+        assert len(players) >= 3
+        assert resolve_pongdata_player_slug(players, "Mucha, Grzegorz") == (
+            "mucha-g-vqtqgx8md1"
+        )
+        assert resolve_pongdata_player_slug(players, "Pyrek, Dawid") == (
+            "pyrek-d-uryg6ldsdq"
+        )

@@ -598,6 +598,8 @@ class DashboardService:
             pongdata_base=settings.h2h_pongdata_base,
             lookback=settings.h2h_lookback,
             recent_window=settings.h2h_recent_window,
+            slug_cache_path=self.ledger.db_path.parent
+            / "pongdata_player_slugs.json",
         )
         try:
             self._set_scan(phase="browser", message="Opening SportyBet…")
@@ -723,6 +725,7 @@ class DashboardService:
                     {
                         "match": f"{m.player_a} vs {m.player_b}",
                         "selection": m.selection,
+                        "odds": f"{m.odds:.2f}",
                         "reason": reason,
                     }
                     for m, reason in result.rejected
@@ -742,6 +745,9 @@ class DashboardService:
                     booking_codes=booking_codes,
                     tickets=[a.model_dump() for a in accas],
                     watch=[w.model_dump() for w in watch],
+                    clean_legs=[leg.model_dump() for leg in clean_legs],
+                    rejected=rejected,
+                    source="web",
                 )
                 self.ledger.log_activity(
                     f"Scan {out.status}: {out.reason}",

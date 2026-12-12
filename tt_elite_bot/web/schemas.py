@@ -128,7 +128,7 @@ class ScanResultOut(BaseModel):
     clean_legs: list[LegOut] = Field(default_factory=list)
     accas: list[AccaOut] = Field(default_factory=list)
     watch_list: list[WatchOut] = Field(default_factory=list)
-    rejected: list[dict[str, str]] = Field(default_factory=list)
+    rejected: list[dict[str, Any]] = Field(default_factory=list)
     booking_codes: list[str] = Field(default_factory=list)
 
 

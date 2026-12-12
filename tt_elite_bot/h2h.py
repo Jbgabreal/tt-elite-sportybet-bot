@@ -1,7 +1,8 @@
 """H2H verification: pongdata (HTTP) + ogtabletennis board + aiscore/scores24.
 
-Preferred path is plain-HTTP ``pongdata.com`` (today board + H2H pages + player
-match lists for same-day 0–3 sweeps). ``ogtabletennis.com/matches`` remains a
+Preferred path is plain-HTTP ``pongdata.com`` (``/today`` + ``/tomorrow``
+boards, player-directory slug fallback, H2H pages, and player match lists for
+same-day 0–3 sweeps). ``ogtabletennis.com/matches`` remains a
 Playwright-rendered backup/cross-check. Cloudflare still blocks many ogtt /
 aiscore / scores24 slug URLs. Fail-closed: unverifiable / <2 meetings →
 ``auto_pass=True`` (strategy rejects clean legs).
@@ -9,11 +10,13 @@ aiscore / scores24 slug URLs. Fail-closed: unverifiable / <2 meetings →
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from pathlib import Path
 from typing import Callable, Optional, Sequence
 from urllib.parse import urljoin
 
@@ -699,6 +702,17 @@ _PONGDATA_H2H_HREF_RE = re.compile(
     r"/players/h2h/([a-z0-9\-]+)-vs-([a-z0-9\-]+)", re.IGNORECASE
 )
 
+# Player directory RSC payload: {"n":"Grzegorz Mucha","a":"Mucha G.","s":"mucha-g-…"}
+_PONGDATA_PLAYER_JSON_RE = re.compile(
+    r'\\"n\\":\\"(?P<n>[^\\"]+)\\"'
+    r'(?:,\\"a\\":\\"(?P<a>[^\\"]*)\\")?'
+    r',\\"s\\":\\"(?P<s>[a-z0-9\-]+)\\"',
+)
+_PONGDATA_PLAYER_ANCHOR_RE = re.compile(
+    r'href="/players/([a-z0-9\-]+)"[^>]*>([^<]+)</a>',
+    re.IGNORECASE,
+)
+
 _PONGDATA_SERIES_LEADS_RE = re.compile(
     r"([A-Za-zÀ-ž][A-Za-zÀ-ž'\.\-\s]*?)\s+leads\s+(\d+)[–\-](\d+)",
     re.IGNORECASE,
@@ -726,6 +740,15 @@ class PongdataFixture:
     player_id_a: Optional[str] = None
     player_id_b: Optional[str] = None
     kickoff_ts: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class PongdataPlayerRef:
+    """One player from ``pongdata.com/players`` (directory / search index)."""
+
+    name: str
+    slug: str
+    abbr: str = ""
 
 
 @dataclass(frozen=True)
@@ -806,24 +829,110 @@ def parse_pongdata_today(html: str) -> list[PongdataFixture]:
     return fixtures
 
 
+def _pongdata_fixture_rank(fix: PongdataFixture) -> tuple[int, int, int]:
+    """Prefer rows with an H2H href and a usable meeting count."""
+    return (
+        1 if fix.href else 0,
+        1 if fix.meetings >= 2 else 0,
+        int(fix.meetings or 0),
+    )
+
+
 def find_pongdata_fixture(
     fixtures: Sequence[PongdataFixture], player_a: str, player_b: str
 ) -> Optional[PongdataFixture]:
-    """Match a SportyBet fixture to a pongdata today-board entry."""
+    """Match a SportyBet fixture to a pongdata board entry.
+
+    When the same pair appears multiple times (null-href vs linked rows),
+    prefer the entry with an H2H ``href`` and the richest meeting count.
+    """
+    matches: list[PongdataFixture] = []
     for fix in fixtures:
         if names_match(fix.name_a, player_a) and names_match(fix.name_b, player_b):
-            return fix
+            matches.append(fix)
+            continue
         if names_match(fix.name_a, player_b) and names_match(fix.name_b, player_a):
-            return fix
-    # Surname-only fallback when given names differ slightly
-    sa, sb = surname_token(player_a), surname_token(player_b)
-    if not sa or not sb:
+            matches.append(fix)
+    if not matches:
+        # Surname-only fallback when given names differ slightly
+        sa, sb = surname_token(player_a), surname_token(player_b)
+        if not sa or not sb:
+            return None
+        for fix in fixtures:
+            fa, fb = surname_token(fix.name_a), surname_token(fix.name_b)
+            if {fa, fb} == {sa, sb}:
+                matches.append(fix)
+    if not matches:
         return None
-    for fix in fixtures:
-        fa, fb = surname_token(fix.name_a), surname_token(fix.name_b)
-        if {fa, fb} == {sa, sb}:
-            return fix
+    return max(matches, key=_pongdata_fixture_rank)
+
+
+def parse_pongdata_players(html: str) -> list[PongdataPlayerRef]:
+    """Parse the player directory / search index embedded in ``/players``."""
+    if not html:
+        return []
+    out: list[PongdataPlayerRef] = []
+    seen: set[str] = set()
+    for m in _PONGDATA_PLAYER_JSON_RE.finditer(html):
+        slug = (m.group("s") or "").strip().lower()
+        name = (m.group("n") or "").strip()
+        abbr = (m.group("a") or "").strip()
+        if not slug or not name or slug in seen:
+            continue
+        seen.add(slug)
+        out.append(PongdataPlayerRef(name=name, slug=slug, abbr=abbr))
+    for m in _PONGDATA_PLAYER_ANCHOR_RE.finditer(html):
+        slug = (m.group(1) or "").strip().lower()
+        name = (m.group(2) or "").strip()
+        if not slug or not name or slug in seen:
+            continue
+        if slug in {"leagues", "results", "search", "h2h"}:
+            continue
+        seen.add(slug)
+        out.append(PongdataPlayerRef(name=name, slug=slug))
+    return out
+
+
+def _given_initial(name: str) -> str:
+    sur = surname_token(name)
+    tokens = [t for t in name_tokens(name) if t and t != sur]
+    return tokens[0][:1] if tokens else ""
+
+
+def resolve_pongdata_player_slug(
+    players: Sequence[PongdataPlayerRef], player_name: str
+) -> Optional[str]:
+    """Resolve a SportyBet name to a pongdata player slug via the directory."""
+    if not player_name or not players:
+        return None
+    for player in players:
+        if names_match(player.name, player_name):
+            return player.slug
+    sur = surname_token(player_name)
+    initial = _given_initial(player_name)
+    if not sur:
+        return None
+    for player in players:
+        if surname_token(player.name) != sur:
+            continue
+        if initial and _given_initial(player.name) == initial:
+            return player.slug
+        parts = player.slug.split("-")
+        if initial and len(parts) >= 2 and parts[0] == sur and parts[1] == initial:
+            return player.slug
     return None
+
+
+def build_pongdata_h2h_hrefs(slug_a: str, slug_b: str) -> list[str]:
+    """Return both H2H path orientations for a slug pair."""
+    a = (slug_a or "").strip().strip("/")
+    b = (slug_b or "").strip().strip("/")
+    if not a or not b or a == b:
+        return []
+    return [
+        f"/players/h2h/{a}-vs-{b}",
+        f"/players/h2h/{b}-vs-{a}",
+    ]
 
 
 def parse_pongdata_h2h_series(
@@ -1010,13 +1119,36 @@ def parse_pongdata_player_matches(
 def resolve_pongdata_player_id(
     fixtures: Sequence[PongdataFixture], player_name: str
 ) -> Optional[str]:
-    """Resolve a SportyBet / Given-Family name to a pongdata player id via /today."""
+    """Resolve a SportyBet / Given-Family name to a pongdata player id via boards."""
     for fix in fixtures:
         if names_match(fix.name_a, player_name) and fix.player_id_a:
             return fix.player_id_a
         if names_match(fix.name_b, player_name) and fix.player_id_b:
             return fix.player_id_b
     return None
+
+
+def merge_pongdata_fixtures(
+    *groups: Sequence[PongdataFixture],
+) -> list[PongdataFixture]:
+    """Deduplicate board fixtures, keeping the richest href/meetings row."""
+    best: dict[tuple[str, str, int], PongdataFixture] = {}
+    order: list[tuple[str, str, int]] = []
+    for group in groups:
+        for fix in group:
+            key = (
+                fix.name_a.lower(),
+                fix.name_b.lower(),
+                int(fix.kickoff_ts or 0),
+            )
+            prev = best.get(key)
+            if prev is None:
+                best[key] = fix
+                order.append(key)
+                continue
+            if _pongdata_fixture_rank(fix) > _pongdata_fixture_rank(prev):
+                best[key] = fix
+    return [best[k] for k in order]
 
 
 def _parse_score_pairs(text: str) -> list[tuple[str, str, str]]:
@@ -1208,6 +1340,7 @@ class H2HClient:
         client: Optional[httpx.Client] = None,
         browser_fetch: Optional[BrowserFetchFn] = None,
         rendered_fetch: Optional[RenderedFetchFn] = None,
+        slug_cache_path: Optional[Path | str] = None,
     ) -> None:
         self.primary_base = primary_base
         self.secondary_base = secondary_base
@@ -1223,11 +1356,18 @@ class H2HClient:
         )
         self.browser_fetch = browser_fetch
         self.rendered_fetch = rendered_fetch
+        self.slug_cache_path = (
+            Path(slug_cache_path) if slug_cache_path is not None else None
+        )
         self._cache: dict[str, H2HReport] = {}
         self._ogtt_board: Optional[list[OgttBoardCard]] = None
         self._ogtt_board_status: str = "not_loaded"
         self._pongdata_today: Optional[list[PongdataFixture]] = None
         self._pongdata_today_status: str = "not_loaded"
+        self._pongdata_tomorrow: Optional[list[PongdataFixture]] = None
+        self._pongdata_tomorrow_status: str = "not_loaded"
+        self._pongdata_players: Optional[list[PongdataPlayerRef]] = None
+        self._pongdata_players_status: str = "not_loaded"
         self._pongdata_player_cache: dict[str, list[PongdataScoreline]] = {}
         self._failures: dict[str, list[str]] = {}
 
@@ -1263,6 +1403,10 @@ class H2HClient:
         self._ogtt_board_status = "not_loaded"
         self._pongdata_today = None
         self._pongdata_today_status = "not_loaded"
+        self._pongdata_tomorrow = None
+        self._pongdata_tomorrow_status = "not_loaded"
+        self._pongdata_players = None
+        self._pongdata_players_status = "not_loaded"
         self._pongdata_player_cache.clear()
 
     def _fetch(self, url: str) -> Optional[str]:
@@ -1394,67 +1538,144 @@ class H2HClient:
             recent_window=self.recent_window,
         )
 
+    def _load_pongdata_board(
+        self, path: str
+    ) -> tuple[list[PongdataFixture], str]:
+        """Fetch and parse a pongdata schedule board (``/today``, ``/tomorrow``)."""
+        url = f"{self.pongdata_base}/{path.lstrip('/')}"
+        html = self._fetch_httpx(url)
+        if not html:
+            return [], "unavailable"
+        fixtures = parse_pongdata_today(html)
+        status = f"ok:{len(fixtures)}" if fixtures else "empty"
+        logger.info("pongdata /%s loaded: %s fixtures (%s)", path, len(fixtures), status)
+        return fixtures, status
+
     def _load_pongdata_today(self) -> list[PongdataFixture]:
         if self._pongdata_today is not None:
             return self._pongdata_today
-        url = f"{self.pongdata_base}/today"
-        html = self._fetch_httpx(url)
-        if not html:
-            self._pongdata_today = []
-            self._pongdata_today_status = "unavailable"
-            logger.warning("pongdata /today unavailable")
-            return self._pongdata_today
-        fixtures = parse_pongdata_today(html)
+        fixtures, status = self._load_pongdata_board("today")
         self._pongdata_today = fixtures
-        self._pongdata_today_status = (
-            f"ok:{len(fixtures)}" if fixtures else "empty"
-        )
-        logger.info(
-            "pongdata /today loaded: %s fixtures (%s)",
-            len(fixtures),
-            self._pongdata_today_status,
-        )
+        self._pongdata_today_status = status
+        if status == "unavailable":
+            logger.warning("pongdata /today unavailable")
         return fixtures
 
-    def fetch_pongdata(
-        self, player_a: str, player_b: str, *, key: str
-    ) -> Optional[H2HReport]:
-        """Resolve H2H via pongdata.com/today + H2H page (plain HTTP)."""
-        fixtures = self._load_pongdata_today()
-        if not fixtures:
-            self._note_failure(
-                key, "pongdata", f"today {self._pongdata_today_status}"
+    def _load_pongdata_tomorrow(self) -> list[PongdataFixture]:
+        """Chicago-date boundary fallback. Soft-fails when ``/tomorrow`` is absent."""
+        if self._pongdata_tomorrow is not None:
+            return self._pongdata_tomorrow
+        fixtures, status = self._load_pongdata_board("tomorrow")
+        self._pongdata_tomorrow = fixtures
+        self._pongdata_tomorrow_status = status
+        return fixtures
+
+    def _pongdata_boards(self) -> list[PongdataFixture]:
+        return merge_pongdata_fixtures(
+            self._load_pongdata_today(),
+            self._load_pongdata_tomorrow(),
+        )
+
+    def _read_slug_file_cache(self) -> Optional[list[PongdataPlayerRef]]:
+        path = self.slug_cache_path
+        if path is None or not path.exists():
+            return None
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.info("pongdata slug cache unreadable (%s): %s", path, exc)
+            return None
+        if not isinstance(payload, dict):
+            return None
+        if payload.get("day") != date.today().isoformat():
+            return None
+        rows = payload.get("players") or []
+        out: list[PongdataPlayerRef] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            name = str(row.get("name") or "").strip()
+            slug = str(row.get("slug") or "").strip().lower()
+            abbr = str(row.get("abbr") or "").strip()
+            if name and slug:
+                out.append(PongdataPlayerRef(name=name, slug=slug, abbr=abbr))
+        return out or None
+
+    def _write_slug_file_cache(self, players: Sequence[PongdataPlayerRef]) -> None:
+        path = self.slug_cache_path
+        if path is None:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "day": date.today().isoformat(),
+                "players": [
+                    {"name": p.name, "slug": p.slug, "abbr": p.abbr} for p in players
+                ],
+            }
+            path.write_text(json.dumps(payload), encoding="utf-8")
+        except OSError as exc:
+            logger.info("pongdata slug cache write failed (%s): %s", path, exc)
+
+    def _load_pongdata_players(self) -> list[PongdataPlayerRef]:
+        if self._pongdata_players is not None:
+            return self._pongdata_players
+        cached = self._read_slug_file_cache()
+        if cached is not None:
+            self._pongdata_players = cached
+            self._pongdata_players_status = f"cache:{len(cached)}"
+            logger.info(
+                "pongdata player directory loaded from day cache: %s",
+                len(cached),
             )
-            return None
-        fix = find_pongdata_fixture(fixtures, player_a, player_b)
-        if fix is None:
-            self._note_failure(key, "pongdata", "not found on /today")
-            return None
-        if fix.meetings < 2 or not fix.href:
-            self._note_failure(
-                key,
-                "pongdata",
-                f"thin sample ({fix.meetings} meetings)"
-                if fix.meetings < 2
-                else "no h2h href",
-            )
-            return None
-        url = urljoin(self.pongdata_base + "/", fix.href.lstrip("/"))
+            return cached
+        url = f"{self.pongdata_base}/players"
         html = self._fetch_httpx(url)
         if not html:
-            self._note_failure(key, "pongdata", "h2h page empty/blocked")
-            return None
+            self._pongdata_players = []
+            self._pongdata_players_status = "unavailable"
+            logger.warning("pongdata /players unavailable")
+            return self._pongdata_players
+        players = parse_pongdata_players(html)
+        self._pongdata_players = players
+        self._pongdata_players_status = (
+            f"ok:{len(players)}" if players else "empty"
+        )
+        if players:
+            self._write_slug_file_cache(players)
+        logger.info(
+            "pongdata /players loaded: %s (%s)",
+            len(players),
+            self._pongdata_players_status,
+        )
+        return players
+
+    def _resolve_pongdata_slug(
+        self, player_name: str, boards: Sequence[PongdataFixture]
+    ) -> Optional[str]:
+        """Resolve a player slug from board hrefs first, then the directory."""
+        from_board = resolve_pongdata_player_id(boards, player_name)
+        if from_board:
+            return from_board
+        return resolve_pongdata_player_slug(
+            self._load_pongdata_players(), player_name
+        )
+
+    def _report_from_pongdata_h2h_html(
+        self,
+        html: str,
+        player_a: str,
+        player_b: str,
+        *,
+        url: str,
+    ) -> tuple[Optional[H2HReport], str]:
+        """Parse a pongdata H2H page into a report, or return an error detail."""
         parsed = parse_pongdata_h2h_series(html, player_a, player_b)
         if parsed is None:
-            self._note_failure(key, "pongdata", "series unparseable")
-            return None
+            return None, "series unparseable"
         wins_a, wins_b, meetings = parsed
         if meetings < 2 or wins_a + wins_b < 2:
-            self._note_failure(
-                key, "pongdata", f"thin sample ({meetings} meetings)"
-            )
-            return None
-        # Prefer newest-first individual meetings (recent window) when present.
+            return None, f"thin sample ({meetings} meetings)"
         recent_matches = parse_pongdata_h2h_meetings(
             html,
             player_a,
@@ -1484,7 +1705,118 @@ class H2HClient:
                 lookback=self.lookback,
                 recent_window=self.recent_window,
             )
-        return report
+        return report, ""
+
+    def _fetch_pongdata_h2h_hrefs(
+        self,
+        hrefs: Sequence[str],
+        player_a: str,
+        player_b: str,
+        *,
+        key: str,
+    ) -> Optional[H2HReport]:
+        last_detail = "h2h page empty/blocked"
+        seen: set[str] = set()
+        for href in hrefs:
+            path = (href or "").strip()
+            if not path or path in seen:
+                continue
+            seen.add(path)
+            url = urljoin(self.pongdata_base + "/", path.lstrip("/"))
+            html = self._fetch_httpx(url)
+            if not html:
+                continue
+            report, detail = self._report_from_pongdata_h2h_html(
+                html, player_a, player_b, url=url
+            )
+            if report is not None:
+                return report
+            last_detail = detail or last_detail
+        self._note_failure(key, "pongdata", last_detail)
+        return None
+
+    def fetch_pongdata(
+        self, player_a: str, player_b: str, *, key: str
+    ) -> Optional[H2HReport]:
+        """Resolve H2H via pongdata boards, player slugs, then the H2H page.
+
+        Primary path uses ``/today``. When the pair is missing (Chicago evening
+        boundary) or lacks an H2H href, falls back to ``/tomorrow`` and then to
+        the cached ``/players`` slug directory for a direct
+        ``/players/h2h/<slug_a>-vs-<slug_b>`` fetch (both orders).
+        """
+        boards = self._pongdata_boards()
+        if not boards and self._pongdata_today_status == "unavailable":
+            # Still allow slug-directory fallback when schedule boards are down.
+            logger.info(
+                "pongdata boards unavailable (%s / %s); trying player directory",
+                self._pongdata_today_status,
+                self._pongdata_tomorrow_status,
+            )
+
+        fix = find_pongdata_fixture(boards, player_a, player_b) if boards else None
+        if fix is not None and fix.meetings < 2 and fix.href:
+            # Board already reports a thin sample; confirm via the H2H page.
+            report = self._fetch_pongdata_h2h_hrefs(
+                [fix.href], player_a, player_b, key=key
+            )
+            if report is not None:
+                return report
+            self._note_failure(
+                key, "pongdata", f"thin sample ({fix.meetings} meetings)"
+            )
+            return None
+
+        if fix is not None and fix.href and fix.meetings >= 2:
+            return self._fetch_pongdata_h2h_hrefs(
+                [fix.href], player_a, player_b, key=key
+            )
+
+        # Missing from boards, or present without href → resolve slugs.
+        slug_a = self._resolve_pongdata_slug(player_a, boards)
+        slug_b = self._resolve_pongdata_slug(player_b, boards)
+        if not slug_a or not slug_b:
+            missing = [
+                name
+                for name, slug in ((player_a, slug_a), (player_b, slug_b))
+                if not slug
+            ]
+            if fix is None:
+                detail = (
+                    "not found on /today"
+                    if self._pongdata_tomorrow_status
+                    in {"unavailable", "empty", "not_loaded"}
+                    else "not found on /today or /tomorrow"
+                )
+                detail = f"{detail}; unresolved slugs: {', '.join(missing)}"
+            else:
+                detail = (
+                    f"no h2h href; unresolved slugs: {', '.join(missing)}"
+                )
+            self._note_failure(key, "pongdata", detail)
+            return None
+
+        hrefs = build_pongdata_h2h_hrefs(slug_a, slug_b)
+        if fix is not None and fix.meetings < 2:
+            # Slug path still consulted; page decides thin-sample fail-closed.
+            report = self._fetch_pongdata_h2h_hrefs(
+                hrefs, player_a, player_b, key=key
+            )
+            if report is None:
+                self._note_failure(
+                    key, "pongdata", f"thin sample ({fix.meetings} meetings)"
+                )
+            return report
+
+        logger.info(
+            "pongdata slug fallback for %s vs %s → %s",
+            player_a,
+            player_b,
+            hrefs[0] if hrefs else "?",
+        )
+        return self._fetch_pongdata_h2h_hrefs(
+            hrefs, player_a, player_b, key=key
+        )
 
     def _fetch_pongdata_player_matches(
         self, player_id: str, player_name: str
@@ -1514,10 +1846,7 @@ class H2HClient:
         record = getattr(ledger, "record_leg_scoreline", None)
         if not callable(record):
             return 0
-        fixtures = self._load_pongdata_today()
-        if not fixtures:
-            return 0
-
+        fixtures = self._pongdata_boards()
         # Unique SportyBet selections / players appearing in this window.
         sporty_names: list[str] = []
         seen_names: set[str] = set()
@@ -1534,7 +1863,7 @@ class H2HClient:
 
         recorded = 0
         for sporty in sporty_names:
-            pid = resolve_pongdata_player_id(fixtures, sporty)
+            pid = self._resolve_pongdata_slug(sporty, fixtures)
             if not pid:
                 continue
             rows = self._fetch_pongdata_player_matches(pid, sporty)

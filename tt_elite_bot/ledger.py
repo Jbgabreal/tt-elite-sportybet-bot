@@ -155,10 +155,27 @@ class Ledger:
                     reason TEXT NOT NULL,
                     booking_codes_json TEXT,
                     tickets_json TEXT,
-                    watch_json TEXT
+                    watch_json TEXT,
+                    clean_json TEXT,
+                    rejected_json TEXT,
+                    source TEXT
                 );
                 """
             )
+            self._ensure_column(conn, "scan_history", "clean_json", "TEXT")
+            self._ensure_column(conn, "scan_history", "rejected_json", "TEXT")
+            self._ensure_column(conn, "scan_history", "source", "TEXT")
+
+    @staticmethod
+    def _ensure_column(
+        conn: sqlite3.Connection, table: str, column: str, decl: str
+    ) -> None:
+        cols = {
+            str(row[1])
+            for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        if column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
 
     # --- meta / kill switch / consecutive losses ---
 
@@ -611,6 +628,11 @@ class Ledger:
                 )
             return out
 
+    @property
+    def scan_audit_path(self) -> Path:
+        """Lightweight JSONL audit log beside the SQLite ledger."""
+        return self.db_path.parent / "scan_audit.jsonl"
+
     def record_scan(
         self,
         *,
@@ -619,30 +641,66 @@ class Ledger:
         booking_codes: Optional[list[str]] = None,
         tickets: Optional[list[dict[str, Any]]] = None,
         watch: Optional[list[dict[str, Any]]] = None,
-    ) -> None:
+        clean_legs: Optional[list[dict[str, Any]]] = None,
+        rejected: Optional[list[dict[str, Any]]] = None,
+        source: str = "web",
+    ) -> dict[str, Any]:
+        """Persist a scan summary for PASS/QUALIFY audit (SQLite + JSONL)."""
+        created_at = _utc_now()
+        booking_codes = booking_codes or []
+        tickets = tickets or []
+        watch = watch or []
+        clean_legs = clean_legs or []
+        rejected = rejected or []
         with self._conn() as conn:
-            conn.execute(
+            cur = conn.execute(
                 """
                 INSERT INTO scan_history(
-                    created_at, status, reason, booking_codes_json, tickets_json, watch_json
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    created_at, status, reason, booking_codes_json, tickets_json,
+                    watch_json, clean_json, rejected_json, source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    _utc_now(),
+                    created_at,
                     status,
                     reason,
-                    json.dumps(booking_codes or []),
-                    json.dumps(tickets or []),
-                    json.dumps(watch or []),
+                    json.dumps(booking_codes),
+                    json.dumps(tickets),
+                    json.dumps(watch),
+                    json.dumps(clean_legs),
+                    json.dumps(rejected),
+                    source,
                 ),
             )
+            row_id = int(cur.lastrowid)
+        entry = {
+            "id": row_id,
+            "created_at": created_at,
+            "status": status,
+            "reason": reason,
+            "pass_reason": reason if status == "PASS" else None,
+            "booking_codes": booking_codes,
+            "tickets": tickets,
+            "watch": watch,
+            "clean_legs": clean_legs,
+            "rejected": rejected,
+            "source": source,
+        }
+        try:
+            self.scan_audit_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.scan_audit_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=True) + "\n")
+        except OSError:
+            # SQLite row is the source of truth; JSONL is best-effort.
+            pass
+        return entry
 
     def list_scans(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._conn() as conn:
             rows = conn.execute(
                 """
                 SELECT id, created_at, status, reason, booking_codes_json,
-                       tickets_json, watch_json
+                       tickets_json, watch_json, clean_json, rejected_json, source
                 FROM scan_history
                 ORDER BY id DESC
                 LIMIT ?
@@ -651,15 +709,26 @@ class Ledger:
             ).fetchall()
             out: list[dict[str, Any]] = []
             for r in rows:
+                status = r["status"]
+                reason = r["reason"]
+                keys = r.keys()
                 out.append(
                     {
                         "id": r["id"],
                         "created_at": r["created_at"],
-                        "status": r["status"],
-                        "reason": r["reason"],
+                        "status": status,
+                        "reason": reason,
+                        "pass_reason": reason if status == "PASS" else None,
                         "booking_codes": json.loads(r["booking_codes_json"] or "[]"),
                         "tickets": json.loads(r["tickets_json"] or "[]"),
                         "watch": json.loads(r["watch_json"] or "[]"),
+                        "clean_legs": json.loads(r["clean_json"] or "[]")
+                        if "clean_json" in keys
+                        else [],
+                        "rejected": json.loads(r["rejected_json"] or "[]")
+                        if "rejected_json" in keys
+                        else [],
+                        "source": (r["source"] if "source" in keys else None) or "web",
                     }
                 )
             return out
