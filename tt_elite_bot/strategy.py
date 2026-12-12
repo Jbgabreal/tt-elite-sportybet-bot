@@ -1,12 +1,12 @@
 """Odds filters, H2H-aware leg scoring, and accumulator builder (accas only).
 
-Bukola 2026-12-12 strategy notes:
+Bukola 2026-12-12 strategy notes (tightened):
 - Do not chase 1–2 match same-day streaks; same-day form is primarily a veto
   against players swept 0–3 or collapsing today.
-- Weight real recent H2H separation heavily (~65%+ across ≥4–5 meetings)
-  over 50/50 coin flips.
-- Prefer clean 2-folds (3.00+) over stretching to a 3rd coin-flip leg just
-  to hit 4.00–5.00+.
+- CLEAN legs require verified H2H with ≥65% win rate across ≥4 meetings.
+  Coin-flip / weak / sub-threshold H2H never enters clean_legs or accas —
+  watch-list (or reject) only.
+- Prefer clean 2-folds (3.00+) over stretching tickets.
 """
 
 from __future__ import annotations
@@ -345,7 +345,7 @@ def verify_legs_h2h(
     settings: Optional[Settings] = None,
 ) -> tuple[list[CleanLeg], list[tuple[MatchCandidate, str]], list[WatchItem]]:
     """
-    Attach H2H reports and apply separation weighting.
+    Attach H2H reports and apply a strict clean-leg separation gate.
 
     FAIL CLOSED (Bukola live-scan hard rule):
     - When an H2H client is wired, any unverifiable / failed lookup OR
@@ -354,11 +354,16 @@ def verify_legs_h2h(
     - When ``h2h_client`` is None (unit tests / H2H disabled), verification is
       skipped and odds-qualified legs stay eligible.
 
-    - Strong separation (~65%+ across ≥4–5 meetings) is preferred.
-    - Coin-flip H2H stays eligible for 2-folds but is watch-listed and must not
-      stretch a ticket to chase higher total odds.
-    - Adverse verified H2H + cold session form → hard reject.
-    - Lopsided H2H vs cold form → watch list.
+    CLEAN legs (acca-eligible) require ALL of:
+    - Odds already in sweet spot (caller filtered)
+    - Verified H2H with ≥ ``h2h_min_meetings`` and win rate ≥ ``h2h_strong_win_rate``
+    - Not vetoed earlier by a same-day 0–3 sweep
+
+    Coin-flip / weak / sub-threshold verified H2H is watch-listed only —
+    never appended to ``clean`` and never used in acca construction or the
+    combined clean-legs odds product.
+    Adverse verified H2H + cold session form → hard reject.
+    Strong H2H vs cold form → clean + watch advisory.
     """
     clean: list[CleanLeg] = []
     rejected: list[tuple[MatchCandidate, str]] = []
@@ -366,7 +371,6 @@ def verify_legs_h2h(
 
     min_meetings = settings.h2h_min_meetings if settings else 4
     strong_rate = settings.h2h_strong_win_rate if settings else 0.65
-    coin_band = settings.h2h_coin_flip_band if settings else 0.10
 
     for c in candidates:
         report: Optional[H2HReport] = None
@@ -422,12 +426,6 @@ def verify_legs_h2h(
             min_meetings=min_meetings,
             strong_rate=strong_rate,
         )
-        coin_flip = is_h2h_coin_flip(
-            win_rate,
-            meetings,
-            min_meetings=min_meetings,
-            coin_flip_band=coin_band,
-        )
 
         # Verified adverse separation + cold/swept session form → reject
         if (
@@ -454,8 +452,34 @@ def verify_legs_h2h(
             )
             continue
 
+        # Strict gate: only strong H2H separation may enter clean_legs / accas.
+        if not strong:
+            if meetings < min_meetings:
+                watch_reason = (
+                    f"Insufficient H2H sample ({meetings} meetings < {min_meetings})"
+                )
+            elif win_rate is not None:
+                watch_reason = (
+                    f"Coin-flip / weak H2H ({wins}W-{losses}L, "
+                    f"{win_rate:.0%} < {strong_rate:.0%})"
+                )
+            else:
+                watch_reason = (
+                    f"Weak / incomplete H2H ({wins}W-{losses}L across {meetings})"
+                )
+            watch.append(
+                WatchItem(
+                    match=c,
+                    reason=watch_reason,
+                    h2h_win_rate=win_rate,
+                    h2h_meetings=meetings,
+                    form_note=form_note,
+                )
+            )
+            continue
+
         watch_reason = ""
-        if strong and penalty >= 1.5:
+        if penalty >= 1.5:
             watch_reason = (
                 f"Lopsided H2H ({wins}W-{losses}L, {win_rate:.0%}) vs cold same-day form"
             )
@@ -468,29 +492,13 @@ def verify_legs_h2h(
                     form_note=form_note,
                 )
             )
-        elif coin_flip:
-            watch_reason = (
-                f"Coin-flip H2H ({wins}W-{losses}L across {meetings}); "
-                "do not stretch tickets with this leg"
-            )
-            watch.append(
-                WatchItem(
-                    match=c,
-                    reason=watch_reason,
-                    h2h_win_rate=win_rate,
-                    h2h_meetings=meetings,
-                    form_note=form_note,
-                )
-            )
 
-        reason = report.reason
-        if strong and win_rate is not None:
-            reason = (
-                f"Strong H2H separation ({wins}W-{losses}L, {win_rate:.0%} "
-                f"across {meetings})"
-            )
-        elif coin_flip and win_rate is not None:
-            reason = f"Coin-flip H2H ({wins}W-{losses}L across {meetings})"
+        reason = (
+            f"Strong H2H separation ({wins}W-{losses}L, {win_rate:.0%} "
+            f"across {meetings})"
+            if win_rate is not None
+            else report.reason
+        )
 
         clean.append(
             CleanLeg(
@@ -500,8 +508,8 @@ def verify_legs_h2h(
                 session_penalty=penalty,
                 h2h_win_rate=win_rate,
                 h2h_meetings=meetings,
-                h2h_strong=strong,
-                h2h_coin_flip=coin_flip,
+                h2h_strong=True,
+                h2h_coin_flip=False,
                 form_note=form_note,
                 watch_reason=watch_reason,
             )

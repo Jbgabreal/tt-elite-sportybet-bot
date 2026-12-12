@@ -253,3 +253,6 @@ def test_scan_result_injection_roundtrip(web_env) -> None:
     out = service.inject_scan_result_for_tests(result, balance_ngn=10_000)
     assert out.accas
     assert out.accas[0].stake_ngn == 1000.0  # 10% of 10k
+    assert out.clean_legs
+    assert len(out.clean_legs) >= 2
+    assert {leg.selection for leg in out.clean_legs} >= {"A1", "A2"}

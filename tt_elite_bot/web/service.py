@@ -699,6 +699,7 @@ class DashboardService:
                         self._pending_accas = pending
                         self._pending_stakes = stakes
 
+                clean_legs = [self._serialize_leg(leg) for leg in result.clean_legs]
                 watch = self._serialize_watch(result)
                 rejected = [
                     {
@@ -711,6 +712,7 @@ class DashboardService:
                 out = ScanResultOut(
                     status=result.status,
                     reason=result.reason,
+                    clean_legs=clean_legs,
                     accas=accas,
                     watch_list=watch,
                     rejected=rejected,
@@ -1136,6 +1138,7 @@ class DashboardService:
             out = ScanResultOut(
                 status=result.status,
                 reason=result.reason,
+                clean_legs=[self._serialize_leg(leg) for leg in result.clean_legs],
                 accas=accas,
                 watch_list=self._serialize_watch(result),
             )

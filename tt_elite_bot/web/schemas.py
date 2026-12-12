@@ -117,6 +117,7 @@ class ScanStatusOut(BaseModel):
 class ScanResultOut(BaseModel):
     status: str
     reason: str
+    clean_legs: list[LegOut] = Field(default_factory=list)
     accas: list[AccaOut] = Field(default_factory=list)
     watch_list: list[WatchOut] = Field(default_factory=list)
     rejected: list[dict[str, str]] = Field(default_factory=list)
