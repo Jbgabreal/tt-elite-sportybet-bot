@@ -1,0 +1,256 @@
+"""Orchestrates scrape → strategy → guardrails → book/place → notify."""
+
+from __future__ import annotations
+
+import logging
+import time
+import uuid
+from dataclasses import dataclass
+from typing import Optional
+
+from tt_elite_bot.config import Settings
+from tt_elite_bot.guardrails import Guardrails
+from tt_elite_bot.h2h import H2HClient
+from tt_elite_bot.ledger import Ledger
+from tt_elite_bot.notifier import TelegramNotifier
+from tt_elite_bot.sportybet_driver import SessionWallError, SportyBetDriver
+from tt_elite_bot.strategy import AccaTicket, StrategyResult, evaluate_window
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class RunReport:
+    status: str
+    strategy: Optional[StrategyResult] = None
+    messages: list[str] | None = None
+    booking_codes: list[str] | None = None
+
+
+class Runner:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        confirm_live: bool = False,
+        headed: Optional[bool] = None,
+    ) -> None:
+        self.settings = settings
+        self.confirm_live = confirm_live
+        self.headed = settings.headed if headed is None else headed
+        self.ledger = Ledger(settings.sqlite_path)
+        self.guardrails = Guardrails(settings, self.ledger)
+        self.notifier = TelegramNotifier(settings)
+
+    def close(self) -> None:
+        self.notifier.close()
+
+    def run_once(self) -> RunReport:
+        messages: list[str] = []
+        booking_codes: list[str] = []
+
+        ks = self.guardrails.check_kill_switch()
+        if not ks.allowed:
+            msg = ks.reasons[0]
+            logger.error(msg)
+            self.notifier.alert_error("Kill switch", msg)
+            return RunReport(status="HALT", messages=[msg])
+
+        daily = self.guardrails.check_daily_caps()
+        if not daily.allowed:
+            msg = "; ".join(daily.reasons)
+            logger.error(msg)
+            return RunReport(status="HALT", messages=[msg])
+
+        dry_run = self.guardrails.execution_is_dry_run(self.confirm_live)
+        mode_label = "dry_run" if dry_run else "live"
+
+        h2h = H2HClient(
+            primary_base=self.settings.h2h_primary_base,
+            secondary_base=self.settings.h2h_secondary_base,
+            lookback=self.settings.h2h_lookback,
+        )
+
+        try:
+            with SportyBetDriver(
+                self.settings, headed=self.headed
+            ) as driver:
+                try:
+                    balance = driver.read_balance_and_bets()
+                except SessionWallError as exc:
+                    self.notifier.alert_session_wall(exc.kind, str(exc))
+                    return RunReport(status="ABORT_SESSION", messages=[str(exc)])
+
+                try:
+                    candidates = driver.scrape_upcoming_matches()
+                except SessionWallError as exc:
+                    self.notifier.alert_session_wall(exc.kind, str(exc))
+                    return RunReport(status="ABORT_SESSION", messages=[str(exc)])
+
+                result = evaluate_window(
+                    candidates,
+                    self.settings,
+                    ledger=self.ledger,
+                    h2h_client=h2h,
+                )
+                messages.append(result.reason)
+
+                if result.status == "PASS":
+                    self.notifier.maybe_alert_pass(result)
+                    return RunReport(
+                        status="PASS", strategy=result, messages=messages
+                    )
+
+                for ticket in result.tickets:
+                    report = self._handle_ticket(
+                        driver=driver,
+                        ticket=ticket,
+                        balance_ngn=balance.available_ngn,
+                        dry_run=dry_run,
+                        mode_label=mode_label,
+                    )
+                    messages.extend(report.messages or [])
+                    booking_codes.extend(report.booking_codes or [])
+                    # Refresh balance for next independent ticket share
+                    try:
+                        balance = driver.read_balance_and_bets()
+                    except SessionWallError as exc:
+                        self.notifier.alert_session_wall(exc.kind, str(exc))
+                        return RunReport(
+                            status="ABORT_SESSION",
+                            strategy=result,
+                            messages=messages + [str(exc)],
+                            booking_codes=booking_codes,
+                        )
+
+                return RunReport(
+                    status="QUALIFY",
+                    strategy=result,
+                    messages=messages,
+                    booking_codes=booking_codes,
+                )
+        finally:
+            h2h.close()
+
+    def _handle_ticket(
+        self,
+        *,
+        driver: SportyBetDriver,
+        ticket: AccaTicket,
+        balance_ngn: float,
+        dry_run: bool,
+        mode_label: str,
+    ) -> RunReport:
+        ticket_id = str(uuid.uuid4())
+        messages: list[str] = []
+        codes: list[str] = []
+
+        decision = self.guardrails.preflight(
+            balance_ngn=balance_ngn,
+            ticket=ticket,
+            confirm_live=self.confirm_live,
+            ticket_id=ticket_id,
+            require_live=not dry_run,
+        )
+        if not decision.allowed or decision.stake is None:
+            msg = "; ".join(decision.reasons) or "preflight denied"
+            messages.append(msg)
+            logger.warning("Ticket skipped: %s", msg)
+            return RunReport(status="SKIP", messages=messages)
+
+        stake = decision.stake.stake_ngn
+        legs_payload = [
+            {
+                "match_id": leg.match_id,
+                "player_a": leg.match.player_a,
+                "player_b": leg.match.player_b,
+                "selection": leg.selection,
+                "odds": leg.odds,
+            }
+            for leg in ticket.legs
+        ]
+
+        try:
+            if dry_run:
+                book = driver.book_bet(ticket.legs, stake)
+                codes.append(book.booking_code)
+                self.ledger.record_open_ticket(
+                    ticket_id,
+                    booking_code=book.booking_code,
+                    total_odds=ticket.total_odds,
+                    stake_ngn=stake,
+                    legs=legs_payload,
+                )
+                self.ledger.increment_daily_bet(stake)
+                self.notifier.alert_booking(
+                    booking_code=book.booking_code,
+                    stake_ngn=stake,
+                    ticket=ticket,
+                    mode=mode_label,
+                    dry_run=True,
+                )
+                messages.append(
+                    f"Booked {book.booking_code} stake=₦{stake:.2f} odds={ticket.total_odds:.2f}"
+                )
+            else:
+                # Live: still generate booking code first for the alert, then place
+                book = driver.book_bet(ticket.legs, stake)
+                codes.append(book.booking_code)
+
+                def _drift(expected_legs, **kwargs):
+                    return self.guardrails.check_odds_drift(expected_legs, **kwargs)
+
+                place = driver.place_bet(
+                    ticket.legs,
+                    stake,
+                    drift_checker=_drift,
+                    expected_total_odds=ticket.total_odds,
+                )
+                if place.aborted:
+                    msg = f"Live place aborted: {place.reason} {place.drift_reasons}"
+                    messages.append(msg)
+                    self.notifier.alert_error("Odds-drift abort", msg)
+                    return RunReport(
+                        status="ABORT_DRIFT", messages=messages, booking_codes=codes
+                    )
+
+                self.ledger.record_open_ticket(
+                    ticket_id,
+                    booking_code=book.booking_code,
+                    total_odds=ticket.total_odds,
+                    stake_ngn=stake,
+                    legs=legs_payload,
+                )
+                self.ledger.increment_daily_bet(stake)
+                self.notifier.alert_booking(
+                    booking_code=book.booking_code,
+                    stake_ngn=stake,
+                    ticket=ticket,
+                    mode=mode_label,
+                    dry_run=False,
+                )
+                messages.append(
+                    f"LIVE placed ticket {ticket_id} code={book.booking_code} "
+                    f"stake=₦{stake:.2f}"
+                )
+        except SessionWallError as exc:
+            self.notifier.alert_session_wall(exc.kind, str(exc))
+            return RunReport(status="ABORT_SESSION", messages=[str(exc)], booking_codes=codes)
+        except Exception as exc:
+            logger.exception("Ticket handling failed")
+            self.notifier.alert_error("Ticket error", str(exc))
+            return RunReport(status="ERROR", messages=[str(exc)], booking_codes=codes)
+
+        return RunReport(status="OK", messages=messages, booking_codes=codes)
+
+    def run_loop(self, interval_minutes: Optional[int] = None) -> None:
+        interval = interval_minutes or self.settings.interval_minutes
+        logger.info("Starting loop every %s minutes", interval)
+        while True:
+            try:
+                report = self.run_once()
+                logger.info("Window result: %s %s", report.status, report.messages)
+            except Exception:
+                logger.exception("run_once failed")
+                self.notifier.alert_error("Runner crash", "See local logs")
+            time.sleep(max(60, int(interval * 60)))

@@ -1,0 +1,50 @@
+# Secrets & local env
+.env
+.env.local
+*.pem
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+ENV/
+*.egg-info/
+.eggs/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.tox/
+
+# Playwright / browser profile
+.browser_profile/
+playwright/.cache/
+ms-playwright/
+
+# App runtime data
+data/*.db
+data/*.sqlite
+data/*.sqlite3
+artifacts/
+*.png
+*.jpg
+!docs/**
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/

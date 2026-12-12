@@ -1,0 +1,59 @@
+"""Shared fixtures."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from tt_elite_bot.config import Settings, load_settings
+from tt_elite_bot.ledger import Ledger
+from tt_elite_bot.strategy import MatchCandidate
+
+
+@pytest.fixture
+def tmp_settings(tmp_path: Path) -> Settings:
+    return load_settings(
+        mode="dry_run",
+        sqlite_path=tmp_path / "test.db",
+        artifacts_dir=tmp_path / "artifacts",
+        user_data_dir=tmp_path / "profile",
+        telegram_bot_token="",
+        telegram_chat_id="",
+        min_leg_odds=1.45,
+        max_leg_odds=2.15,
+        banned_short_odds=1.35,
+        min_acca_odds=3.00,
+        preferred_acca_odds=4.00,
+        stake_pct=0.10,
+        min_stake_ngn=100,
+        max_stake_ngn=50_000,
+        max_consecutive_losses=5,
+        max_daily_bets=20,
+        max_daily_loss_ngn=100_000,
+    )
+
+
+@pytest.fixture
+def ledger(tmp_settings: Settings) -> Ledger:
+    return Ledger(tmp_settings.sqlite_path)
+
+
+def make_match(
+    a: str,
+    b: str,
+    selection: str,
+    odds: float,
+    *,
+    start: str = "12:00",
+    mid: str | None = None,
+) -> MatchCandidate:
+    match_id = mid or f"{a}|{b}|{selection}|{odds}".lower()
+    return MatchCandidate(
+        match_id=match_id,
+        player_a=a,
+        player_b=b,
+        selection=selection,
+        odds=odds,
+        start_time=start,
+    )
