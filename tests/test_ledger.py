@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from tt_elite_bot.config import Settings
 from tt_elite_bot.ledger import Ledger
 from tt_elite_bot.strategy import apply_session_learning, evaluate_window
@@ -79,3 +81,51 @@ class TestSweepLearning:
         )
         assert not ledger.was_swept_0_3("B")
         assert ledger.get_player_flags("B") == []
+
+
+class TestScanAuditPersistence:
+    def test_pass_scan_writes_sqlite_and_jsonl(self, ledger: Ledger) -> None:
+        rejected = [
+            {
+                "match": "Mucha, Grzegorz vs Pyrek, Dawid",
+                "selection": "Mucha, Grzegorz",
+                "odds": "1.72",
+                "reason": "H2H fail-closed: Auto-PASS: unverifiable (pongdata: not found on /today)",
+            },
+            {
+                "match": "A vs B",
+                "selection": "A",
+                "odds": "1.55",
+                "reason": "outside sweet spot [1.45, 2.15]",
+            },
+        ]
+        entry = ledger.record_scan(
+            status="PASS",
+            reason="Fewer than 2 clean legs qualify",
+            booking_codes=[],
+            tickets=[],
+            watch=[],
+            clean_legs=[],
+            rejected=rejected,
+            source="web",
+        )
+        assert entry["status"] == "PASS"
+        assert entry["pass_reason"] == "Fewer than 2 clean legs qualify"
+        assert entry["rejected"][0]["odds"] == "1.72"
+
+        rows = ledger.list_scans(limit=5)
+        assert rows
+        assert rows[0]["status"] == "PASS"
+        assert rows[0]["pass_reason"] == "Fewer than 2 clean legs qualify"
+        assert rows[0]["rejected"][0]["reason"].startswith("H2H fail-closed")
+        assert rows[0]["clean_legs"] == []
+        assert rows[0]["source"] == "web"
+
+        audit_path = ledger.scan_audit_path
+        assert audit_path.exists()
+        lines = audit_path.read_text(encoding="utf-8").strip().splitlines()
+        assert len(lines) >= 1
+        payload = json.loads(lines[-1])
+        assert payload["status"] == "PASS"
+        assert payload["rejected"][0]["selection"] == "Mucha, Grzegorz"
+        assert "1.72" in str(payload["rejected"][0]["odds"])

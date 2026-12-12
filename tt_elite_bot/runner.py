@@ -72,6 +72,8 @@ class Runner:
             pongdata_base=self.settings.h2h_pongdata_base,
             lookback=self.settings.h2h_lookback,
             recent_window=self.settings.h2h_recent_window,
+            slug_cache_path=self.settings.sqlite_path.parent
+            / "pongdata_player_slugs.json",
         )
 
         try:
@@ -107,6 +109,7 @@ class Runner:
                     h2h_client=h2h,
                 )
                 messages.append(result.reason)
+                self._record_scan_audit(result)
 
                 if result.status == "PASS":
                     self.notifier.maybe_alert_pass(result)
@@ -144,6 +147,68 @@ class Runner:
                 )
         finally:
             h2h.close()
+
+    def _record_scan_audit(self, result: StrategyResult) -> None:
+        """Persist PASS/QUALIFY window summary for later odds-band audits."""
+        clean_legs = [
+            {
+                "match": f"{leg.match.player_a} vs {leg.match.player_b}",
+                "selection": leg.selection,
+                "odds": round(float(leg.odds), 2),
+                "reason": leg.reason,
+                "h2h_win_rate": leg.h2h_win_rate,
+                "h2h_meetings": leg.h2h_meetings,
+                "h2h_strong": leg.h2h_strong,
+            }
+            for leg in result.clean_legs
+        ]
+        rejected = [
+            {
+                "match": f"{m.player_a} vs {m.player_b}",
+                "selection": m.selection,
+                "odds": round(float(m.odds), 2),
+                "reason": reason,
+            }
+            for m, reason in result.rejected
+        ]
+        watch = [
+            {
+                "match": f"{w.match.player_a} vs {w.match.player_b}",
+                "selection": w.match.selection,
+                "odds": round(float(w.match.odds), 2),
+                "reason": w.reason,
+                "h2h_win_rate": w.h2h_win_rate,
+                "h2h_meetings": w.h2h_meetings,
+            }
+            for w in result.watch_list
+        ]
+        tickets = [
+            {
+                "label": t.label,
+                "total_odds": round(float(t.total_odds), 2),
+                "legs": [
+                    {
+                        "selection": leg.selection,
+                        "odds": round(float(leg.odds), 2),
+                    }
+                    for leg in t.legs
+                ],
+            }
+            for t in result.tickets
+        ]
+        try:
+            self.ledger.record_scan(
+                status=result.status,
+                reason=result.reason,
+                booking_codes=[],
+                tickets=tickets,
+                watch=watch,
+                clean_legs=clean_legs,
+                rejected=rejected,
+                source="cli",
+            )
+        except Exception as exc:
+            logger.warning("scan audit persistence failed: %s", exc)
 
     def _handle_ticket(
         self,
