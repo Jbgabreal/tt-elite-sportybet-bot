@@ -434,7 +434,9 @@ class TestBookingCodeNoStake:
 
         driver.assert_session_ok = lambda: None  # type: ignore[method-assign]
         driver.goto_tournament = lambda: None  # type: ignore[method-assign]
+        driver.ensure_on_tt_elite_page = lambda *, force=False: None  # type: ignore[method-assign]
         driver.clear_betslip = lambda: None  # type: ignore[method-assign]
+        driver._close_booking_modal = lambda: None  # type: ignore[method-assign]
         driver.screenshot = lambda label: tmp_settings.artifacts_dir / "b.png"  # type: ignore[method-assign]
         driver._read_booking_code = lambda: "ABC123"  # type: ignore[method-assign]
         driver.read_betslip = lambda: ([], 3.42, 0.0)  # type: ignore[method-assign]

@@ -220,10 +220,25 @@ class SportyBetSelectors:
         "[class*='bookingCode']",
     )
     booking_code_text_re: str = r"^[A-Z0-9]{6}$"
+    # Close the booking-code modal after capturing the code (text OR CSS).
+    booking_modal_close_text_re: str = r"^×$|^x$|^Close$|^OK$|^Done$"
+    booking_modal_close_css: tuple[str, ...] = (
+        "[class*='booking'] [class*='close']",
+        "[class*='modal'] [class*='close']",
+        "button[aria-label*='close' i]",
+        "button[class*='close']",
+    )
     place_bet: str = "text=/^Place Bet$|^Confirm Bet$/i"
     confirm_bet: str = "text=/^Confirm( Bet)?$/i"
     success_toast: str = "text=/success|placed|accepted/i"
     open_bets: str = "text=/Open Bets|My Bets/i"
+    # Betslip selection counter / badge (best-effort)
+    betslip_count_css: tuple[str, ...] = (
+        "[class*='betslip'] [class*='count']",
+        "[class*='bet-slip'] [class*='count']",
+        "[class*='bs-count']",
+        "[data-op='betslipCount']",
+    )
 
     # Inspection helpers
     extra: dict[str, str] = field(default_factory=dict)
@@ -244,6 +259,16 @@ class SportyBetSelectors:
         return locate_any(
             page, css=self.booking_code_css, text_re=self.booking_code_text_re
         )
+
+    def locate_booking_modal_close(self, page: Any):
+        return locate_any(
+            page,
+            css=self.booking_modal_close_css,
+            text_re=self.booking_modal_close_text_re,
+        )
+
+    def locate_betslip_count(self, page: Any):
+        return locate_any(page, css=self.betslip_count_css)
 
     def as_dict(self) -> dict[str, str]:
         """Flat map for --inspect-selectors (each value is a single-engine string)."""
@@ -269,6 +294,9 @@ class SportyBetSelectors:
             "book_a_bet": self.book_a_bet,
             "booking_code_css": ", ".join(self.booking_code_css),
             "booking_code_text": f"text=/{self.booking_code_text_re}/",
+            "booking_modal_close_css": ", ".join(self.booking_modal_close_css),
+            "booking_modal_close_text": f"text=/{self.booking_modal_close_text_re}/i",
+            "betslip_count_css": ", ".join(self.betslip_count_css),
             "place_bet": self.place_bet,
             "confirm_bet": self.confirm_bet,
             "success_toast": self.success_toast,

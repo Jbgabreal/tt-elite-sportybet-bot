@@ -303,10 +303,77 @@ class SportyBetDriver:
             raise RuntimeError("Driver not started")
         return self._page
 
+    @property
+    def tt_elite_url(self) -> str:
+        """Canonical SportyBet TT Elite Series URL from settings."""
+        return self.settings.sportybet_url
+
+    def _page_url(self) -> str:
+        try:
+            return self.page.url or ""
+        except Exception:
+            return ""
+
+    def _is_on_tt_elite_page(self, url: Optional[str] = None) -> bool:
+        """True when the browser is on the SportyBet TT Elite tournament page."""
+        current = (url if url is not None else self._page_url()).lower()
+        if "sportybet.com" not in current:
+            return False
+        # Accept the configured tournament path, or the TT Elite category/tournament
+        # fragments SportyBet uses for this series.
+        target = (self.tt_elite_url or "").lower()
+        if target and target.rstrip("/") in current.rstrip("/"):
+            return True
+        return (
+            "tabletennis" in current.replace("_", "").replace("-", "")
+            and ("36377" in current or "sr:tournament:36377" in current)
+        )
+
+    def _wait_for_match_rows(self, *, timeout_ms: float = 12_000) -> int:
+        """Wait until at least one match row is present; return the row count."""
+        deadline = time.time() + max(0.5, timeout_ms / 1000.0)
+        last_count = 0
+        while time.time() < deadline:
+            try:
+                last_count = self.page.locator(self.selectors.match_row).count()
+            except Exception:
+                last_count = 0
+            if last_count > 0:
+                return last_count
+            time.sleep(0.25)
+        return last_count
+
     def goto_tournament(self) -> None:
-        """Navigate to the configured TT Elite Series URL and wait for DOM."""
-        self.page.goto(self.settings.sportybet_url, wait_until="domcontentloaded")
-        time.sleep(2)
+        """Navigate to the configured TT Elite Series URL and wait for match rows."""
+        self.page.goto(self.tt_elite_url, wait_until="domcontentloaded")
+        time.sleep(1.0)
+        rows = self._wait_for_match_rows(timeout_ms=12_000)
+        if rows <= 0:
+            # Soft retry once — SportyBet SPA sometimes hydrates late.
+            time.sleep(1.5)
+            self._wait_for_match_rows(timeout_ms=8_000)
+
+    def ensure_on_tt_elite_page(self, *, force: bool = False) -> None:
+        """
+        Guarantee the main Playwright page is on the TT Elite Series listing.
+
+        H2H rendered fetches and Bet History checks can leave the shared page on
+        another URL. Call this at the start of booking / place flows.
+        """
+        if force or not self._is_on_tt_elite_page():
+            logger.info(
+                "Navigating back to TT Elite page (was %s)",
+                self._page_url() or "<unknown>",
+            )
+            self.goto_tournament()
+            return
+        # Already on the right host/path — still wait for rows if the SPA is empty.
+        if self.page.locator(self.selectors.match_row).count() <= 0:
+            logger.info(
+                "TT Elite URL loaded but match rows missing; reloading (%s)",
+                self._page_url(),
+            )
+            self.goto_tournament()
 
     # --- screenshots / inspect ---
 
@@ -651,90 +718,254 @@ class SportyBetDriver:
         except Exception as exc:
             logger.debug("Remove All click skipped: %s", exc)
 
+    def _close_booking_modal(self) -> None:
+        """Dismiss the Booking Code modal if it is still open."""
+        try:
+            loc = self.selectors.locate_booking_modal_close(self.page)
+            if loc.count() > 0 and loc.first.is_visible():
+                loc.first.click(timeout=2000)
+                time.sleep(0.3)
+                return
+        except Exception as exc:
+            logger.debug("Booking modal close via selector skipped: %s", exc)
+        # Escape is a safe no-op when no modal is focused.
+        try:
+            self.page.keyboard.press("Escape")
+            time.sleep(0.2)
+        except Exception:
+            pass
+
+    def _betslip_selection_count(self) -> int:
+        """Best-effort count of selections currently in the betslip."""
+        try:
+            legs = self.page.locator(self.selectors.betslip_leg)
+            n = legs.count()
+            if n > 0:
+                return n
+        except Exception:
+            pass
+        try:
+            badge = self.selectors.locate_betslip_count(self.page)
+            if badge.count() > 0:
+                raw = badge.first.inner_text(timeout=1000)
+                nums = re.findall(r"\d+", raw or "")
+                if nums:
+                    return int(nums[0])
+        except Exception:
+            pass
+        return 0
+
     def _row_matches_leg(self, row_text: str, leg: CleanLeg) -> bool:
         text = (row_text or "").lower()
         game_id = leg.match.game_id
         if game_id:
-            if re.search(rf"\bid\s*:\s*{re.escape(str(game_id))}\b", text, re.I):
+            # SportyBet renders ``ID: 13905`` with possible whitespace/newlines.
+            if re.search(
+                rf"id\s*:\s*{re.escape(str(game_id))}\b",
+                text,
+                re.I,
+            ):
                 return True
         # Fall back to both player names present
         a = (leg.match.player_a or "").lower()
         b = (leg.match.player_b or "").lower()
         if a and b and a in text and b in text:
             return True
+        return False
+
+    def _leg_side_index(self, leg: CleanLeg) -> int:
+        """Resolve Winner side: 0 = player_a (Home), 1 = player_b (Away)."""
+        side = int(getattr(leg.match, "side_index", 0) or 0)
         sel = (leg.selection or "").lower()
-        return bool(sel and sel in text)
+        if sel and sel == (leg.match.player_b or "").lower():
+            return 1
+        if sel and sel == (leg.match.player_a or "").lower():
+            return 0
+        return 0 if side <= 0 else 1
+
+    def _outcome_button_is_clickable(self, btn) -> bool:
+        """Skip locked / disabled Winner cells."""
+        try:
+            if btn.is_disabled():
+                return False
+        except Exception:
+            pass
+        try:
+            cls = (btn.get_attribute("class") or "").lower()
+            aria = (btn.get_attribute("aria-disabled") or "").lower()
+            if aria in {"true", "1"}:
+                return False
+            if any(
+                token in cls
+                for token in ("locked", "disabled", "suspend", "unavailable")
+            ):
+                return False
+        except Exception:
+            pass
+        try:
+            if not btn.is_visible():
+                return False
+        except Exception:
+            pass
+        return True
+
+    def _collect_clickable_outcomes(self, row) -> list[tuple[int, Any, float]]:
+        """
+        Return ``[(locator_index, btn, odds_value), ...]`` for distinct Winner
+        outcomes inside ``row``, using the same container preference order as
+        ``scrape_upcoming_matches`` / ``_outcome_buttons``.
+        """
+        odds_btns = self._outcome_buttons(row)
+        collected: list[tuple[int, Any, float]] = []
+        prev_val: Optional[float] = None
+        try:
+            total = odds_btns.count()
+        except Exception:
+            return collected
+        for j in range(min(total, 8)):
+            btn = odds_btns.nth(j)
+            try:
+                if not self._outcome_button_is_clickable(btn):
+                    continue
+                btn_txt = btn.inner_text(timeout=1000)
+                nums = re.findall(r"\d+(?:\.\d+)?", btn_txt.replace(",", ""))
+                if not nums:
+                    continue
+                val = float(nums[0])
+                # Nested ``m-outcome-odds`` spans duplicate the parent value.
+                if prev_val is not None and abs(prev_val - val) < 1e-9:
+                    continue
+                collected.append((j, btn, val))
+                prev_val = val
+            except Exception:
+                continue
+            if len(collected) >= 2:
+                break
+        return collected
+
+    def _button_looks_selected(self, btn) -> bool:
+        try:
+            cls = (btn.get_attribute("class") or "").lower()
+            aria = (btn.get_attribute("aria-pressed") or "").lower()
+            if aria in {"true", "1"}:
+                return True
+            return any(
+                token in cls for token in ("selected", "active", "checked", "is-active")
+            )
+        except Exception:
+            return False
 
     def _click_selection(self, leg: CleanLeg) -> None:
         """
         Click the exact Winner outcome button for this leg.
 
-        Home = odds button index 0, Away = index 1, inside the match row
-        identified by ``game_id`` and/or clean player names.
-        """
-        rows = self.page.locator(self.selectors.match_row)
-        side = int(getattr(leg.match, "side_index", 0) or 0)
-        if leg.selection.lower() == (leg.match.player_b or "").lower():
-            side = 1
-        elif leg.selection.lower() == (leg.match.player_a or "").lower():
-            side = 0
+        Locates the match row by ``ID: {game_id}`` (whitespace-tolerant) or by
+        both player names, scrolls it into view, then clicks ``side_index``
+        (0=Home/player_a, 1=Away/player_b) among the same clickable 2-Way
+        Winner cells used by ``scrape_upcoming_matches``.
 
-        for i in range(min(rows.count(), 80)):
+        Live odds ticks (e.g. 1.54 → 1.52) must NOT fail the click —
+        ``game_id`` + ``side_index`` uniquely identify the Winner button.
+        """
+        self.ensure_on_tt_elite_page()
+        side = self._leg_side_index(leg)
+        before_count = self._betslip_selection_count()
+
+        rows = self.page.locator(self.selectors.match_row)
+        try:
+            row_count = rows.count()
+        except Exception:
+            row_count = 0
+
+        found_row = False
+        odds_found = 0
+        last_click_error: Optional[str] = None
+
+        for i in range(min(row_count, 80)):
             row = rows.nth(i)
             try:
                 text = row.inner_text(timeout=1500)
-                if not self._row_matches_leg(text, leg):
-                    continue
-                odds_btns = self._outcome_buttons(row)
-                if odds_btns.count() < 2:
-                    continue
-                # Map side_index onto distinct outcomes (skip nested duplicate nodes).
-                distinct_idxs: list[int] = []
-                prev_val: Optional[float] = None
-                for j in range(min(odds_btns.count(), 8)):
-                    try:
-                        btn_txt = odds_btns.nth(j).inner_text(timeout=1000)
-                        nums = re.findall(
-                            r"\d+(?:\.\d+)?", btn_txt.replace(",", "")
-                        )
-                        if not nums:
-                            continue
-                        val = float(nums[0])
-                        if prev_val is not None and abs(prev_val - val) < 1e-9:
-                            continue
-                        distinct_idxs.append(j)
-                        prev_val = val
-                    except Exception:
-                        continue
-                    if len(distinct_idxs) >= 2:
-                        break
-                # Prefer exact side index (Home/Away Winner buttons).
-                if 0 <= side < len(distinct_idxs):
-                    btn = odds_btns.nth(distinct_idxs[side])
-                    btn_txt = btn.inner_text(timeout=1000)
-                    nums = re.findall(r"\d+(?:\.\d+)?", btn_txt.replace(",", ""))
-                    if nums and abs(float(nums[0]) - leg.odds) < 0.051:
-                        btn.click(timeout=3000)
-                        return
-                    # Side index is authoritative even if odds drifted slightly
-                    btn.click(timeout=3000)
-                    return
-                # Odds-proximity fallback inside the matched row
-                for j in distinct_idxs or range(odds_btns.count()):
-                    btn = odds_btns.nth(j)
-                    btn_txt = btn.inner_text(timeout=1000)
-                    nums = re.findall(r"\d+(?:\.\d+)?", btn_txt.replace(",", ""))
-                    if not nums:
-                        continue
-                    if abs(float(nums[0]) - leg.odds) < 0.021:
-                        btn.click(timeout=3000)
-                        return
-            except Exception:
+            except Exception as exc:
+                last_click_error = f"row[{i}] inner_text: {exc}"
                 continue
-        raise RuntimeError(
+            if not self._row_matches_leg(text, leg):
+                continue
+            found_row = True
+            try:
+                row.scroll_into_view_if_needed(timeout=3000)
+            except Exception as exc:
+                logger.debug("scroll_into_view_if_needed failed: %s", exc)
+
+            outcomes = self._collect_clickable_outcomes(row)
+            odds_found = len(outcomes)
+            if odds_found < 2:
+                last_click_error = (
+                    f"row matched game_id={leg.match.game_id!r} but only "
+                    f"{odds_found} clickable odds button(s)"
+                )
+                continue
+
+            # side_index is authoritative — ignore live odds ticks.
+            target_idx = side if 0 <= side < len(outcomes) else 0
+            _j, btn, live_odds = outcomes[target_idx]
+            try:
+                btn.scroll_into_view_if_needed(timeout=2000)
+            except Exception:
+                pass
+            try:
+                btn.click(timeout=3000)
+            except Exception as exc:
+                last_click_error = f"click failed (live_odds={live_odds}): {exc}"
+                # Force-click fallback for stubborn overlays
+                try:
+                    btn.click(timeout=3000, force=True)
+                except Exception as exc2:
+                    last_click_error = (
+                        f"force click failed (live_odds={live_odds}): {exc2}"
+                    )
+                    continue
+
+            # Verify betslip grew OR the odds cell gained selected/active state.
+            verified = False
+            after_count = before_count
+            for _ in range(6):
+                time.sleep(0.25)
+                after_count = self._betslip_selection_count()
+                if after_count > before_count or self._button_looks_selected(btn):
+                    verified = True
+                    break
+            if verified:
+                if abs(live_odds - leg.odds) >= 0.02:
+                    logger.info(
+                        "Clicked side_index=%s for game_id=%s despite odds tick "
+                        "%.2f → %.2f",
+                        side,
+                        leg.match.game_id,
+                        leg.odds,
+                        live_odds,
+                    )
+                return
+            # Click appeared to land but slip did not update — treat as failure
+            # and keep searching (rare duplicate ID rows).
+            last_click_error = (
+                f"clicked side_index={side} live_odds={live_odds} but betslip "
+                f"count stayed {after_count} (was {before_count}) and button "
+                "not marked selected"
+            )
+
+        page_url = self._page_url() or "<unknown>"
+        detail = (
             f"Could not click selection for {leg.selection} @ {leg.odds}"
             + (f" (game_id={leg.match.game_id})" if leg.match.game_id else "")
+            + f"; page.url={page_url!r}"
+            + f"; row_found={found_row}"
+            + f"; odds_buttons_in_row={odds_found}"
+            + f"; match_rows_on_page={row_count}"
+            + f"; side_index={side}"
         )
+        if last_click_error:
+            detail += f"; last_error={last_click_error}"
+        raise RuntimeError(detail)
 
     def read_betslip(self) -> tuple[list[dict[str, Any]], float, float]:
         """Return (legs, total_odds, stake). Best-effort DOM parse."""
@@ -801,16 +1032,18 @@ class SportyBetDriver:
         """
         Dry-run Booking Code flow (places ZERO real money):
 
-        clear slip ("Remove All") → click ONLY the qualifying legs' Winner
-        odds buttons → click **"Book a Bet"** directly → extract the 6-char
-        Booking Code → clear slip again.
+        ensure TT Elite page → clear slip ("Remove All") → click ONLY the
+        qualifying legs' Winner odds buttons → click **"Book a Bet"** →
+        extract the 6-char Booking Code → close modal → clear slip again.
 
         SportyBet does **not** require entering a stake to generate a Booking
         Code. Stake is only touched when ``require_stake=True`` (live place path
         callers should use ``place_bet`` instead).
         """
         if navigate:
-            self.goto_tournament()
+            self.ensure_on_tt_elite_page(force=True)
+        else:
+            self.ensure_on_tt_elite_page(force=False)
         self.assert_session_ok()
         self.clear_betslip()
         for leg in legs:
@@ -825,11 +1058,19 @@ class SportyBetDriver:
         book_btn = self.page.locator(self.selectors.book_a_bet)
         if book_btn.count() == 0:
             self.screenshot("book_bet_missing")
-            raise RuntimeError("Book a Bet button not found")
+            raise RuntimeError(
+                f"Book a Bet button not found; page.url={self._page_url()!r}"
+            )
         book_btn.first.click(timeout=5000)
-        time.sleep(1.0)
+        # Wait for the 6-char Booking Code to render in the modal.
+        code = ""
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            code = self._read_booking_code()
+            if code and len(code) == 6:
+                break
+            time.sleep(0.35)
 
-        code = self._read_booking_code()
         slip_legs, total_odds, slip_stake = self.read_betslip()
         # Align match_ids from intended legs when possible
         for i, leg in enumerate(legs):
@@ -838,6 +1079,7 @@ class SportyBetDriver:
                 slip_legs[i]["selection"] = leg.selection
 
         shot = self.screenshot(f"booking_{code or 'unknown'}")
+        self._close_booking_modal()
         self.clear_betslip()
 
         if not code or len(code) != 6:
@@ -849,6 +1091,22 @@ class SportyBetDriver:
             stake_ngn=slip_stake or stake_ngn,
             legs=slip_legs,
             screenshot_path=shot,
+        )
+
+    def generate_booking_code(
+        self,
+        legs: list[CleanLeg],
+        stake_ngn: float = 0.0,
+        *,
+        navigate: bool = True,
+        require_stake: bool = False,
+    ) -> BookResult:
+        """Alias for ``book_bet`` — dry-run Booking Code generation."""
+        return self.book_bet(
+            legs,
+            stake_ngn,
+            navigate=navigate,
+            require_stake=require_stake,
         )
 
     # --- H2H browser fetch (Cloudflare-resistant) ---
@@ -887,38 +1145,37 @@ class SportyBetDriver:
         scroll: bool = True,
     ) -> Optional[str]:
         """
-        Navigate the shared Playwright page to ``url`` and return rendered
+        Open ``url`` in a **temporary Playwright tab** and return rendered
         ``inner_text`` after JS hydration (needed for ogtabletennis matches board).
 
-        Restores the previous page URL afterward so SportyBet scrape/book flows
-        can continue. Returns None on CF challenges / errors.
+        Never hijacks the main SportyBet page — the temp tab is always closed.
+        Returns None on CF challenges / errors.
 
         On failure sets ``self.last_rendered_fetch_error`` so H2H diagnostics can
         surface the real reason (missing page, Cloudflare, Playwright exception).
         """
         self.last_rendered_fetch_error: Optional[str] = None
-        if self._page is None:
-            self.last_rendered_fetch_error = "no_playwright_page"
-            logger.warning("Rendered H2H fetch %s → no Playwright page attached", url)
+        if self._context is None:
+            self.last_rendered_fetch_error = "no_playwright_context"
+            logger.warning(
+                "Rendered H2H fetch %s → no Playwright context attached", url
+            )
             return None
-        page = self._page
-        previous = None
+
+        temp_page = None
         try:
-            previous = page.url
-        except Exception:
-            previous = None
-        try:
-            page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            temp_page = self._context.new_page()
+            temp_page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
             time.sleep(max(0.5, settle_ms / 1000.0))
             title = ""
             try:
-                title = page.title() or ""
+                title = temp_page.title() or ""
             except Exception:
                 title = ""
             if "just a moment" in title.lower():
                 # Give Cloudflare a brief chance, then bail fail-closed.
                 time.sleep(3.0)
-                title = page.title() or ""
+                title = temp_page.title() or ""
                 if "just a moment" in title.lower():
                     self.last_rendered_fetch_error = "cloudflare_challenge"
                     logger.warning(
@@ -930,11 +1187,11 @@ class SportyBetDriver:
             if scroll:
                 try:
                     for _ in range(8):
-                        page.mouse.wheel(0, 2500)
+                        temp_page.mouse.wheel(0, 2500)
                         time.sleep(0.25)
                 except Exception:
                     pass
-            text = page.inner_text("body") or ""
+            text = temp_page.inner_text("body") or ""
             if "just a moment" in text.lower() and "wins" not in text.lower():
                 self.last_rendered_fetch_error = "cloudflare_challenge_body"
                 logger.warning("Rendered H2H fetch %s → challenge body", url)
@@ -945,14 +1202,11 @@ class SportyBetDriver:
             logger.warning("Rendered H2H fetch error for %s: %s", url, exc)
             return None
         finally:
-            if previous and "sportybet.com" in previous:
+            if temp_page is not None:
                 try:
-                    page.goto(previous, wait_until="domcontentloaded", timeout=30_000)
-                    time.sleep(1.0)
+                    temp_page.close()
                 except Exception as exc:
-                    logger.warning(
-                        "Failed restoring SportyBet page after H2H: %s", exc
-                    )
+                    logger.debug("Temp H2H page close skipped: %s", exc)
 
     # --- bet history / loss streak ---
 
@@ -1059,7 +1313,9 @@ class SportyBetDriver:
         → object with .ok and .reasons
         """
         if navigate:
-            self.goto_tournament()
+            self.ensure_on_tt_elite_page(force=True)
+        else:
+            self.ensure_on_tt_elite_page(force=False)
         self.assert_session_ok()
         self.clear_betslip()
         for leg in legs:
