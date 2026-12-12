@@ -45,8 +45,11 @@ class Settings(BaseSettings):
 
     # Real recent H2H separation required for clean_legs / accas:
     # ≥65% win rate across at least 4 meetings. Below that → watch_list only.
+    # Prefer the recent window (last N meetings) over stale all-time H2H when
+    # the source provides per-match history (e.g. pongdata List of meetings).
     h2h_min_meetings: int = 4
     h2h_strong_win_rate: float = 0.65
+    h2h_recent_window: int = 10
     # Near coin-flips (< this gap from 0.50) are classified for messaging;
     # any verified H2H below h2h_strong_win_rate is excluded from clean_legs.
     h2h_coin_flip_band: float = 0.10

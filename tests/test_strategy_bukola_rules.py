@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import pytest
+
 from tt_elite_bot.config import Settings
 from tt_elite_bot.h2h import H2HMatch, H2HReport
 from tt_elite_bot.ledger import Ledger
 from tt_elite_bot.strategy import (
     evaluate_window,
+    format_h2h_note,
     is_h2h_coin_flip,
     is_strong_h2h_separation,
     verify_legs_h2h,
@@ -43,6 +46,9 @@ def _strong_report(a: str, b: str, selection: str, wins: int, losses: int) -> H2
     foe = b if selection == a else a
     for _ in range(losses):
         matches.append(H2HMatch(winner=foe, loser=selection, score="3-1"))
+    wins_a = wins if selection == a else losses
+    wins_b = losses if selection == a else wins
+    meetings = wins + losses
     return H2HReport(
         player_a=a,
         player_b=b,
@@ -51,6 +57,46 @@ def _strong_report(a: str, b: str, selection: str, wins: int, losses: int) -> H2
         verified=True,
         auto_pass=False,
         reason="verified",
+        meetings=meetings,
+        wins_a=wins_a,
+        wins_b=wins_b,
+        uses_recent=False,
+    )
+
+
+def _recent_vs_all_time_report(
+    a: str,
+    b: str,
+    *,
+    recent_wins_a: int,
+    recent_wins_b: int,
+    all_wins_a: int,
+    all_wins_b: int,
+) -> H2HReport:
+    """Build a report where strategy scores the recent window, not all-time."""
+    recent: list[H2HMatch] = []
+    for _ in range(recent_wins_a):
+        recent.append(H2HMatch(winner=a, loser=b, score="3-1"))
+    for _ in range(recent_wins_b):
+        recent.append(H2HMatch(winner=b, loser=a, score="3-1"))
+    recent_n = recent_wins_a + recent_wins_b
+    all_n = all_wins_a + all_wins_b
+    return H2HReport(
+        player_a=a,
+        player_b=b,
+        source="pongdata",
+        matches=recent,
+        verified=True,
+        auto_pass=False,
+        reason="verified recent",
+        meetings=all_n,
+        wins_a=all_wins_a,
+        wins_b=all_wins_b,
+        recent_meetings=recent_n,
+        recent_wins_a=recent_wins_a,
+        recent_wins_b=recent_wins_b,
+        recent_window=10,
+        uses_recent=True,
     )
 
 
@@ -305,3 +351,121 @@ class TestStrictCleanH2HGateLiveScanRegression:
             for ticket in result.tickets
             for leg in ticket.legs
         )
+
+
+class TestRecentH2HWindowOverAllTime:
+    """Dec 12 live false negative: Wiza 7–3 last 10 must beat 88–91 all-time."""
+
+    def test_wiza_recent_7_3_is_clean_despite_all_time_coin_flip(
+        self, tmp_settings: Settings
+    ) -> None:
+        # All-time Fira 91–88 / 179 (~51%); recent Wiza 7–3 / 10 (70%).
+        report = _recent_vs_all_time_report(
+            "Fira, Damian",
+            "Wiza, Roman",
+            recent_wins_a=3,
+            recent_wins_b=7,
+            all_wins_a=91,
+            all_wins_b=88,
+        )
+        peer = _strong_report(
+            "Mucha, Grzegorz",
+            "Panczyk, Adrian",
+            "Panczyk, Adrian",
+            wins=6,
+            losses=1,
+        )
+        client = FakeH2H(
+            {
+                ("Fira, Damian", "Wiza, Roman"): report,
+                ("Mucha, Grzegorz", "Panczyk, Adrian"): peer,
+            }
+        )
+        legs = [
+            make_match(
+                "Fira, Damian",
+                "Wiza, Roman",
+                "Wiza, Roman",
+                1.75,
+                mid="wiza",
+            ),
+            make_match(
+                "Mucha, Grzegorz",
+                "Panczyk, Adrian",
+                "Panczyk, Adrian",
+                1.80,
+                mid="panczyk",
+            ),
+        ]
+        result = evaluate_window(
+            legs, tmp_settings, h2h_client=client  # type: ignore[arg-type]
+        )
+        by_sel = {leg.selection: leg for leg in result.clean_legs}
+        assert "Wiza, Roman" in by_sel
+        wiza = by_sel["Wiza, Roman"]
+        assert wiza.h2h_strong is True
+        assert wiza.h2h_win_rate == pytest.approx(0.70)
+        assert wiza.h2h_meetings == 10
+        assert "Strong recent H2H" in wiza.reason
+        assert "7W-3L" in wiza.reason
+        assert "70%" in wiza.reason
+        assert "all-time 88W-91L / 179" in wiza.reason
+        # 1.75 × 1.80 = 3.15 → QUALIFY with Wiza as a CLEAN recent-H2H leg
+        assert result.status == "QUALIFY"
+        assert any(
+            "Wiza, Roman" in leg.selection
+            for ticket in result.tickets
+            for leg in ticket.legs
+        )
+
+    def test_fira_recent_3_7_stays_watch_despite_all_time_lead(
+        self, tmp_settings: Settings
+    ) -> None:
+        report = _recent_vs_all_time_report(
+            "Fira, Damian",
+            "Wiza, Roman",
+            recent_wins_a=3,
+            recent_wins_b=7,
+            all_wins_a=91,
+            all_wins_b=88,
+        )
+        client = FakeH2H({("Fira, Damian", "Wiza, Roman"): report})
+        cands = [
+            make_match(
+                "Fira, Damian",
+                "Wiza, Roman",
+                "Fira, Damian",
+                1.86,
+                mid="fira",
+            )
+        ]
+        clean, rejected, watch = verify_legs_h2h(
+            cands, client, None, settings=tmp_settings  # type: ignore[arg-type]
+        )
+        assert clean == []
+        assert not rejected
+        assert any(w.match.selection == "Fira, Damian" for w in watch)
+        note = next(w.reason for w in watch if w.match.selection == "Fira, Damian")
+        assert "3W-7L" in note or "30%" in note
+        assert "recent" in note.lower() or "Coin-flip" in note or "weak" in note.lower()
+        assert any(w.h2h_win_rate == pytest.approx(0.30) for w in watch)
+
+    def test_compact_note_when_total_meetings_within_window(self) -> None:
+        report = _strong_report(
+            "Mucha, Grzegorz",
+            "Panczyk, Adrian",
+            "Panczyk, Adrian",
+            wins=6,
+            losses=1,
+        )
+        note = format_h2h_note(
+            wins=6,
+            losses=1,
+            meetings=7,
+            win_rate=6 / 7,
+            report=report,
+            selection="Panczyk, Adrian",
+            strong=True,
+        )
+        assert note == "Strong H2H separation (6W-1L, 86% across 7)"
+        assert "all-time" not in note

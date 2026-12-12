@@ -351,6 +351,53 @@ PONGDATA_H2H_MUCHA = """
 </body></html>
 """
 
+# Fira vs Wiza: all-time 91–88 / 179, but Wiza 7–3 in the last 10 meetings.
+PONGDATA_H2H_FIRA_WIZA = """
+<html><head>
+<meta name="description" content="Damian Fira v Roman Wiza. Damian Fira leads 91–88 over 179 meetings."/>
+</head><body>
+<table>
+<tr><th>Meetings</th><td>179</td></tr>
+<tr><th>Series</th><td>Damian Fira leads 91–88</td></tr>
+</table>
+<table>
+<tr><th>Date</th><th>Winner</th><th>Sets</th><th>Score</th></tr>
+<tr><td>Nov 21, 2026</td><td>Roman Wiza</td><td>12-10 8-11 11-6 4-11 6-11</td><td>2 – 3</td></tr>
+<tr><td>Nov 21, 2026</td><td>Roman Wiza</td><td>11-7 7-11 6-11 5-11</td><td>1 – 3</td></tr>
+<tr><td>Nov 20, 2026</td><td>Roman Wiza</td><td>9-11 10-12 8-11</td><td>0 – 3</td></tr>
+<tr><td>Nov 20, 2026</td><td>Damian Fira</td><td>13-11 14-12 12-10</td><td>3 – 0</td></tr>
+<tr><td>Oct 31, 2026</td><td>Roman Wiza</td><td>6-11 8-11 9-11</td><td>0 – 3</td></tr>
+<tr><td>Oct 31, 2026</td><td>Damian Fira</td><td>9-11 11-7 11-6 11-9</td><td>3 – 1</td></tr>
+<tr><td>Oct 30, 2026</td><td>Roman Wiza</td><td>7-11 9-11 8-11</td><td>0 – 3</td></tr>
+<tr><td>Oct 30, 2026</td><td>Roman Wiza</td><td>12-10 10-12 9-11 9-11</td><td>1 – 3</td></tr>
+<tr><td>Oct 24, 2026</td><td>Damian Fira</td><td>11-5 6-11 11-9 11-8</td><td>3 – 1</td></tr>
+<tr><td>Oct 24, 2026</td><td>Roman Wiza</td><td>11-9 6-11 9-11 5-11</td><td>1 – 3</td></tr>
+<tr><td>Oct 23, 2026</td><td>Roman Wiza</td><td>9-11 12-10 11-5 5-11 9-11</td><td>2 – 3</td></tr>
+</table>
+</body></html>
+"""
+
+PONGDATA_H2H_MUCHA_PANCZYK = """
+<html><head>
+<meta name="description" content="Grzegorz Mucha v Adrian Panczyk. Adrian Panczyk leads 6–1 over 7 meetings."/>
+</head><body>
+<table>
+<tr><th>Meetings</th><td>7</td></tr>
+<tr><th>Series</th><td>Adrian Panczyk leads 6–1</td></tr>
+</table>
+<table>
+<tr><th>Date</th><th>Winner</th><th>Sets</th><th>Score</th></tr>
+<tr><td>Dec 12, 2026</td><td>Adrian Panczyk</td><td>11-9 2-11 7-11 2-11</td><td>1 – 3</td></tr>
+<tr><td>Dec 6, 2026</td><td>Adrian Panczyk</td><td>14-16 8-11 2-11</td><td>0 – 3</td></tr>
+<tr><td>Dec 6, 2026</td><td>Adrian Panczyk</td><td>15-13 11-8 7-11 7-11 4-11</td><td>2 – 3</td></tr>
+<tr><td>Nov 23, 2026</td><td>Adrian Panczyk</td><td>9-11 12-10 8-11 5-11</td><td>1 – 3</td></tr>
+<tr><td>Nov 23, 2026</td><td>Adrian Panczyk</td><td>10-12 9-11 15-17</td><td>0 – 3</td></tr>
+<tr><td>Oct 5, 2024</td><td>Grzegorz Mucha</td><td>11-9 9-11 11-8 8-11 11-7</td><td>3 – 2</td></tr>
+<tr><td>Oct 5, 2024</td><td>Adrian Panczyk</td><td>8-11 11-7 11-5 11-9</td><td>1 – 3</td></tr>
+</table>
+</body></html>
+"""
+
 PONGDATA_H2H_FIRA = """
 <html><head>
 <meta name="description" content="Damian Fira v Mateusz Sikon. Level at 7–7 over 14 meetings."/>
@@ -488,6 +535,124 @@ class TestPongdataParsing:
         )
         # Selection-bound reason for Mucha
         assert "8-1" in report.reason or "89%" in report.reason
+
+    def test_parse_recent_h2h_meetings_fira_wiza(self) -> None:
+        from tt_elite_bot.h2h import (
+            parse_pongdata_h2h_meetings,
+            parse_pongdata_h2h_series,
+            report_from_recent_and_all_time,
+        )
+
+        series = parse_pongdata_h2h_series(
+            PONGDATA_H2H_FIRA_WIZA, "Fira, Damian", "Wiza, Roman"
+        )
+        assert series == (91, 88, 179)
+        recent = parse_pongdata_h2h_meetings(
+            PONGDATA_H2H_FIRA_WIZA,
+            "Fira, Damian",
+            "Wiza, Roman",
+            limit=10,
+        )
+        assert len(recent) == 10
+        wiza_wins = sum(
+            1 for m in recent if selection_in_name("Wiza, Roman", m.winner)
+        )
+        fira_wins = sum(
+            1 for m in recent if selection_in_name("Fira, Damian", m.winner)
+        )
+        assert wiza_wins == 7
+        assert fira_wins == 3
+        report = report_from_recent_and_all_time(
+            "Fira, Damian",
+            "Wiza, Roman",
+            recent_matches=recent,
+            wins_a=91,
+            wins_b=88,
+            meetings=179,
+            source="pongdata",
+            recent_window=10,
+        )
+        assert report.uses_recent
+        assert report.recent_meetings == 10
+        assert report.recent_wins_a == 3
+        assert report.recent_wins_b == 7
+        assert report.meetings == 179
+        assert report.wins_a == 91
+        assert report.wins_b == 88
+        assert report.match_count == 10
+
+    def test_parse_recent_h2h_identical_when_leq_10(self) -> None:
+        from tt_elite_bot.h2h import (
+            parse_pongdata_h2h_meetings,
+            parse_pongdata_h2h_series,
+            report_from_recent_and_all_time,
+        )
+
+        series = parse_pongdata_h2h_series(
+            PONGDATA_H2H_MUCHA_PANCZYK, "Mucha, Grzegorz", "Panczyk, Adrian"
+        )
+        assert series == (1, 6, 7)
+        recent = parse_pongdata_h2h_meetings(
+            PONGDATA_H2H_MUCHA_PANCZYK,
+            "Mucha, Grzegorz",
+            "Panczyk, Adrian",
+            limit=10,
+        )
+        assert len(recent) == 7
+        report = report_from_recent_and_all_time(
+            "Mucha, Grzegorz",
+            "Panczyk, Adrian",
+            recent_matches=recent,
+            wins_a=1,
+            wins_b=6,
+            meetings=7,
+            source="pongdata",
+            recent_window=10,
+        )
+        assert report.uses_recent
+        assert report.recent_meetings == 7
+        assert report.recent_wins_b == 6
+        assert report.meetings == 7
+
+    def test_client_uses_recent_window_from_pongdata(self) -> None:
+        from tt_elite_bot.h2h import H2HClient
+
+        today = (
+            "<html><body>today "
+            r'{\"t\":1797108900,\"a\":\"Damian Fira\",\"b\":\"Roman Wiza\",'
+            r'\"meetings\":179,\"live\":false,'
+            r'\"href\":\"/players/h2h/fira-d-detuz356ou-vs-wiza-r-5wfy4cndta\"}'
+            " </body></html>"
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if url.endswith("/today"):
+                return httpx.Response(200, text=today)
+            if "fira-d" in url and "wiza-r" in url:
+                return httpx.Response(200, text=PONGDATA_H2H_FIRA_WIZA)
+            return httpx.Response(403, text="Just a moment...")
+
+        transport = httpx.MockTransport(handler)
+        client = httpx.Client(transport=transport)
+        h2h = H2HClient(
+            primary_base="https://ogtabletennis.com/matches",
+            secondary_base="https://www.aiscore.com/head-to-head/table-tennis",
+            pongdata_base="https://pongdata.com",
+            recent_window=10,
+            client=client,
+        )
+        report = h2h.verify(
+            "Fira, Damian", "Wiza, Roman", selection="Wiza, Roman"
+        )
+        h2h.close()
+        assert report.source == "pongdata"
+        assert report.uses_recent
+        assert report.recent_wins_b == 7
+        assert report.recent_wins_a == 3
+        assert report.meetings == 179
+        assert "recent 7-3" in report.reason
+        assert "all-time 88-91 / 179" in report.reason or "88-91" in report.reason
 
     def test_apply_pongdata_session_sweeps(self, ledger) -> None:
         from tt_elite_bot.h2h import H2HClient

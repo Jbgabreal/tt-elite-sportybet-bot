@@ -71,6 +71,7 @@ class Runner:
             tertiary_base=self.settings.h2h_tertiary_base,
             pongdata_base=self.settings.h2h_pongdata_base,
             lookback=self.settings.h2h_lookback,
+            recent_window=self.settings.h2h_recent_window,
         )
 
         try:

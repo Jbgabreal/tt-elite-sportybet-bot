@@ -587,6 +587,7 @@ class DashboardService:
             tertiary_base=settings.h2h_tertiary_base,
             pongdata_base=settings.h2h_pongdata_base,
             lookback=settings.h2h_lookback,
+            recent_window=settings.h2h_recent_window,
         )
         try:
             self._set_scan(phase="browser", message="Opening SportyBet…")
