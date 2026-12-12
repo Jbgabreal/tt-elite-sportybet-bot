@@ -80,7 +80,19 @@ class FakeDriver:
             raise SessionWallError(self.wall, "fake wall")
         return list(self.candidates)
 
-    def book_bet(self, legs, stake_ngn, *, navigate: bool = True) -> BookResult:
+    def sync_loss_streak_from_history(
+        self, *, limit: int = 20, navigate: bool = True
+    ) -> int:
+        if navigate:
+            self.navigated = True
+        return 0
+
+    def fetch_url_text(self, url: str, *, timeout_ms: float = 12_000):
+        return None
+
+    def book_bet(
+        self, legs, stake_ngn=0.0, *, navigate: bool = True, require_stake: bool = False
+    ) -> BookResult:
         if navigate:
             self.navigated = True
         return BookResult(
@@ -245,23 +257,36 @@ def test_scan_success_qualify(api_env, monkeypatch: pytest.MonkeyPatch) -> None:
         def close(self) -> None:
             return None
 
-        def verify(self, player_a, player_b, selection=None):
-            from tt_elite_bot.h2h import H2HReport
+        def set_browser_fetch(self, fn) -> None:
+            return None
 
+        def verify(self, player_a, player_b, selection=None):
+            from tt_elite_bot.h2h import H2HMatch, H2HReport
+
+            # Verified H2H (≥2 meetings) so fail-closed does not blank the scan.
+            sel = selection or player_a
+            foe = player_b if sel == player_a else player_a
+            matches = [
+                H2HMatch(winner=sel, loser=foe, score="3-1"),
+                H2HMatch(winner=sel, loser=foe, score="3-0"),
+                H2HMatch(winner=sel, loser=foe, score="3-2"),
+                H2HMatch(winner=sel, loser=foe, score="3-1"),
+            ]
             return H2HReport(
                 player_a=player_a,
                 player_b=player_b,
                 source="test",
-                verified=False,
-                auto_pass=True,
-                reason="Auto-PASS: test double",
+                matches=matches,
+                verified=True,
+                auto_pass=False,
+                reason="H2H verified (test double)",
             )
 
     monkeypatch.setattr("tt_elite_bot.web.service.H2HClient", InstantH2H)
     # Run scan synchronously so TestClient does not race the daemon thread.
     status = service.start_scan(background=False)
     assert status.last_status in {"QUALIFY", "PASS", "ERROR", "ABORT_SESSION"}
-    # With two mid-odds legs, strategy should usually QUALIFY under defaults.
+    # With two mid-odds legs + verified H2H, strategy should QUALIFY under defaults.
     result = client.get("/api/scan/result").json()
     assert result["status"] in {"QUALIFY", "PASS"}
     assert client.post("/api/scan").status_code == 200

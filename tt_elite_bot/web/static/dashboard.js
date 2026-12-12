@@ -361,6 +361,7 @@
       auto_scan_enabled: $("auto-scan").checked,
       auto_scan_interval_minutes: Number($("auto-interval").value || 30),
       execution_mode: mode,
+      sync_loss_streak: !!$("sync-loss-streak").checked,
       strategy: {
         stake_pct: Number($("stake-pct").value || 0.1),
         banned_short_odds: 1.35,
@@ -376,6 +377,10 @@
         max_consecutive_losses: 5,
       },
     };
+    const streakOverride = $("loss-streak-override").value;
+    if (streakOverride !== "" && streakOverride != null) {
+      body.loss_streak_override = Number(streakOverride);
+    }
     if (mode === "live") {
       body.live_confirm_phrase = $("live-phrase").value;
       body.live_confirm_checkbox = $("live-checkbox").checked;
@@ -384,6 +389,7 @@
       await api("/api/settings", { method: "PUT", body: JSON.stringify(body) });
       $("live-phrase").value = "";
       $("live-checkbox").checked = false;
+      $("sync-loss-streak").checked = false;
       await refreshAll();
       toast("Settings saved");
     } catch (err) {

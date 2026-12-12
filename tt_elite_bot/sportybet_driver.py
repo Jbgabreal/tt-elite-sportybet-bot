@@ -16,6 +16,136 @@ from tt_elite_bot.strategy import CleanLeg, MatchCandidate
 
 logger = logging.getLogger(__name__)
 
+# SportyBet TT Elite row text often looks like:
+#   16:05
+#   ID: 24350
+#   Misiak, Mateusz
+#   Maruszak, Piotr
+_ROW_TIME_RE = re.compile(r"^(\d{1,2}:\d{2})(?:\s*[AP]M)?$", re.I)
+_ROW_ID_RE = re.compile(r"^ID:\s*(\d+)\s*$", re.I)
+_ODDS_ONLY_RE = re.compile(r"^\d+(?:\.\d+)?$")
+_BET_HISTORY_URL = (
+    "https://www.sportybet.com/ng/my_accounts/bet_history/sport_bets"
+)
+
+
+@dataclass(frozen=True)
+class ParsedMatchRow:
+    """Clean fields extracted from one SportyBet match row."""
+
+    start_time: Optional[str]
+    game_id: Optional[str]
+    player_a: str
+    player_b: str
+    odds_a: Optional[float] = None
+    odds_b: Optional[float] = None
+
+
+def _clean_player_name(raw: str) -> str:
+    """Collapse whitespace/newlines; never return a multiline name."""
+    return " ".join((raw or "").split())
+
+
+def parse_match_row_text(text: str) -> Optional[ParsedMatchRow]:
+    """
+    Rock-solid multiline fallback parser for SportyBet TT Elite rows.
+
+    Extracts ``start_time`` (HH:MM), ``game_id`` (from ``ID: 24350``),
+    ``player_a`` (Home, first name line after ID), and ``player_b`` (Away).
+    Rejects rows where names are missing, equal, or still multiline.
+    """
+    if not text or not str(text).strip():
+        return None
+    lines = [ln.strip() for ln in str(text).splitlines() if ln.strip()]
+    if len(lines) < 2:
+        # Sometimes the DOM dumps a single blob with spaces instead of newlines
+        # — still try ID / time tokens.
+        lines = [ln for ln in re.split(r"\s{2,}|\t+", str(text).strip()) if ln.strip()]
+    if len(lines) < 2:
+        return None
+
+    start_time: Optional[str] = None
+    game_id: Optional[str] = None
+    players: list[str] = []
+    odds_found: list[float] = []
+
+    for ln in lines:
+        if start_time is None and _ROW_TIME_RE.match(ln):
+            # Normalize to HH:MM (strip AM/PM if present)
+            m = re.match(r"^(\d{1,2}:\d{2})", ln)
+            start_time = m.group(1) if m else ln
+            continue
+        id_m = _ROW_ID_RE.match(ln)
+        if id_m and game_id is None:
+            game_id = id_m.group(1)
+            continue
+        if _ODDS_ONLY_RE.match(ln):
+            try:
+                odds_found.append(float(ln))
+            except ValueError:
+                pass
+            continue
+        # Skip obvious chrome / labels
+        lower = ln.lower()
+        if lower in {"winner", "1x2", "home", "away", "vs", "v"}:
+            continue
+        if lower.startswith("id:"):
+            # Malformed ID line — still try to extract digits
+            digits = re.search(r"(\d+)", ln)
+            if digits and game_id is None:
+                game_id = digits.group(1)
+            continue
+        name = _clean_player_name(ln)
+        if not name or "\n" in name:
+            continue
+        # Avoid treating "16:05 ID: 24350 ..." as a player if somehow unsplit
+        if _ROW_TIME_RE.match(name) or _ROW_ID_RE.match(name):
+            continue
+        players.append(name)
+
+    if len(players) < 2:
+        return None
+    player_a, player_b = players[0], players[1]
+    if not player_a or not player_b:
+        return None
+    if player_a.lower() == player_b.lower():
+        return None
+    if "\n" in player_a or "\n" in player_b:
+        return None
+
+    odds_a = odds_found[0] if len(odds_found) >= 1 else None
+    odds_b = odds_found[1] if len(odds_found) >= 2 else None
+    return ParsedMatchRow(
+        start_time=start_time,
+        game_id=game_id,
+        player_a=player_a,
+        player_b=player_b,
+        odds_a=odds_a,
+        odds_b=odds_b,
+    )
+
+
+def consecutive_loss_streak_from_results(results: list[str]) -> int:
+    """
+    Compute current consecutive-loss streak from newest→oldest settled results.
+
+    ``results`` entries are ``won`` / ``lost`` / ``void`` (case-insensitive).
+    Voids are skipped; counting stops at the first win.
+    """
+    streak = 0
+    for raw in results:
+        status = (raw or "").strip().lower()
+        if status in {"void", "push", "cancelled", "canceled", "open", "pending"}:
+            continue
+        if status in {"lost", "loss", "lose", "l"}:
+            streak += 1
+            continue
+        if status in {"won", "win", "w"}:
+            break
+        # Unknown labels: stop rather than inventing a streak
+        break
+    return streak
+
 
 class SessionWallError(RuntimeError):
     """Raised when signed out, captcha, or OTP wall is detected."""
@@ -342,6 +472,28 @@ class SportyBetDriver:
 
     # --- scrape ---
 
+    def _extract_two_winner_odds(
+        self, row
+    ) -> tuple[Optional[float], Optional[float]]:
+        """Read the two distinct Winner outcome buttons (Home=0, Away=1)."""
+        odds_btns = row.locator(self.selectors.odds_button)
+        if odds_btns.count() < 2:
+            return None, None
+        values: list[float] = []
+        for j in range(min(odds_btns.count(), 4)):
+            try:
+                btn_txt = odds_btns.nth(j).inner_text(timeout=2000)
+                nums = re.findall(r"\d+(?:\.\d+)?", btn_txt.replace(",", ""))
+                if nums:
+                    values.append(float(nums[0]))
+            except Exception:
+                continue
+            if len(values) >= 2:
+                break
+        if len(values) < 2:
+            return None, None
+        return values[0], values[1]
+
     def scrape_upcoming_matches(self) -> list[MatchCandidate]:
         self.goto_tournament()
         self.assert_session_ok()
@@ -352,56 +504,89 @@ class SportyBetDriver:
         for i in range(count):
             row = rows.nth(i)
             try:
+                row_text = row.inner_text(timeout=2000)
+                parsed = parse_match_row_text(row_text)
+
+                player_a = ""
+                player_b = ""
+                start_time: Optional[str] = None
+                game_id: Optional[str] = None
+
+                # Prefer structured DOM nodes when they yield two *distinct* names
                 names = row.locator(self.selectors.team_name)
-                if names.count() < 2:
-                    # Fallback: split row text lines
-                    text = row.inner_text(timeout=2000)
-                    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-                    if len(lines) < 2:
-                        continue
-                    player_a, player_b = lines[0], lines[1]
-                else:
-                    player_a = names.nth(0).inner_text(timeout=2000).strip()
-                    player_b = names.nth(1).inner_text(timeout=2000).strip()
+                if names.count() >= 2:
+                    raw_a = _clean_player_name(names.nth(0).inner_text(timeout=2000))
+                    raw_b = _clean_player_name(names.nth(1).inner_text(timeout=2000))
+                    if (
+                        raw_a
+                        and raw_b
+                        and raw_a.lower() != raw_b.lower()
+                        and "\n" not in raw_a
+                        and "\n" not in raw_b
+                    ):
+                        player_a, player_b = raw_a, raw_b
 
-                odds_btns = row.locator(self.selectors.odds_button)
-                if odds_btns.count() < 2:
+                if parsed is not None:
+                    start_time = parsed.start_time
+                    game_id = parsed.game_id
+                    if not player_a or not player_b:
+                        player_a, player_b = parsed.player_a, parsed.player_b
+                    elif player_a.lower() == player_b.lower():
+                        player_a, player_b = parsed.player_a, parsed.player_b
+
+                if not player_a or not player_b or player_a.lower() == player_b.lower():
+                    logger.debug(
+                        "Skipping row %s: could not parse distinct players from %r",
+                        i,
+                        (row_text or "")[:120],
+                    )
                     continue
-                odd_a_txt = odds_btns.nth(0).inner_text(timeout=2000)
-                odd_b_txt = odds_btns.nth(1).inner_text(timeout=2000)
-                odd_a = float(
-                    re.findall(r"\d+(?:\.\d+)?", odd_a_txt.replace(",", ""))[0]
+
+                # Kickoff from dedicated node if multiline parser missed it
+                if not start_time:
+                    tloc = row.locator(self.selectors.kickoff_time)
+                    if tloc.count() > 0:
+                        raw_t = _clean_player_name(tloc.first.inner_text(timeout=1000))
+                        m = re.match(r"^(\d{1,2}:\d{2})", raw_t)
+                        if m:
+                            start_time = m.group(1)
+
+                odd_a, odd_b = self._extract_two_winner_odds(row)
+                if odd_a is None or odd_b is None:
+                    if parsed and parsed.odds_a is not None and parsed.odds_b is not None:
+                        odd_a, odd_b = parsed.odds_a, parsed.odds_b
+                    else:
+                        continue
+
+                # Identity: prefer game_id so Home/Away share one fixture key.
+                base_id = (
+                    f"id:{game_id}"
+                    if game_id
+                    else f"{player_a}|{player_b}|{start_time or i}".lower()
                 )
-                odd_b = float(
-                    re.findall(r"\d+(?:\.\d+)?", odd_b_txt.replace(",", ""))[0]
-                )
 
-                start_time = None
-                tloc = row.locator(self.selectors.kickoff_time)
-                if tloc.count() > 0:
-                    start_time = tloc.first.inner_text(timeout=1000).strip()
-
-                match_id = f"{player_a}|{player_b}|{start_time or i}".lower()
-
-                # Emit both sides as candidates; strategy filters odds
                 candidates.append(
                     MatchCandidate(
-                        match_id=match_id + "|a",
+                        match_id=base_id + "|a",
                         player_a=player_a,
                         player_b=player_b,
                         selection=player_a,
                         odds=odd_a,
                         start_time=start_time,
+                        game_id=game_id,
+                        side_index=0,
                     )
                 )
                 candidates.append(
                     MatchCandidate(
-                        match_id=match_id + "|b",
+                        match_id=base_id + "|b",
                         player_a=player_a,
                         player_b=player_b,
                         selection=player_b,
                         odds=odd_b,
                         start_time=start_time,
+                        game_id=game_id,
+                        side_index=1,
                     )
                 )
             except Exception as exc:
@@ -422,18 +607,55 @@ class SportyBetDriver:
         except Exception as exc:
             logger.debug("Remove All click skipped: %s", exc)
 
+    def _row_matches_leg(self, row_text: str, leg: CleanLeg) -> bool:
+        text = (row_text or "").lower()
+        game_id = leg.match.game_id
+        if game_id:
+            if re.search(rf"\bid\s*:\s*{re.escape(str(game_id))}\b", text, re.I):
+                return True
+        # Fall back to both player names present
+        a = (leg.match.player_a or "").lower()
+        b = (leg.match.player_b or "").lower()
+        if a and b and a in text and b in text:
+            return True
+        sel = (leg.selection or "").lower()
+        return bool(sel and sel in text)
+
     def _click_selection(self, leg: CleanLeg) -> None:
-        """Find the match row and click the outcome matching selection odds/name."""
+        """
+        Click the exact Winner outcome button for this leg.
+
+        Home = odds button index 0, Away = index 1, inside the match row
+        identified by ``game_id`` and/or clean player names.
+        """
         rows = self.page.locator(self.selectors.match_row)
-        target = leg.selection.lower()
+        side = int(getattr(leg.match, "side_index", 0) or 0)
+        if leg.selection.lower() == (leg.match.player_b or "").lower():
+            side = 1
+        elif leg.selection.lower() == (leg.match.player_a or "").lower():
+            side = 0
+
         for i in range(min(rows.count(), 80)):
             row = rows.nth(i)
             try:
-                text = row.inner_text(timeout=1500).lower()
-                if target not in text:
+                text = row.inner_text(timeout=1500)
+                if not self._row_matches_leg(text, leg):
                     continue
-                # Click the odds button whose text matches leg.odds closely
                 odds_btns = row.locator(self.selectors.odds_button)
+                if odds_btns.count() < 2:
+                    continue
+                # Prefer exact side index (Home/Away Winner buttons).
+                if 0 <= side < odds_btns.count():
+                    btn = odds_btns.nth(side)
+                    btn_txt = btn.inner_text(timeout=1000)
+                    nums = re.findall(r"\d+(?:\.\d+)?", btn_txt.replace(",", ""))
+                    if nums and abs(float(nums[0]) - leg.odds) < 0.051:
+                        btn.click(timeout=3000)
+                        return
+                    # Side index is authoritative even if odds drifted slightly
+                    btn.click(timeout=3000)
+                    return
+                # Odds-proximity fallback inside the matched row
                 for j in range(odds_btns.count()):
                     btn = odds_btns.nth(j)
                     btn_txt = btn.inner_text(timeout=1000)
@@ -441,23 +663,13 @@ class SportyBetDriver:
                     if not nums:
                         continue
                     if abs(float(nums[0]) - leg.odds) < 0.021:
-                        # Prefer button near selection name index
                         btn.click(timeout=3000)
                         return
-                # Fallback: click first/second based on which player
-                if (
-                    leg.selection.lower() == leg.match.player_a.lower()
-                    and odds_btns.count() > 0
-                ):
-                    odds_btns.nth(0).click(timeout=3000)
-                    return
-                if odds_btns.count() > 1:
-                    odds_btns.nth(1).click(timeout=3000)
-                    return
             except Exception:
                 continue
         raise RuntimeError(
             f"Could not click selection for {leg.selection} @ {leg.odds}"
+            + (f" (game_id={leg.match.game_id})" if leg.match.game_id else "")
         )
 
     def read_betslip(self) -> tuple[list[dict[str, Any]], float, float]:
@@ -507,6 +719,7 @@ class SportyBetDriver:
         return legs, round(total_odds, 4), stake
 
     def set_stake(self, stake_ngn: float) -> None:
+        """Fill stake input — only required for live ``place_bet``, not Booking Code."""
         sloc = self.page.locator(self.selectors.stake_input)
         if sloc.count() == 0:
             raise RuntimeError("Stake input not found")
@@ -514,12 +727,23 @@ class SportyBetDriver:
         sloc.first.fill(f"{stake_ngn:.2f}")
 
     def book_bet(
-        self, legs: list[CleanLeg], stake_ngn: float, *, navigate: bool = True
+        self,
+        legs: list[CleanLeg],
+        stake_ngn: float = 0.0,
+        *,
+        navigate: bool = True,
+        require_stake: bool = False,
     ) -> BookResult:
         """
-        Dry-run booking code flow:
-        clear slip → add legs → set stake → Book a Bet → capture 6-char code → clear slip.
-        Places ZERO real money.
+        Dry-run Booking Code flow (places ZERO real money):
+
+        clear slip ("Remove All") → click ONLY the qualifying legs' Winner
+        odds buttons → click **"Book a Bet"** directly → extract the 6-char
+        Booking Code → clear slip again.
+
+        SportyBet does **not** require entering a stake to generate a Booking
+        Code. Stake is only touched when ``require_stake=True`` (live place path
+        callers should use ``place_bet`` instead).
         """
         if navigate:
             self.goto_tournament()
@@ -528,10 +752,12 @@ class SportyBetDriver:
         for leg in legs:
             self._click_selection(leg)
             time.sleep(0.3)
-        self.set_stake(stake_ngn)
-        time.sleep(0.3)
 
-        # Click Book a Bet
+        if require_stake:
+            self.set_stake(stake_ngn)
+            time.sleep(0.3)
+
+        # Click Book a Bet (do NOT require stake input for dry-run / booking codes)
         book_btn = self.page.locator(self.selectors.book_a_bet)
         if book_btn.count() == 0:
             self.screenshot("book_bet_missing")
@@ -560,6 +786,94 @@ class SportyBetDriver:
             legs=slip_legs,
             screenshot_path=shot,
         )
+
+    # --- H2H browser fetch (Cloudflare-resistant) ---
+
+    def fetch_url_text(self, url: str, *, timeout_ms: float = 12_000) -> Optional[str]:
+        """
+        GET ``url`` through the Playwright browser request context so Chromium
+        headers/cookies are used (avoids raw-httpx Cloudflare 403s).
+        """
+        if self._context is None:
+            return None
+        try:
+            resp = self._context.request.get(url, timeout=timeout_ms)
+            status = getattr(resp, "status", 0) or 0
+            if status in {403, 404, 429, 503} or status >= 400:
+                logger.info(
+                    "Browser H2H fetch %s → HTTP %s (unavailable)", url, status
+                )
+                return None
+            body = resp.text()
+            lower = (body or "").lower()
+            if "just a moment" in lower or "cf-browser-verification" in lower:
+                logger.info("Browser H2H fetch %s → Cloudflare challenge", url)
+                return None
+            return body
+        except Exception as exc:
+            logger.info("Browser H2H fetch error for %s: %s", url, exc)
+            return None
+
+    # --- bet history / loss streak ---
+
+    def read_bet_history_results(
+        self, *, limit: int = 20, navigate: bool = True
+    ) -> list[str]:
+        """
+        Read recent settled SportyBet tickets newest-first as
+        ``won`` / ``lost`` / ``void`` labels.
+        """
+        if navigate:
+            self.page.goto(_BET_HISTORY_URL, wait_until="domcontentloaded")
+            time.sleep(2)
+        self.assert_session_ok()
+        results: list[str] = []
+        try:
+            # Prefer dedicated status nodes; fall back to scanning ticket cards.
+            status_nodes = self.page.locator(
+                "[class*='status'], [class*='Status'], [class*='bet-status']"
+            )
+            texts: list[str] = []
+            if status_nodes.count() > 0:
+                for i in range(min(status_nodes.count(), limit * 3)):
+                    try:
+                        t = status_nodes.nth(i).inner_text(timeout=1500).strip()
+                        if t:
+                            texts.append(t)
+                    except Exception:
+                        continue
+            if not texts:
+                body = self.page.locator("body").inner_text(timeout=5000)
+                # Pull Won/Lost/Void tokens in document order (approx newest first
+                # when SportyBet lists newest at top).
+                for m in re.finditer(
+                    r"\b(Won|Lost|Void|Pending|Open)\b", body, flags=re.I
+                ):
+                    texts.append(m.group(1))
+
+            for t in texts:
+                label = t.strip().lower()
+                if "won" in label or label == "w":
+                    results.append("won")
+                elif "lost" in label or label == "l":
+                    results.append("lost")
+                elif "void" in label:
+                    results.append("void")
+                elif "pending" in label or "open" in label:
+                    # Skip unsettled
+                    continue
+                if len(results) >= limit:
+                    break
+        except Exception as exc:
+            logger.info("Bet history scrape failed: %s", exc)
+        return results
+
+    def sync_loss_streak_from_history(
+        self, *, limit: int = 20, navigate: bool = True
+    ) -> int:
+        """Return consecutive-loss streak derived from SportyBet Bet History."""
+        results = self.read_bet_history_results(limit=limit, navigate=navigate)
+        return consecutive_loss_streak_from_results(results)
 
     def _read_booking_code(self) -> str:
         # Prefer dedicated node

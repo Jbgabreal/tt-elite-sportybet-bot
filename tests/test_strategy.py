@@ -114,8 +114,10 @@ class TestAccaBuilder:
         assert result.tickets == []
 
 
-class TestH2HAutoPassIntegration:
-    def test_auto_pass_thin_h2h_still_keeps_leg(self, tmp_settings: Settings) -> None:
+class TestH2HFailClosedIntegration:
+    def test_auto_pass_thin_h2h_is_rejected(self, tmp_settings: Settings) -> None:
+        """FAIL CLOSED: 0/1-match / unverifiable H2H never becomes a clean leg."""
+
         class FakeH2H:
             def verify(self, player_a, player_b, selection=None):
                 return H2HReport(
@@ -136,7 +138,7 @@ class TestH2HAutoPassIntegration:
         result = evaluate_window(
             legs_src, tmp_settings, h2h_client=FakeH2H()  # type: ignore[arg-type]
         )
-        assert result.status == "QUALIFY"
-        assert all(
-            leg.h2h and leg.h2h.auto_pass for leg in result.tickets[0].legs
-        )
+        assert result.status == "PASS"
+        assert result.clean_legs == []
+        assert result.tickets == []
+        assert all("H2H fail-closed" in reason for _, reason in result.rejected)

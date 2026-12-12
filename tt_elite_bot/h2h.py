@@ -1,4 +1,4 @@
-"""H2H and same-day form verification from ogtabletennis + aiscore."""
+"""H2H and same-day form verification from ogtabletennis + aiscore (+ scores24)."""
 
 from __future__ import annotations
 
@@ -6,12 +6,15 @@ import logging
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Callable, Optional
 
 import httpx
 from bs4 import BeautifulSoup
 
 logger = logging.getLogger(__name__)
+
+# Optional Playwright / browser-context fetcher: (url) -> html | None
+BrowserFetchFn = Callable[[str], Optional[str]]
 
 
 @dataclass
@@ -88,6 +91,13 @@ def build_ogtt_url(base: str, player_a: str, player_b: str) -> str:
 
 
 def build_aiscore_url(base: str, player_a: str, player_b: str) -> str:
+    a = slugify_name(player_a)
+    b = slugify_name(player_b)
+    return f"{base.rstrip('/')}/{a}-vs-{b}"
+
+
+def build_scores24_url(base: str, player_a: str, player_b: str) -> str:
+    """scores24.live style H2H slug (given-family)."""
     a = slugify_name(player_a)
     b = slugify_name(player_b)
     return f"{base.rstrip('/')}/{a}-vs-{b}"
@@ -191,12 +201,15 @@ class H2HClient:
         *,
         primary_base: str,
         secondary_base: str,
+        tertiary_base: str = "https://scores24.live/en/table-tennis/h2h",
         lookback: int = 15,
         timeout: float = 8.0,
         client: Optional[httpx.Client] = None,
+        browser_fetch: Optional[BrowserFetchFn] = None,
     ) -> None:
         self.primary_base = primary_base
         self.secondary_base = secondary_base
+        self.tertiary_base = tertiary_base
         self.lookback = lookback
         self._owns_client = client is None
         self.client = client or httpx.Client(
@@ -204,6 +217,8 @@ class H2HClient:
             headers=dict(_DEFAULT_HEADERS),
             follow_redirects=True,
         )
+        # Optional Playwright page/request context fetcher for Cloudflare 403s.
+        self.browser_fetch = browser_fetch
 
     def close(self) -> None:
         if self._owns_client:
@@ -215,11 +230,32 @@ class H2HClient:
     def __exit__(self, *args: object) -> None:
         self.close()
 
+    def set_browser_fetch(self, fn: Optional[BrowserFetchFn]) -> None:
+        """Attach / clear a Playwright-backed fetcher mid-scan."""
+        self.browser_fetch = fn
+
     def _fetch(self, url: str) -> Optional[str]:
         """
         Best-effort GET. 403/429/5xx/timeouts return None without raising so
         Scan Now never crashes on blocked H2H sources.
+
+        When raw httpx is blocked, retries via ``browser_fetch`` (Playwright
+        request context with real Chromium headers/cookies) if configured.
         """
+        html = self._fetch_httpx(url)
+        if html is not None:
+            return html
+        if self.browser_fetch is not None:
+            try:
+                html = self.browser_fetch(url)
+            except Exception as exc:
+                logger.info("Browser H2H fetch raised for %s: %s", url, exc)
+                html = None
+            if html:
+                return html
+        return None
+
+    def _fetch_httpx(self, url: str) -> Optional[str]:
         try:
             resp = self.client.get(url)
             if resp.status_code in {403, 404, 429, 503}:
@@ -250,73 +286,106 @@ class H2HClient:
             logger.info("H2H fetch error for %s: %s", url, exc)
             return None
 
-    def fetch_primary(self, player_a: str, player_b: str) -> H2HReport:
-        url = build_ogtt_url(self.primary_base, player_a, player_b)
+    def _fetch_source(
+        self,
+        *,
+        source: str,
+        build_url,
+        player_a: str,
+        player_b: str,
+    ) -> H2HReport:
+        url = build_url(player_a, player_b)
         html = self._fetch(url)
         if html is None:
-            # Swap order
-            url_swap = build_ogtt_url(self.primary_base, player_b, player_a)
+            url_swap = build_url(player_b, player_a)
             html = self._fetch(url_swap)
             url = url_swap if html is not None else url
         if html is None:
             return H2HReport(
                 player_a=player_a,
                 player_b=player_b,
-                source="ogtabletennis",
+                source=source,
                 verified=False,
                 auto_pass=True,
-                reason="Primary H2H page empty/unavailable",
+                reason=f"{source} H2H page empty/unavailable",
                 url=url,
             )
-        report = parse_h2h_html(html, player_a, player_b, "ogtabletennis")
+        report = parse_h2h_html(html, player_a, player_b, source)
         report.url = url
         report.matches = report.matches[: self.lookback]
         return report
 
+    def fetch_primary(self, player_a: str, player_b: str) -> H2HReport:
+        return self._fetch_source(
+            source="ogtabletennis",
+            build_url=lambda a, b: build_ogtt_url(self.primary_base, a, b),
+            player_a=player_a,
+            player_b=player_b,
+        )
+
     def fetch_secondary(self, player_a: str, player_b: str) -> H2HReport:
-        url = build_aiscore_url(self.secondary_base, player_a, player_b)
-        html = self._fetch(url)
-        if html is None:
-            url_swap = build_aiscore_url(self.secondary_base, player_b, player_a)
-            html = self._fetch(url_swap)
-            url = url_swap if html is not None else url
-        if html is None:
-            return H2HReport(
-                player_a=player_a,
-                player_b=player_b,
-                source="aiscore",
-                verified=False,
-                auto_pass=True,
-                reason="Secondary H2H page empty/unavailable",
-                url=url,
-            )
-        report = parse_h2h_html(html, player_a, player_b, "aiscore")
-        report.url = url
-        report.matches = report.matches[: self.lookback]
-        return report
+        return self._fetch_source(
+            source="aiscore",
+            build_url=lambda a, b: build_aiscore_url(self.secondary_base, a, b),
+            player_a=player_a,
+            player_b=player_b,
+        )
+
+    def fetch_tertiary(self, player_a: str, player_b: str) -> H2HReport:
+        return self._fetch_source(
+            source="scores24",
+            build_url=lambda a, b: build_scores24_url(self.tertiary_base, a, b),
+            player_a=player_a,
+            player_b=player_b,
+        )
 
     def verify(
         self, player_a: str, player_b: str, selection: Optional[str] = None
     ) -> H2HReport:
         """
-        Verify H2H / form. Automatic PASS when:
+        Verify H2H / form. Returns ``auto_pass=True`` (unverifiable) when:
         - 0 or 1 H2H matches found
-        - H2H cannot be verified from either source
+        - H2H cannot be verified from any source (403/timeout/empty)
+
+        Strategy MUST treat auto_pass / <2 meetings as FAIL CLOSED (reject).
         """
+        # Refuse obviously broken equal/multiline names early.
+        a = (player_a or "").strip()
+        b = (player_b or "").strip()
+        if not a or not b or a.lower() == b.lower() or "\n" in a or "\n" in b:
+            return H2HReport(
+                player_a=player_a,
+                player_b=player_b,
+                source="invalid",
+                matches=[],
+                verified=False,
+                auto_pass=True,
+                reason="Auto-PASS: invalid/identical player names (unverifiable)",
+            )
+
         primary = self.fetch_primary(player_a, player_b)
         matches = list(primary.matches)
+        chosen = primary
 
         if not primary.verified or primary.match_count == 0:
             secondary = self.fetch_secondary(player_a, player_b)
             if secondary.verified and secondary.matches:
                 matches = list(secondary.matches)
-                primary = secondary
+                chosen = secondary
+            elif not matches:
+                tertiary = self.fetch_tertiary(player_a, player_b)
+                if tertiary.verified and tertiary.matches:
+                    matches = list(tertiary.matches)
+                    chosen = tertiary
+                elif tertiary.matches and not matches:
+                    matches = list(tertiary.matches)
+                    chosen = tertiary
 
-        if not primary.verified or len(matches) <= 1:
+        if not chosen.verified or len(matches) <= 1:
             return H2HReport(
                 player_a=player_a,
                 player_b=player_b,
-                source=primary.source,
+                source=chosen.source,
                 matches=matches,
                 verified=False,
                 auto_pass=True,
@@ -325,19 +394,19 @@ class H2HClient:
                     if len(matches) <= 1
                     else "Auto-PASS: H2H unverifiable"
                 ),
-                url=primary.url,
+                url=chosen.url,
             )
 
         # Soft form signal: if selection is specified, check recent win rate
         report = H2HReport(
             player_a=player_a,
             player_b=player_b,
-            source=primary.source,
+            source=chosen.source,
             matches=matches,
             verified=True,
             auto_pass=False,
             reason="H2H verified",
-            url=primary.url,
+            url=chosen.url,
         )
 
         if selection:

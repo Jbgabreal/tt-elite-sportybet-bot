@@ -69,7 +69,12 @@ class Settings(BaseSettings):
 
     h2h_primary_base: str = "https://ogtabletennis.com/matches"
     h2h_secondary_base: str = "https://www.aiscore.com/head-to-head/table-tennis"
+    h2h_tertiary_base: str = "https://scores24.live/en/table-tennis/h2h"
     h2h_lookback: int = 15
+
+    bet_history_url: str = (
+        "https://www.sportybet.com/ng/my_accounts/bet_history/sport_bets"
+    )
 
     silent_on_pass: bool = True
 

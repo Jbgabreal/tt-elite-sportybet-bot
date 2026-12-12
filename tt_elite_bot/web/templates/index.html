@@ -105,6 +105,12 @@
             </div>
             <button class="danger" id="btn-reset-streak" type="button">Reset Streak</button>
           </div>
+          <div class="field">
+            <label for="loss-streak-override">Manual loss streak override</label>
+            <input id="loss-streak-override" type="number" min="0" max="50" step="1" placeholder="e.g. 3" />
+            <div class="hint">Synced from SportyBet Bet History on Refresh / Scan. Override here if needed.</div>
+          </div>
+          <label class="hint"><input type="checkbox" id="sync-loss-streak" /> Sync streak from Bet History on next Refresh</label>
           <div class="hint">
             Ban ≤ 1.35 · sweet spot 1.45–2.15 · min acca 3.00+ · prefer clean 2-folds ·
             H2H ~65%+ across ≥4–5 meetings · no chasing 1–2 match same-day streaks
