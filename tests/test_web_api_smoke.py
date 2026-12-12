@@ -90,6 +90,9 @@ class FakeDriver:
     def fetch_url_text(self, url: str, *, timeout_ms: float = 12_000):
         return None
 
+    def fetch_rendered_page(self, url: str, **kwargs):
+        return None
+
     def book_bet(
         self, legs, stake_ngn=0.0, *, navigate: bool = True, require_stake: bool = False
     ) -> BookResult:
@@ -258,6 +261,9 @@ def test_scan_success_qualify(api_env, monkeypatch: pytest.MonkeyPatch) -> None:
             return None
 
         def set_browser_fetch(self, fn) -> None:
+            return None
+
+        def set_rendered_fetch(self, fn) -> None:
             return None
 
         def verify(self, player_a, player_b, selection=None):

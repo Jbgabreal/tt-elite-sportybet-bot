@@ -590,8 +590,9 @@ class DashboardService:
         try:
             self._set_scan(phase="browser", message="Opening SportyBet…")
             with self._driver_factory(settings, headed=settings.headed) as driver:
-                # Prefer Playwright request context for H2H (Cloudflare-safe).
+                # Prefer Playwright for H2H (Cloudflare-safe request + rendered board).
                 h2h.set_browser_fetch(driver.fetch_url_text)
+                h2h.set_rendered_fetch(driver.fetch_rendered_page)
 
                 self._set_scan(phase="balance", message="Reading balance…")
                 try:

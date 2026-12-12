@@ -814,6 +814,67 @@ class SportyBetDriver:
             logger.info("Browser H2H fetch error for %s: %s", url, exc)
             return None
 
+    def fetch_rendered_page(
+        self,
+        url: str,
+        *,
+        timeout_ms: float = 45_000,
+        settle_ms: float = 4_000,
+        scroll: bool = True,
+    ) -> Optional[str]:
+        """
+        Navigate the shared Playwright page to ``url`` and return rendered
+        ``inner_text`` after JS hydration (needed for ogtabletennis matches board).
+
+        Restores the previous page URL afterward so SportyBet scrape/book flows
+        can continue. Returns None on CF challenges / errors.
+        """
+        if self._page is None:
+            return None
+        page = self._page
+        previous = None
+        try:
+            previous = page.url
+        except Exception:
+            previous = None
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            time.sleep(max(0.5, settle_ms / 1000.0))
+            title = ""
+            try:
+                title = page.title() or ""
+            except Exception:
+                title = ""
+            if "just a moment" in title.lower():
+                # Give Cloudflare a brief chance, then bail fail-closed.
+                time.sleep(3.0)
+                title = page.title() or ""
+                if "just a moment" in title.lower():
+                    logger.info("Rendered H2H fetch %s → Cloudflare challenge", url)
+                    return None
+            if scroll:
+                try:
+                    for _ in range(8):
+                        page.mouse.wheel(0, 2500)
+                        time.sleep(0.25)
+                except Exception:
+                    pass
+            text = page.inner_text("body") or ""
+            if "just a moment" in text.lower() and "wins" not in text.lower():
+                logger.info("Rendered H2H fetch %s → challenge body", url)
+                return None
+            return text
+        except Exception as exc:
+            logger.info("Rendered H2H fetch error for %s: %s", url, exc)
+            return None
+        finally:
+            if previous and "sportybet.com" in previous:
+                try:
+                    page.goto(previous, wait_until="domcontentloaded", timeout=30_000)
+                    time.sleep(1.0)
+                except Exception as exc:
+                    logger.info("Failed restoring SportyBet page after H2H: %s", exc)
+
     # --- bet history / loss streak ---
 
     def read_bet_history_results(
