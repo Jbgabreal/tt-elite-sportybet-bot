@@ -65,6 +65,9 @@
         <h2 style="margin-top:1.1rem;font-size:1.1rem">Watch List</h2>
         <p class="sub">Coin-flip / weak H2H and lopsided spots — never stretched into accas.</p>
         <div id="watch-list" class="watch-list"></div>
+        <h2 style="margin-top:1.1rem;font-size:1.1rem">Rejected</h2>
+        <p class="sub">Filtered sides with exact reasons (all-time H2H floor, thin 3-2 set margins, stale runs, fail-closed, odds).</p>
+        <div id="rejected-list" class="watch-list"></div>
       </section>
 
       <section class="panel settings" aria-labelledby="settings-title">
@@ -117,7 +120,8 @@
           <label class="hint"><input type="checkbox" id="sync-loss-streak" /> Sync streak from Bet History on next Refresh</label>
           <div class="hint">
             Ban ≤ 1.35 · sweet spot 1.45–2.15 · min acca 3.00+ · prefer clean 2-folds ·
-            H2H ~65%+ across ≥4–5 meetings · no chasing 1–2 match same-day streaks
+            recent H2H ~65%+ across ≥4 · all-time floor ≥52% when ≥20 meetings ·
+            reject thin 3-2 set margins · stale &gt;21d soft all-time · no streak chase
           </div>
           <label class="hint"><input type="checkbox" id="prefer-two-folds" checked /> Prefer clean 2-folds over stretched 3-folds</label>
           <label class="hint"><input type="checkbox" id="chase-streaks" /> Chase same-day 1–2 match streaks (off by default)</label>

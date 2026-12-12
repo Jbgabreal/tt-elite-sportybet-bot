@@ -115,27 +115,48 @@ class DashboardService:
             max_acca_legs=s.max_acca_legs,
             h2h_min_meetings=s.h2h_min_meetings,
             h2h_strong_win_rate=s.h2h_strong_win_rate,
+            h2h_recent_window=s.h2h_recent_window,
+            all_time_h2h_min_meetings=s.all_time_h2h_min_meetings,
+            min_all_time_h2h_win_rate=s.min_all_time_h2h_win_rate,
+            max_recent_decider_win_share=s.max_recent_decider_win_share,
+            min_recent_decider_wins_sample=s.min_recent_decider_wins_sample,
+            min_recent_h2h_set_win_rate=s.min_recent_h2h_set_win_rate,
+            max_stale_h2h_days=s.max_stale_h2h_days,
+            stale_h2h_min_all_time_win_rate=s.stale_h2h_min_all_time_win_rate,
             chase_same_day_streaks=s.chase_same_day_streaks,
             max_consecutive_losses=s.max_consecutive_losses,
         )
+
+    def _strategy_update_dict(self, strat: StrategySettingsOut) -> dict:
+        return {
+            "stake_pct": strat.stake_pct,
+            "banned_short_odds": strat.banned_short_odds,
+            "min_leg_odds": strat.min_leg_odds,
+            "max_leg_odds": strat.max_leg_odds,
+            "min_acca_odds": strat.min_acca_odds,
+            "preferred_acca_odds": strat.preferred_acca_odds,
+            "prefer_two_folds": strat.prefer_two_folds,
+            "max_acca_legs": strat.max_acca_legs,
+            "h2h_min_meetings": strat.h2h_min_meetings,
+            "h2h_strong_win_rate": strat.h2h_strong_win_rate,
+            "h2h_recent_window": strat.h2h_recent_window,
+            "all_time_h2h_min_meetings": strat.all_time_h2h_min_meetings,
+            "min_all_time_h2h_win_rate": strat.min_all_time_h2h_win_rate,
+            "max_recent_decider_win_share": strat.max_recent_decider_win_share,
+            "min_recent_decider_wins_sample": strat.min_recent_decider_wins_sample,
+            "min_recent_h2h_set_win_rate": strat.min_recent_h2h_set_win_rate,
+            "max_stale_h2h_days": strat.max_stale_h2h_days,
+            "stale_h2h_min_all_time_win_rate": strat.stale_h2h_min_all_time_win_rate,
+            "chase_same_day_streaks": strat.chase_same_day_streaks,
+            "max_consecutive_losses": strat.max_consecutive_losses,
+        }
 
     def _apply_strategy_to_settings(
         self, s: Settings, strat: StrategySettingsOut
     ) -> Settings:
         return s.model_copy(
             update={
-                "stake_pct": strat.stake_pct,
-                "banned_short_odds": strat.banned_short_odds,
-                "min_leg_odds": strat.min_leg_odds,
-                "max_leg_odds": strat.max_leg_odds,
-                "min_acca_odds": strat.min_acca_odds,
-                "preferred_acca_odds": strat.preferred_acca_odds,
-                "prefer_two_folds": strat.prefer_two_folds,
-                "max_acca_legs": strat.max_acca_legs,
-                "h2h_min_meetings": strat.h2h_min_meetings,
-                "h2h_strong_win_rate": strat.h2h_strong_win_rate,
-                "chase_same_day_streaks": strat.chase_same_day_streaks,
-                "max_consecutive_losses": strat.max_consecutive_losses,
+                **self._strategy_update_dict(strat),
                 "mode": ExecutionMode.LIVE
                 if self._confirm_live and s.mode == ExecutionMode.LIVE
                 else (
@@ -154,19 +175,8 @@ class DashboardService:
             strat = self.get_settings().strategy
             return self.base_settings.model_copy(
                 update={
+                    **self._strategy_update_dict(strat),
                     "mode": ExecutionMode.LIVE if mode == "live" else ExecutionMode.DRY_RUN,
-                    "stake_pct": strat.stake_pct,
-                    "banned_short_odds": strat.banned_short_odds,
-                    "min_leg_odds": strat.min_leg_odds,
-                    "max_leg_odds": strat.max_leg_odds,
-                    "min_acca_odds": strat.min_acca_odds,
-                    "preferred_acca_odds": strat.preferred_acca_odds,
-                    "prefer_two_folds": strat.prefer_two_folds,
-                    "max_acca_legs": strat.max_acca_legs,
-                    "h2h_min_meetings": strat.h2h_min_meetings,
-                    "h2h_strong_win_rate": strat.h2h_strong_win_rate,
-                    "chase_same_day_streaks": strat.chase_same_day_streaks,
-                    "max_consecutive_losses": strat.max_consecutive_losses,
                     "interval_minutes": self._auto_scan_interval,
                 }
             )
@@ -1145,12 +1155,21 @@ class DashboardService:
             self._pending_accas = pending
             self._pending_stakes = stakes
             self._balance_ngn = balance_ngn
+            rejected = [
+                {
+                    "match": f"{m.player_a} vs {m.player_b}",
+                    "selection": m.selection,
+                    "reason": reason,
+                }
+                for m, reason in result.rejected
+            ]
             out = ScanResultOut(
                 status=result.status,
                 reason=result.reason,
                 clean_legs=[self._serialize_leg(leg) for leg in result.clean_legs],
                 accas=accas,
                 watch_list=self._serialize_watch(result),
+                rejected=rejected,
             )
             self._last_result = out
         return out

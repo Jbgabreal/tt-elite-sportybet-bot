@@ -126,6 +126,11 @@ def test_settings_persistence_strategy_knobs(web_env) -> None:
                 "max_acca_legs": 3,
                 "h2h_min_meetings": 5,
                 "h2h_strong_win_rate": 0.65,
+                "all_time_h2h_min_meetings": 25,
+                "min_all_time_h2h_win_rate": 0.53,
+                "max_recent_decider_win_share": 0.4,
+                "min_recent_h2h_set_win_rate": 0.6,
+                "max_stale_h2h_days": 18,
                 "chase_same_day_streaks": False,
                 "max_consecutive_losses": 5,
             },
@@ -137,6 +142,9 @@ def test_settings_persistence_strategy_knobs(web_env) -> None:
     assert data["auto_scan_interval_minutes"] == 45
     assert data["strategy"]["stake_pct"] == 0.12
     assert data["strategy"]["h2h_min_meetings"] == 5
+    assert data["strategy"]["all_time_h2h_min_meetings"] == 25
+    assert data["strategy"]["min_all_time_h2h_win_rate"] == 0.53
+    assert data["strategy"]["max_stale_h2h_days"] == 18
     assert service.ledger.get_dashboard_setting("auto_scan_enabled") == "1"
 
 

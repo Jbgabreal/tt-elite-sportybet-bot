@@ -133,6 +133,22 @@
     `).join("");
   }
 
+  function renderRejected(items) {
+    const root = $("rejected-list");
+    if (!root) return;
+    if (!items || !items.length) {
+      root.innerHTML = `<div class="empty">No rejected sides this window.</div>`;
+      return;
+    }
+    root.innerHTML = items.map((r) => `
+      <div class="watch-card">
+        <strong>${escapeHtml(r.selection || "")}</strong>
+        <div class="meta">${escapeHtml(r.match || "")}</div>
+        <div class="hint">${escapeHtml(r.reason || "")}</div>
+      </div>
+    `).join("");
+  }
+
   function openPlaceModal(id, accas) {
     const acca = (accas || []).find((a) => a.id === id);
     if (!acca) return;
@@ -294,6 +310,7 @@
     renderCleanLegs(result.clean_legs || []);
     renderAccas(result.accas || []);
     renderWatch(result.watch_list || []);
+    renderRejected(result.rejected || []);
     if (result.status === "PASS") {
       $("pass-box").textContent = `PASS window: ${result.reason}`;
     } else if (result.status === "QUALIFY") {
@@ -403,6 +420,14 @@
         max_acca_legs: 3,
         h2h_min_meetings: 4,
         h2h_strong_win_rate: 0.65,
+        h2h_recent_window: 10,
+        all_time_h2h_min_meetings: 20,
+        min_all_time_h2h_win_rate: 0.52,
+        max_recent_decider_win_share: 0.5,
+        min_recent_decider_wins_sample: 3,
+        min_recent_h2h_set_win_rate: 0.58,
+        max_stale_h2h_days: 21,
+        stale_h2h_min_all_time_win_rate: 0.55,
         chase_same_day_streaks: $("chase-streaks").checked,
         max_consecutive_losses: 5,
       },

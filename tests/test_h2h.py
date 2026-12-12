@@ -580,6 +580,19 @@ class TestPongdataParsing:
         assert report.wins_a == 91
         assert report.wins_b == 88
         assert report.match_count == 10
+        assert recent[0].date == "Nov 21, 2026"
+        assert recent[0].score in {"2-3", "2–3"} or "2" in recent[0].score
+        # Newest meeting Nov 21, 2026 → 21 days before Dec 12, 2026.
+        from datetime import date
+
+        from tt_elite_bot.h2h import (
+            compute_last_h2h_days_ago,
+            is_decider_set_score,
+        )
+
+        assert compute_last_h2h_days_ago(recent, today=date(2026, 12, 12)) == 21
+        assert report.last_h2h_days_ago == compute_last_h2h_days_ago(recent)
+        assert is_decider_set_score(recent[0].score) is True
 
     def test_parse_recent_h2h_identical_when_leq_10(self) -> None:
         from tt_elite_bot.h2h import (
@@ -613,6 +626,8 @@ class TestPongdataParsing:
         assert report.recent_meetings == 7
         assert report.recent_wins_b == 6
         assert report.meetings == 7
+        assert report.last_h2h_days_ago is not None
+        assert recent[0].date == "Dec 12, 2026"
 
     def test_client_uses_recent_window_from_pongdata(self) -> None:
         from tt_elite_bot.h2h import H2HClient
