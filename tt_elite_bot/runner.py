@@ -68,6 +68,7 @@ class Runner:
         h2h = H2HClient(
             primary_base=self.settings.h2h_primary_base,
             secondary_base=self.settings.h2h_secondary_base,
+            tertiary_base=self.settings.h2h_tertiary_base,
             lookback=self.settings.h2h_lookback,
         )
 
@@ -75,6 +76,9 @@ class Runner:
             with SportyBetDriver(
                 self.settings, headed=self.headed
             ) as driver:
+                h2h.set_browser_fetch(driver.fetch_url_text)
+                h2h.set_rendered_fetch(driver.fetch_rendered_page)
+
                 try:
                     balance = driver.read_balance_and_bets()
                 except SessionWallError as exc:

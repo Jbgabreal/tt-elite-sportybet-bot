@@ -23,6 +23,7 @@ from tt_elite_bot.strategy import (
     evaluate_window,
     match_key_for,
     pick_best_side_per_match,
+    select_sides_after_h2h,
 )
 from tests.conftest import make_match
 
@@ -213,8 +214,8 @@ class TestH2HFailClosed:
         assert not report.auto_pass
 
 
-class TestNoRepeatedMatches:
-    def test_at_most_one_side_per_match(self, tmp_settings: Settings) -> None:
+class TestPostH2HSideSelection:
+    def test_legacy_pick_still_one_side(self) -> None:
         both_sides = [
             make_match(
                 "Misiak, Mateusz",
@@ -243,6 +244,138 @@ class TestNoRepeatedMatches:
         assert sum(1 for c in kept if c.game_id == "24350") == 1
         assert discarded
 
+    def test_both_sweet_spot_sides_evaluated_then_one_kept(
+        self, tmp_settings: Settings
+    ) -> None:
+        """Do not drop the stronger H2H side before verification (scan #2 bug)."""
+        calls: list[tuple[str, str, str | None]] = []
+
+        # Live scan #2 pattern: both sides in sweet spot; old code kept Pyrek @ 2.15
+        # and skipped Mucha @ 1.52 before H2H.
+        legs = [
+            make_match(
+                "Pyrek, Dawid",
+                "Mucha, Grzegorz",
+                "Pyrek, Dawid",
+                2.15,
+                mid="id:100|a",
+                game_id="100",
+                side_index=0,
+            ),
+            make_match(
+                "Pyrek, Dawid",
+                "Mucha, Grzegorz",
+                "Mucha, Grzegorz",
+                1.52,
+                mid="id:100|b",
+                game_id="100",
+                side_index=1,
+            ),
+            make_match(
+                "Misiak, Mateusz",
+                "Maruszak, Piotr",
+                "Misiak, Mateusz",
+                1.50,
+                mid="id:200|a",
+                game_id="200",
+                side_index=0,
+            ),
+            make_match(
+                "A3",
+                "B3",
+                "A3",
+                1.80,
+                mid="id:300|a",
+                game_id="300",
+            ),
+        ]
+
+        class FakeH2HMulti:
+            def verify(self, player_a, player_b, selection=None):
+                calls.append((player_a, player_b, selection))
+                if "Pyrek" in player_a or "Pyrek" in player_b:
+                    matches = [
+                        H2HMatch(
+                            winner="Mucha, Grzegorz",
+                            loser="Pyrek, Dawid",
+                            score="3-0",
+                        )
+                        for _ in range(9)
+                    ] + [
+                        H2HMatch(
+                            winner="Pyrek, Dawid",
+                            loser="Mucha, Grzegorz",
+                            score="3-1",
+                        )
+                    ]
+                elif "Misiak" in player_a:
+                    matches = [
+                        H2HMatch(
+                            winner="Misiak, Mateusz",
+                            loser="Maruszak, Piotr",
+                            score="3-1",
+                        )
+                        for _ in range(37)
+                    ] + [
+                        H2HMatch(
+                            winner="Maruszak, Piotr",
+                            loser="Misiak, Mateusz",
+                            score="3-1",
+                        )
+                        for _ in range(21)
+                    ]
+                else:
+                    matches = [
+                        H2HMatch(winner=player_a, loser=player_b, score="3-1")
+                        for _ in range(5)
+                    ]
+                return H2HReport(
+                    player_a=player_a,
+                    player_b=player_b,
+                    source="ogtabletennis",
+                    matches=matches,
+                    verified=True,
+                    auto_pass=False,
+                    reason="verified",
+                )
+
+        result = evaluate_window(
+            legs, tmp_settings, h2h_client=FakeH2HMulti()  # type: ignore[arg-type]
+        )
+        # Both sides of Pyrek/Mucha were verified (not pre-dropped).
+        pyrek_calls = [c for c in calls if "Pyrek" in c[0] or "Pyrek" in c[1]]
+        assert len(pyrek_calls) >= 2
+        # After H2H, Mucha (90%) must win the side selection over Pyrek (10%).
+        clean_ids = {leg.match_id for leg in result.clean_legs}
+        assert any("Mucha" in leg.selection for leg in result.clean_legs)
+        assert not any(
+            leg.selection == "Pyrek, Dawid" and leg.match.game_id == "100"
+            for leg in result.clean_legs
+        )
+        assert any("after H2H" in r for _, r in result.rejected)
+        # Never both sides in clean legs
+        assert sum(1 for leg in result.clean_legs if leg.match.game_id == "100") == 1
+
+    def test_select_sides_after_h2h_prefers_win_rate(self) -> None:
+        strong = CleanLeg(
+            match=make_match("A", "B", "A", 1.90, mid="id:1|a", game_id="1"),
+            h2h_win_rate=0.80,
+            h2h_meetings=10,
+            h2h_strong=True,
+        )
+        weak = CleanLeg(
+            match=make_match("A", "B", "B", 1.50, mid="id:1|b", game_id="1"),
+            h2h_win_rate=0.20,
+            h2h_meetings=10,
+            h2h_strong=False,
+        )
+        kept, discarded = select_sides_after_h2h([weak, strong])
+        assert len(kept) == 1
+        assert kept[0].selection == "A"
+        assert discarded and "after H2H" in discarded[0][1]
+
+
+class TestNoRepeatedMatches:
     def test_zero_shared_matches_across_accas(self, tmp_settings: Settings) -> None:
         # Two sides of same fixture must never appear across / within accas.
         legs = [

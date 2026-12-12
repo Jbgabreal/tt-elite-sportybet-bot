@@ -16,7 +16,7 @@ from itertools import combinations
 from typing import Optional, Sequence
 
 from tt_elite_bot.config import Settings
-from tt_elite_bot.h2h import H2HClient, H2HReport
+from tt_elite_bot.h2h import H2HClient, H2HReport, selection_in_name
 from tt_elite_bot.ledger import Ledger
 
 
@@ -129,9 +129,8 @@ def h2h_selection_record(
     report: H2HReport, selection: str
 ) -> tuple[int, int, int, Optional[float]]:
     """Return (wins, losses, meetings, win_rate) for selection in verified H2H."""
-    sel = selection.lower()
-    wins = sum(1 for m in report.matches if sel in m.winner.lower())
-    losses = sum(1 for m in report.matches if sel in m.loser.lower())
+    wins = sum(1 for m in report.matches if selection_in_name(selection, m.winner))
+    losses = sum(1 for m in report.matches if selection_in_name(selection, m.loser))
     meetings = wins + losses
     if meetings <= 0:
         return 0, 0, 0, None
@@ -193,11 +192,10 @@ def pick_best_side_per_match(
     sweet_mid: float = 1.70,
 ) -> tuple[list[MatchCandidate], list[tuple[MatchCandidate, str]]]:
     """
-    At most ONE side per fixture may remain a candidate.
+    Legacy pre-H2H side picker (odds-mid heuristic).
 
-    When both Home and Away clear earlier filters, keep the side whose odds are
-    closest to the sweet-spot mid-point (tie-break: higher odds). The discarded
-    side is recorded as rejected so the UI can show why.
+    Prefer :func:`select_sides_after_h2h` — both sweet-spot sides must be
+    H2H-evaluated before choosing one side per fixture.
     """
     best: dict[str, MatchCandidate] = {}
     discarded: list[tuple[MatchCandidate, str]] = []
@@ -207,7 +205,6 @@ def pick_best_side_per_match(
         if prev is None:
             best[key] = c
             continue
-        # Prefer the closer-to-mid side; never keep both.
         c_dist = abs(c.odds - sweet_mid)
         p_dist = abs(prev.odds - sweet_mid)
         take_new = c_dist < p_dist or (c_dist == p_dist and c.odds > prev.odds)
@@ -224,6 +221,63 @@ def pick_best_side_per_match(
                 (
                     c,
                     f"same-match side skipped (kept {prev.selection} @ {prev.odds:.2f})",
+                )
+            )
+    return list(best.values()), discarded
+
+
+def _side_rank(leg: CleanLeg) -> tuple:
+    """Higher is better: H2H win rate, then lower odds inside the sweet spot."""
+    wr = leg.h2h_win_rate if leg.h2h_win_rate is not None else -1.0
+    meetings = leg.h2h_meetings
+    strong = 1 if leg.h2h_strong else 0
+    # Prefer higher win rate; tie-break by lower odds; then more meetings.
+    return (strong, wr, meetings, -leg.odds)
+
+
+def select_sides_after_h2h(
+    clean: Sequence[CleanLeg],
+) -> tuple[list[CleanLeg], list[tuple[MatchCandidate, str]]]:
+    """
+    Keep at most ONE qualifying side per fixture AFTER H2H evaluation.
+
+    When both Home and Away cleared sweet-spot + H2H checks, prefer the side
+    with higher H2H win rate; tie-break by lower odds. The non-selected side is
+    recorded in ``rejected`` with an explicit reason.
+    """
+    best: dict[str, CleanLeg] = {}
+    discarded: list[tuple[MatchCandidate, str]] = []
+    for leg in clean:
+        key = leg.match_key
+        prev = best.get(key)
+        if prev is None:
+            best[key] = leg
+            continue
+        if _side_rank(leg) > _side_rank(prev):
+            wr = leg.h2h_win_rate
+            wr_txt = f"{wr:.0%}" if wr is not None else "n/a"
+            discarded.append(
+                (
+                    prev.match,
+                    (
+                        f"same-match side skipped after H2H "
+                        f"(kept {leg.selection} @ {leg.odds:.2f}, "
+                        f"H2H {wr_txt} over {leg.h2h_meetings})"
+                    ),
+                )
+            )
+            best[key] = leg
+        else:
+            wr = prev.h2h_win_rate
+            wr_txt = f"{wr:.0%}" if wr is not None else "n/a"
+            discarded.append(
+                (
+                    leg.match,
+                    (
+                        f"same-match side skipped after H2H "
+                        f"(kept {prev.selection} @ {prev.odds:.2f}, "
+                        f"H2H {wr_txt} over {prev.h2h_meetings})"
+                    ),
                 )
             )
     return list(best.values()), discarded
@@ -597,7 +651,7 @@ def build_independent_accas(
 
 
 def _unique_match_legs(legs: Sequence[CleanLeg]) -> list[CleanLeg]:
-    """Keep one CleanLeg per match_key (prefer stronger H2H, then mid odds)."""
+    """Keep one CleanLeg per match_key (prefer stronger H2H win rate, then lower odds)."""
     best: dict[str, CleanLeg] = {}
     for leg in legs:
         key = leg.match_key
@@ -605,12 +659,7 @@ def _unique_match_legs(legs: Sequence[CleanLeg]) -> list[CleanLeg]:
         if prev is None:
             best[key] = leg
             continue
-        if leg.h2h_strong and not prev.h2h_strong:
-            best[key] = leg
-            continue
-        if prev.h2h_strong and not leg.h2h_strong:
-            continue
-        if abs(leg.odds - 1.70) < abs(prev.odds - 1.70):
+        if _side_rank(leg) > _side_rank(prev):
             best[key] = leg
     return list(best.values())
 
@@ -639,15 +688,16 @@ def evaluate_window(
     else:
         session_ok = list(odds_ok)
 
-    # At most one side per fixture before H2H (avoids double-fetch + dual legs).
-    single_side, side_rej = pick_best_side_per_match(session_ok)
-    rejected.extend(side_rej)
-
+    # Keep BOTH sweet-spot sides through H2H (fixture lookup is cached once).
+    # Side selection happens AFTER H2H so favorite/stronger H2H is not discarded early.
     clean, h2h_rej, h2h_watch = verify_legs_h2h(
-        single_side, h2h_client, ledger, settings=settings
+        session_ok, h2h_client, ledger, settings=settings
     )
     rejected.extend(h2h_rej)
     watch_list.extend(h2h_watch)
+
+    clean, side_rej = select_sides_after_h2h(clean)
+    rejected.extend(side_rej)
     rejected = dedupe_rejected(rejected)
 
     if len(clean) < 2:
