@@ -675,11 +675,18 @@ class DashboardService:
                         acca_id = str(uuid.uuid4())
                         code: Optional[str] = None
                         try:
-                            book = driver.book_bet(ticket.legs, plan.stake_ngn)
+                            # Always re-assert TT Elite page before clicking —
+                            # H2H / Bet History must never leave us stranded.
+                            driver.ensure_on_tt_elite_page()
+                            book = driver.generate_booking_code(
+                                ticket.legs, plan.stake_ngn
+                            )
                             code = book.booking_code
                             booking_codes.append(code)
                         except Exception as exc:
-                            logger.warning("book_bet during scan failed: %s", exc)
+                            logger.warning(
+                                "generate_booking_code during scan failed: %s", exc
+                            )
                             self.ledger.log_activity(
                                 f"Booking code failed for {ticket.label}: {exc}",
                                 level="warning",
@@ -909,7 +916,9 @@ class DashboardService:
         try:
             with self._driver_factory(settings, headed=True) as driver:
                 # Navigate to tournament page before clicking selections.
-                book = driver.book_bet(ticket.legs, stake, navigate=True)
+                book = driver.generate_booking_code(
+                    ticket.legs, stake, navigate=True
+                )
                 if dry_run:
                     self.ledger.record_open_ticket(
                         ticket_id,

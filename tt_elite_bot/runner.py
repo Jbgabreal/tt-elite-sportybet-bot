@@ -185,7 +185,7 @@ class Runner:
 
         try:
             if dry_run:
-                book = driver.book_bet(ticket.legs, stake)
+                book = driver.generate_booking_code(ticket.legs, stake)
                 codes.append(book.booking_code)
                 self.ledger.record_open_ticket(
                     ticket_id,
@@ -207,7 +207,7 @@ class Runner:
                 )
             else:
                 # Live: still generate booking code first for the alert, then place
-                book = driver.book_bet(ticket.legs, stake)
+                book = driver.generate_booking_code(ticket.legs, stake)
                 codes.append(book.booking_code)
 
                 def _drift(expected_legs, **kwargs):

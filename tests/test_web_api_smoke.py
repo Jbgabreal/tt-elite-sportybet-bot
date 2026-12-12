@@ -57,6 +57,9 @@ class FakeDriver:
     def goto_tournament(self) -> None:
         self.navigated = True
 
+    def ensure_on_tt_elite_page(self, *, force: bool = False) -> None:
+        self.navigated = True
+
     def login_interactive(self, wait_seconds: int = 300) -> None:
         self.navigated = True
         if self.wall:
@@ -110,6 +113,13 @@ class FakeDriver:
                 }
                 for leg in legs
             ],
+        )
+
+    def generate_booking_code(
+        self, legs, stake_ngn=0.0, *, navigate: bool = True, require_stake: bool = False
+    ) -> BookResult:
+        return self.book_bet(
+            legs, stake_ngn, navigate=navigate, require_stake=require_stake
         )
 
     def place_bet(
