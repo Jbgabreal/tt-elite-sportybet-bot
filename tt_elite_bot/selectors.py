@@ -1,8 +1,148 @@
-"""SportyBet Nigeria UI selectors — tunable via --inspect-selectors."""
+"""SportyBet Nigeria UI selectors — tunable via --inspect-selectors.
+
+Playwright rule: never mix CSS selectors and text=/text= engines inside one
+comma-separated string. Compose multi-engine matches with locate_any() / .or_().
+"""
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
+from typing import Any, Optional, Sequence
+
+def _split_selector_list(selector: str) -> list[str]:
+    """
+    Split a comma-separated Playwright selector list without breaking commas
+    that live inside ``text=/.../`` regex bodies (e.g. ``text=/A, B|C/i``).
+    """
+    parts: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(selector)
+    while i < n:
+        ch = selector[i]
+        if ch == "," and not _inside_text_regex(selector, i):
+            part = "".join(buf).strip()
+            if part:
+                parts.append(part)
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _inside_text_regex(selector: str, comma_index: int) -> bool:
+    """True when comma_index sits inside a text=/.../ or text='...' body."""
+    before = selector[:comma_index]
+    matches = list(
+        re.finditer(
+            r"(?:text=|:text-matches\(\s*)(/|'|\")",
+            before,
+        )
+    )
+    if not matches:
+        return False
+    m = matches[-1]
+    closer = m.group(1)
+    start = m.end()
+    j = start
+    while j < len(selector):
+        if selector[j] == "\\" and j + 1 < len(selector):
+            j += 2
+            continue
+        if selector[j] == closer:
+            return comma_index < j
+        j += 1
+    return True
+
+
+def is_mixed_engine_selector(selector: str) -> bool:
+    """
+    Return True if ``selector`` mixes CSS with text=/text= in one comma list.
+
+    Playwright parses comma-separated lists as a single CSS selector, so a
+    CSS fragment followed by a text= engine in the same list raises
+    ``Unexpected token "="``.
+    """
+    if not selector or "," not in selector:
+        return False
+    parts = _split_selector_list(selector)
+    if len(parts) < 2:
+        return False
+
+    def _is_text_engine(part: str) -> bool:
+        p = part.strip()
+        return p.startswith("text=") or p.startswith(":text")
+
+    def _is_css_engine(part: str) -> bool:
+        p = part.strip()
+        if not p:
+            return False
+        if _is_text_engine(p):
+            return False
+        if p.startswith("xpath=") or p.startswith("internal:"):
+            return False
+        # Chained engines like ``text=Foo >> xpath=..`` are OK as one part.
+        if ">>" in p and _is_text_engine(p.split(">>", 1)[0].strip()):
+            return False
+        return True
+
+    has_text = any(_is_text_engine(p) for p in parts)
+    has_css = any(_is_css_engine(p) for p in parts)
+    return has_text and has_css
+
+
+def assert_selector_engines_ok(selector: str, *, name: str = "") -> None:
+    """Raise ValueError when a selector mixes incompatible engines."""
+    if is_mixed_engine_selector(selector):
+        label = f" ({name})" if name else ""
+        raise ValueError(
+            f"Illegal mixed-engine Playwright selector{label}: {selector!r}. "
+            "Split into CSS-only and text-only parts and compose with .or_() "
+            "/ get_by_text()."
+        )
+
+
+def locate_any(
+    page: Any,
+    *,
+    css: Sequence[str] = (),
+    text: Optional[str] = None,
+    text_re: Optional[str] = None,
+    text_flags: int = re.IGNORECASE,
+):
+    """
+    Build a Playwright locator from CSS fragments and/or a text match.
+
+    Each CSS string must be pure CSS (comma-lists of CSS-only are fine).
+    Text matches use ``get_by_text`` / regex — never spliced into the CSS string.
+    """
+    locator = None
+    for sel in css:
+        if not sel:
+            continue
+        assert_selector_engines_ok(sel)
+        loc = page.locator(sel)
+        locator = loc if locator is None else locator.or_(loc)
+
+    if text_re:
+        flags = text_flags
+        # Allow callers to embed inline flags like (?i) instead.
+        pattern = re.compile(text_re, flags) if flags else re.compile(text_re)
+        loc = page.get_by_text(pattern)
+        locator = loc if locator is None else locator.or_(loc)
+    elif text:
+        loc = page.get_by_text(text, exact=False)
+        locator = loc if locator is None else locator.or_(loc)
+
+    if locator is None:
+        raise ValueError("locate_any requires at least one css/text/text_re argument")
+    return locator
 
 
 @dataclass
@@ -10,61 +150,104 @@ class SportyBetSelectors:
     """
     Central page-object selectors. SportyBet DOM drifts; keep these editable.
     Prefer data attributes / stable class fragments where possible.
+
+    Multi-engine targets are stored as separate CSS tuples + text regexes and
+    composed at runtime via ``locate_*`` helpers / ``locate_any``.
     """
 
-    # Auth / session walls
+    # Auth / session walls (single-engine strings are fine)
     login_button: str = "text=Login"
     login_modal: str = "[class*='login'], [class*='Login']"
     captcha_wall: str = "text=/captcha|verify you are human/i"
     otp_wall: str = "text=/otp|verification code|one-time/i"
-    balance_display: str = (
-        "[class*='balance'], [class*='Balance'], [data-op='balance'], "
-        "text=/NGN|₦/"
-    )
 
-    # Tournament / match list
-    match_row: str = (
-        "[class*='match'], [class*='Match'], .match-league-wrap tr, "
-        "div[class*='m-table-row']"
+    # Balance: CSS class/data-op OR visible NGN/₦ text — composed with .or_()
+    balance_css: tuple[str, ...] = (
+        "[data-op='balance']",
+        "[class*='balance']",
+        "[class*='Balance']",
     )
-    team_name: str = "[class*='team'], [class*='participant'], [class*='player']"
-    odds_button: str = "button[class*='odd'], [class*='m-outcome'], span[class*='odd']"
+    balance_text_re: str = r"NGN|₦"
+
+    # Tournament / match list — prefer real SportyBet row classes
+    match_row: str = (
+        "div.m-table-row.m-content-row.match-row, "
+        "div[class*='m-table-row'][class*='match-row'], "
+        "div[class*='m-table-row'][class*='m-content-row']"
+    )
+    team_name: str = (
+        ".home-team, .away-team, "
+        "[class*='home-team'], [class*='away-team'], "
+        "[class*='team'], [class*='participant'], [class*='player']"
+    )
+    odds_button: str = (
+        "button[class*='odd'], [class*='m-outcome'], span[class*='odd']"
+    )
     kickoff_time: str = "[class*='time'], [class*='clock'], time"
 
     # Betslip
     betslip_panel: str = "[class*='betslip'], [class*='BetSlip'], #betslip"
-    betslip_leg: str = "[class*='bet-slip'] [class*='selection'], [class*='bs-item']"
-    betslip_odds: str = "[class*='odds'], [class*='odd-value']"
-    betslip_total_odds: str = (
-        "text=/Total Odds|total odds/i >> xpath=.."
+    betslip_leg: str = (
+        "[class*='bet-slip'] [class*='selection'], [class*='bs-item']"
     )
+    betslip_odds: str = "[class*='odds'], [class*='odd-value']"
+    betslip_total_odds: str = "text=/Total Odds|total odds/i >> xpath=.."
     stake_input: str = (
         "input[class*='stake'], input[placeholder*='Stake'], "
         "input[type='tel'][class*='amount']"
     )
-    remove_all: str = (
-        "text=/Remove All|Clear All|Delete All/i, "
-        "button[class*='remove-all'], [data-op='removeAll']"
+
+    # Clear slip: text labels OR CSS hooks — composed with .or_()
+    remove_all_text_re: str = r"Remove All|Clear All|Delete All"
+    remove_all_css: tuple[str, ...] = (
+        "button[class*='remove-all']",
+        "[data-op='removeAll']",
     )
-    book_a_bet: str = "text=/Book a Bet|Booking Code/i"
-    booking_code_value: str = (
-        "[class*='booking'] [class*='code'], [class*='booking-code'], "
-        "text=/^[A-Z0-9]{6}$/"
+
+    # Book / place — text-only (single engine). Prefer the Book a Bet button,
+    # not the "Booking Code" label/tab.
+    book_a_bet: str = "text=/^Book a Bet$/i"
+    booking_code_css: tuple[str, ...] = (
+        "[class*='booking'] [class*='code']",
+        "[class*='booking-code']",
+        "[class*='bookingCode']",
     )
-    place_bet: str = "text=/Place Bet|Confirm Bet/i"
-    confirm_bet: str = "text=/Confirm/i"
+    booking_code_text_re: str = r"^[A-Z0-9]{6}$"
+    place_bet: str = "text=/^Place Bet$|^Confirm Bet$/i"
+    confirm_bet: str = "text=/^Confirm( Bet)?$/i"
     success_toast: str = "text=/success|placed|accepted/i"
+    open_bets: str = "text=/Open Bets|My Bets/i"
 
     # Inspection helpers
     extra: dict[str, str] = field(default_factory=dict)
 
+    # --- composed locators -------------------------------------------------
+
+    def locate_balance(self, page: Any):
+        return locate_any(
+            page, css=self.balance_css, text_re=self.balance_text_re
+        )
+
+    def locate_remove_all(self, page: Any):
+        return locate_any(
+            page, css=self.remove_all_css, text_re=self.remove_all_text_re
+        )
+
+    def locate_booking_code(self, page: Any):
+        return locate_any(
+            page, css=self.booking_code_css, text_re=self.booking_code_text_re
+        )
+
     def as_dict(self) -> dict[str, str]:
+        """Flat map for --inspect-selectors (each value is a single-engine string)."""
         data = {
             "login_button": self.login_button,
             "login_modal": self.login_modal,
             "captcha_wall": self.captcha_wall,
             "otp_wall": self.otp_wall,
-            "balance_display": self.balance_display,
+            # Inspect each CSS part separately; text is listed on its own key.
+            "balance_display_css": ", ".join(self.balance_css),
+            "balance_display_text": f"text=/{self.balance_text_re}/",
             "match_row": self.match_row,
             "team_name": self.team_name,
             "odds_button": self.odds_button,
@@ -74,14 +257,19 @@ class SportyBetSelectors:
             "betslip_odds": self.betslip_odds,
             "betslip_total_odds": self.betslip_total_odds,
             "stake_input": self.stake_input,
-            "remove_all": self.remove_all,
+            "remove_all_css": ", ".join(self.remove_all_css),
+            "remove_all_text": f"text=/{self.remove_all_text_re}/i",
             "book_a_bet": self.book_a_bet,
-            "booking_code_value": self.booking_code_value,
+            "booking_code_css": ", ".join(self.booking_code_css),
+            "booking_code_text": f"text=/{self.booking_code_text_re}/",
             "place_bet": self.place_bet,
             "confirm_bet": self.confirm_bet,
             "success_toast": self.success_toast,
+            "open_bets": self.open_bets,
         }
         data.update(self.extra)
+        for name, sel in data.items():
+            assert_selector_engines_ok(sel, name=name)
         return data
 
 

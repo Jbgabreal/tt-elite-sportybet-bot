@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import AsyncIterator, Optional
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -68,6 +68,17 @@ def create_app(
             name="index.html",
             context={"title": "TT Elite SportyBet"},
         )
+
+    @app.get("/favicon.ico")
+    def favicon() -> Response:
+        # Tiny inline SVG keeps browser consoles free of 404 noise.
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+            '<rect width="32" height="32" rx="6" fill="#0b1f17"/>'
+            '<circle cx="16" cy="16" r="7" fill="#3ddc97"/>'
+            "</svg>"
+        )
+        return Response(content=svg, media_type="image/svg+xml")
 
     @app.get("/api/status", response_model=StatusOut)
     def api_status() -> StatusOut:

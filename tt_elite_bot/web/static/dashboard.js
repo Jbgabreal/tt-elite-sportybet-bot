@@ -268,6 +268,8 @@
       $("pass-box").textContent = `PASS window: ${result.reason}`;
     } else if (result.status === "QUALIFY") {
       $("pass-box").textContent = result.reason;
+    } else if (result.status === "ERROR" || result.status === "ABORT_SESSION" || result.status === "HALT") {
+      $("pass-box").textContent = `${result.status}: ${result.reason || "see activity log"}`;
     }
   }
 
@@ -284,16 +286,29 @@
   }
 
   async function pollScanWhileRunning() {
-    const scan = await api("/api/scan/status");
-    $("scan-badge").textContent = scan.phase || "idle";
-    $("scan-message").textContent = scan.message || "";
-    $("scan-spinner").classList.toggle("on", !!scan.running);
-    $("btn-scan").disabled = !!scan.running;
-    if (!scan.running) {
+    try {
+      const scan = await api("/api/scan/status");
+      $("scan-badge").textContent = scan.phase || "idle";
+      $("scan-message").textContent = scan.message || "";
+      $("scan-spinner").classList.toggle("on", !!scan.running);
+      $("btn-scan").disabled = !!scan.running;
+      if (!scan.running) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+        await refreshAll();
+        const label = scan.last_status || "done";
+        toast(
+          scan.phase === "error" || label === "ERROR"
+            ? `Scan failed: ${scan.message || label}`
+            : `Scan ${label}`
+        );
+      }
+    } catch (err) {
       clearInterval(pollTimer);
       pollTimer = null;
-      await refreshAll();
-      toast(`Scan ${scan.last_status || "done"}`);
+      $("scan-spinner").classList.remove("on");
+      $("btn-scan").disabled = false;
+      toast(err.message || "Scan status poll failed");
     }
   }
 
@@ -313,9 +328,13 @@
 
   $("btn-refresh").addEventListener("click", async () => {
     try {
-      await api("/api/refresh", { method: "POST", body: "{}" });
+      const sess = await api("/api/refresh", { method: "POST", body: "{}" });
       await refreshAll();
-      toast("Balance refreshed");
+      if (sess.status === "Signed In") {
+        toast("Balance refreshed");
+      } else {
+        toast(sess.detail || `Session: ${sess.status}`);
+      }
     } catch (err) {
       toast(err.message);
     }
@@ -323,9 +342,14 @@
 
   $("btn-scan").addEventListener("click", async () => {
     try {
-      await api("/api/scan", { method: "POST", body: "{}" });
+      const scan = await api("/api/scan", { method: "POST", body: "{}" });
+      if (scan.phase === "error" && !scan.running) {
+        toast(scan.message || "Scan could not start");
+        await refreshAll();
+        return;
+      }
       if (!pollTimer) pollTimer = setInterval(pollScanWhileRunning, 1000);
-      toast("Scan started");
+      toast(scan.running ? "Scan started" : (scan.message || "Scan accepted"));
     } catch (err) {
       toast(err.message);
     }
