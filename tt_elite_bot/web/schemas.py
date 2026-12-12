@@ -1,0 +1,165 @@
+"""Pydantic models for the local dashboard API (never expose secrets)."""
+
+from __future__ import annotations
+
+from typing import Any, Optional
+
+from pydantic import BaseModel, Field
+
+
+class SessionStatusOut(BaseModel):
+    status: str  # Signed In | Signed Out | Unknown
+    balance_ngn: Optional[float] = None
+    next_stake_ngn: Optional[float] = None
+    open_bets: int = 0
+    detail: str = ""
+
+
+class KillSwitchOut(BaseModel):
+    active: bool
+    streak: int
+    max_streak: int
+    reason: str = ""
+
+
+class TelegramStatusOut(BaseModel):
+    configured: bool
+    # Never include the bot token.
+
+
+class StrategySettingsOut(BaseModel):
+    stake_pct: float = 0.10
+    banned_short_odds: float = 1.35
+    min_leg_odds: float = 1.45
+    max_leg_odds: float = 2.15
+    min_acca_odds: float = 3.00
+    preferred_acca_odds: float = 4.00
+    prefer_two_folds: bool = True
+    max_acca_legs: int = 3
+    h2h_min_meetings: int = 4
+    h2h_strong_win_rate: float = 0.65
+    chase_same_day_streaks: bool = False
+    max_consecutive_losses: int = 5
+
+
+class DashboardSettingsOut(BaseModel):
+    auto_scan_enabled: bool = False
+    auto_scan_interval_minutes: int = 30
+    execution_mode: str = "dry_run"  # dry_run | live
+    live_confirmed: bool = False
+    strategy: StrategySettingsOut = Field(default_factory=StrategySettingsOut)
+
+
+class DashboardSettingsUpdate(BaseModel):
+    auto_scan_enabled: Optional[bool] = None
+    auto_scan_interval_minutes: Optional[int] = Field(default=None, ge=1, le=240)
+    execution_mode: Optional[str] = None
+    # Required when switching to live: must equal LIVE_CONFIRM_PHRASE
+    live_confirm_phrase: Optional[str] = None
+    live_confirm_checkbox: Optional[bool] = None
+    strategy: Optional[StrategySettingsOut] = None
+
+
+LIVE_CONFIRM_PHRASE = "ENABLE LIVE AUTO-PLACE"
+
+
+class LegOut(BaseModel):
+    match_id: str
+    player_a: str
+    player_b: str
+    selection: str
+    odds: float
+    start_time: Optional[str] = None
+    h2h_note: str = ""
+    h2h_win_rate: Optional[float] = None
+    h2h_meetings: int = 0
+    h2h_strong: bool = False
+    h2h_coin_flip: bool = False
+    form_note: str = ""
+
+
+class AccaOut(BaseModel):
+    id: str
+    label: str
+    booking_code: Optional[str] = None
+    total_odds: float
+    stake_ngn: float
+    stake_share: float
+    legs: list[LegOut]
+
+
+class WatchOut(BaseModel):
+    match_id: str
+    player_a: str
+    player_b: str
+    selection: str
+    odds: float
+    reason: str
+    h2h_win_rate: Optional[float] = None
+    h2h_meetings: int = 0
+    form_note: str = ""
+
+
+class ScanStatusOut(BaseModel):
+    running: bool
+    phase: str = "idle"
+    message: str = ""
+    started_at: Optional[str] = None
+    finished_at: Optional[str] = None
+    last_status: Optional[str] = None
+    pass_reason: Optional[str] = None
+
+
+class ScanResultOut(BaseModel):
+    status: str
+    reason: str
+    accas: list[AccaOut] = Field(default_factory=list)
+    watch_list: list[WatchOut] = Field(default_factory=list)
+    rejected: list[dict[str, str]] = Field(default_factory=list)
+    booking_codes: list[str] = Field(default_factory=list)
+
+
+class PlaceBetRequest(BaseModel):
+    confirmed: bool = False
+    # Optional override; otherwise uses current dashboard settings / balance plan.
+    stake_ngn: Optional[float] = None
+
+
+class PlaceBetResponse(BaseModel):
+    ok: bool
+    dry_run: bool
+    message: str
+    booking_code: Optional[str] = None
+    ticket_id: Optional[str] = None
+    blocked_by_kill_switch: bool = False
+
+
+class StatusOut(BaseModel):
+    session: SessionStatusOut
+    kill_switch: KillSwitchOut
+    telegram: TelegramStatusOut
+    settings: DashboardSettingsOut
+    scan: ScanStatusOut
+    auto_scan_next_at: Optional[str] = None
+    balance_ngn: Optional[float] = None
+    next_stake_ngn: Optional[float] = None
+
+
+class HistoryOut(BaseModel):
+    tickets: list[dict[str, Any]]
+    scorelines: list[dict[str, Any]]
+    scans: list[dict[str, Any]]
+    pnl: dict[str, Any]
+
+
+class ActivityOut(BaseModel):
+    items: list[dict[str, Any]]
+
+
+class MessageOut(BaseModel):
+    ok: bool
+    message: str
+
+
+class SettleTicketRequest(BaseModel):
+    result: str  # win | loss | void

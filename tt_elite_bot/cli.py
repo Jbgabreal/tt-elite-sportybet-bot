@@ -76,6 +76,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="Record a settled leg scoreline for session learning",
     )
     p.add_argument(
+        "--web",
+        action="store_true",
+        help="Start local FastAPI dashboard (default http://127.0.0.1:8000)",
+    )
+    p.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Dashboard bind host (default 127.0.0.1 — local only)",
+    )
+    p.add_argument(
+        "--port",
+        type=int,
+        default=8000,
+        help="Dashboard bind port (default 8000)",
+    )
+    p.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Do not auto-open a browser when starting --web",
+    )
+    p.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -104,10 +125,21 @@ def main(argv: list[str] | None = None) -> int:
         args.reset_kill_switch,
         bool(args.settle_ticket),
         bool(args.record_scoreline),
+        args.web,
     ]
     if sum(1 for a in actions if a) == 0:
         build_parser().print_help()
         return 2
+
+    if args.web:
+        from tt_elite_bot.web.server import run_web
+
+        return run_web(
+            host=args.host or "127.0.0.1",
+            port=int(args.port or 8000),
+            open_browser=not args.no_browser,
+            settings=settings,
+        )
 
     ledger = Ledger(settings.sqlite_path)
     guards = Guardrails(settings, ledger)

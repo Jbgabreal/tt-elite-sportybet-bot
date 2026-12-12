@@ -10,12 +10,13 @@ Tournament URL (default):
 
 ## What it does
 
-1. Reuses a **persistent Chromium profile** so you sign into SportyBet **once** manually (`--login`).
+1. Reuses a **persistent Chromium profile** so you sign into SportyBet **once** manually (`--login` or the local web dashboard).
 2. Scrapes upcoming TT Elite matches, filters odds, verifies H2H/form, applies same-day session learning (SQLite).
-3. Builds one or more **independent accas** (zero shared legs) when clean legs reach **3.00+** (prefer **4.00+**).
+3. Builds one or more **independent accas** (zero shared legs) when clean legs reach **3.00+**, **preferring clean 2-folds** over stretching to a 3rd coin-flip leg just to chase **4.00–5.00+**.
 4. **Default `MODE=dry_run`:** clears slip → adds legs → **Book a Bet** → captures the free **6-char Booking Code** → clears slip → **places zero money**.
 5. Sends a Telegram alert with **Booking Code + exact 10% NGN stake** at the top (silent on PASS by default).
-6. Live auto-place only when **`MODE=live` and `--confirm-live`**, with odds-drift abort and hard risk guardrails.
+6. Live auto-place only when **`MODE=live` and `--confirm-live`** (CLI) or **explicit Live Auto-Place confirmation** in the web UI, with odds-drift abort and hard risk guardrails.
+7. Optional **local web dashboard** at `http://127.0.0.1:8000` (Python/FastAPI only — no Node build).
 
 ---
 
@@ -68,7 +69,29 @@ A visible Chromium window opens. Sign into SportyBet Nigeria yourself (including
 
 If you are later signed out or hit a captcha/OTP wall, the bot **aborts cleanly** and sends a Telegram alert. Re-run `--login`.
 
-### 5. Dry-run test (Booking Code mode)
+### 5. Local web dashboard (recommended for Bukola)
+
+Python-only — no Node/npm. With `.venv` already set up:
+
+```bat
+start-dashboard.bat
+```
+
+Or:
+
+```bat
+.venv\Scripts\python.exe -m tt_elite_bot --web
+```
+
+- Opens **`http://127.0.0.1:8000`** (bound to localhost only by default).
+- Use **Open SportyBet Login** for headed Chromium sign-in (OTP/captcha OK). The dashboard never asks for or stores a SportyBet password.
+- **Scan Now** builds qualifying acca cards with booking codes, legs, H2H/form notes, and exact 10% NGN stakes.
+- **Place Bet** always shows a confirmation modal; Dry-Run / Booking Code Only is the default.
+- Switching to **Live Auto-Place** requires typing `ENABLE LIVE AUTO-PLACE` and checking the safety box.
+- Auto-scan interval, stake %, and strategy toggles persist in local SQLite.
+- Pass `--no-browser` to skip auto-opening a tab; override bind with `--host` / `--port` if needed (keep `127.0.0.1` for local security).
+
+### 6. Dry-run test (Booking Code mode, CLI)
 
 ```bat
 python -m tt_elite_bot --once --headed
@@ -90,7 +113,7 @@ Expected dry-run behavior:
 - Remove All again
 - **No real money placed**
 
-### 6. Live auto-place (explicit opt-in)
+### 7. Live auto-place (explicit opt-in)
 
 Only when you intentionally want real stakes:
 
@@ -136,19 +159,22 @@ python -m tt_elite_bot --record-scoreline MATCH_ID "Player A" "Player B" "Player
 
 ---
 
-## Strategy notes
+## Strategy notes (2026-12-12)
 
 - **H2H primary:** `https://ogtabletennis.com/matches/{surname-first}-vs-{surname-first}` (swap order if empty)
 - **H2H secondary:** `https://www.aiscore.com/head-to-head/table-tennis/{a}-vs-{b}`
 - **Auto-PASS** (still eligible as a clean leg) on 0-match / 1-match H2H or unverifiable matchups
-- Prioritizes same-day session form and recent H2H (last 5–15) over stale all-time
-- SQLite ledger flags players swept **0-3** earlier in the session and tracks hot/cold opponents
+- Weight **real recent H2H separation** heavily: **~65%+** across **≥4–5** meetings; near **50/50 coin flips** are watch-listed and must not stretch a 2-fold into a 3-fold
+- **Prefer clean 2-folds (3.00+)** over padding a 3rd coin-flip leg just to hit 4.00–5.00+
+- Same-day form is a **veto** (0–3 sweeps / collapses) — **do not chase** 1–2 match same-day win streaks
+- SQLite ledger flags players swept **0-3** earlier in the session and tracks hot/cold opponents for the watch list
 
 ---
 
 ## CLI reference
 
 ```bat
+python -m tt_elite_bot --web [--host 127.0.0.1] [--port 8000] [--no-browser]
 python -m tt_elite_bot --login
 python -m tt_elite_bot --once [--headed]
 python -m tt_elite_bot --loop --interval-minutes 30 [--headed]
@@ -157,6 +183,8 @@ python -m tt_elite_bot --confirm-live   REM only with MODE=live
 python -m tt_elite_bot --reset-kill-switch
 python -m tt_elite_bot -v --once
 ```
+
+Windows helper: `start-dashboard.bat` → `.venv\Scripts\python.exe -m tt_elite_bot --web`.
 
 Entry points: `python -m tt_elite_bot` or `tt-elite-bot` (after `pip install -e .`).
 
@@ -172,7 +200,7 @@ pip install -r requirements.txt
 pytest
 ```
 
-Coverage includes odds bans, sweet-spot, acca builder edge cases (4.00+, 3.00–3.99, PASS &lt; 3.00, multi-acca zero shared legs), H2H auto-PASS, 5R kill switch, duplicate lock, stake ceiling/floor, odds-drift abort, and 0-3 sweep learning.
+Coverage includes odds bans, sweet-spot, acca builder edge cases (4.00+, 3.00–3.99, PASS &lt; 3.00, multi-acca zero shared legs), H2H auto-PASS / strong separation / coin-flip watch list, prefer-2-fold policy, 5R kill switch, duplicate lock, stake ceiling/floor, odds-drift abort, 0-3 sweep learning, and FastAPI dashboard routes (dry-run default, live-mode dual confirmation, kill-switch placement block, no Telegram token leakage).
 
 ---
 
@@ -180,17 +208,19 @@ Coverage includes odds bans, sweet-spot, acca builder edge cases (4.00+, 3.00–
 
 ```
 tt_elite_bot/
-  cli.py              CLI
+  cli.py              CLI (--web dashboard launcher)
   runner.py           Orchestration loop
   config.py           pydantic-settings
   strategy.py         Filters + acca builder
   h2h.py              ogtabletennis / aiscore
-  ledger.py           SQLite tickets, locks, session flags
+  ledger.py           SQLite tickets, locks, session flags, dashboard settings
   guardrails.py       Mode, stake, 5R, drift, caps
   sportybet_driver.py Playwright page object
   selectors.py        Tunable DOM selectors
   notifier.py         Telegram Bot API
+  web/                FastAPI local dashboard (templates + static)
 tests/                pytest suite
+start-dashboard.bat   Windows one-click dashboard
 .env.example          Secret/config template
 ```
 

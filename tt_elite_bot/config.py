@@ -38,6 +38,21 @@ class Settings(BaseSettings):
     min_acca_odds: float = 3.00
     preferred_acca_odds: float = 4.00
 
+    # Prefer clean 2-folds (3.00+) over stretching to a 3rd coin-flip leg
+    # just to chase 4.00–5.00+.
+    prefer_two_folds: bool = True
+    max_acca_legs: int = 3
+
+    # Real recent H2H separation: ~65%+ across at least 4–5 meetings.
+    h2h_min_meetings: int = 4
+    h2h_strong_win_rate: float = 0.65
+    # Near coin-flips (< this gap from 0.50) stay eligible but are watch-listed
+    # and should not be used to stretch a 2-fold into a 3-fold.
+    h2h_coin_flip_band: float = 0.10
+
+    # Same-day form is a veto (0–3 sweeps / collapses), not a chase signal.
+    chase_same_day_streaks: bool = False
+
     stake_pct: float = 0.10
     min_stake_ngn: float = 100.0
     max_stake_ngn: float = 50_000.0
@@ -57,6 +72,11 @@ class Settings(BaseSettings):
     h2h_lookback: int = 15
 
     silent_on_pass: bool = True
+
+    # Local dashboard defaults (also persisted via SQLite dashboard_settings).
+    web_host: str = "127.0.0.1"
+    web_port: int = 8000
+    auto_scan_enabled: bool = False
 
     @field_validator("mode", mode="before")
     @classmethod

@@ -21,6 +21,10 @@ def test_parser_has_required_flags() -> None:
         "--confirm-live",
         "--inspect-selectors",
         "--reset-kill-switch",
+        "--web",
+        "--host",
+        "--port",
+        "--no-browser",
     }:
         assert needed in flags
 

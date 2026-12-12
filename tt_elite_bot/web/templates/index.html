@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{{ title }} — Local Dashboard</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&family=IBM+Plex+Mono:wght@500;600&family=Sora:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/dashboard.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="hero">
+      <h1 class="brand">TT Elite <span>SportyBet</span></h1>
+      <p class="tagline">
+        Local-only control room for Bukola — session, scan, booking codes, and
+        guarded placement. Bound to <code>127.0.0.1</code>. Passwords never leave Chromium.
+      </p>
+    </header>
+
+    <div class="grid">
+      <section class="panel session" aria-labelledby="session-title">
+        <h2 id="session-title">SportyBet Session</h2>
+        <p class="sub">Manual login only. OTP/captcha in the headed browser — never in this UI.</p>
+        <div class="stat-row">
+          <div class="stat">
+            <span class="label">Status</span>
+            <span class="value" id="session-status">Unknown</span>
+          </div>
+          <div class="stat">
+            <span class="label">Balance</span>
+            <span class="value" id="session-balance">—</span>
+          </div>
+          <div class="stat">
+            <span class="label">Next 10% stake</span>
+            <span class="value" id="session-stake">—</span>
+          </div>
+        </div>
+        <div class="actions">
+          <button class="primary" id="btn-login" type="button">Open SportyBet Login</button>
+          <button class="secondary" id="btn-refresh" type="button">Refresh Balance &amp; Tickets</button>
+        </div>
+        <p class="hint" id="session-detail" style="margin-top:0.75rem"></p>
+      </section>
+
+      <section class="panel scanner" aria-labelledby="scan-title">
+        <h2 id="scan-title">Scanner &amp; Qualifying Accas</h2>
+        <p class="sub">TT Elite window — booking codes, legs, H2H notes, and Place Bet confirmation.</p>
+        <div class="actions">
+          <button class="primary" id="btn-scan" type="button">Scan Now</button>
+          <span class="badge muted" id="scan-badge">idle</span>
+        </div>
+        <div class="progress">
+          <span class="spinner" id="scan-spinner"></span>
+          <span id="scan-message">Ready</span>
+        </div>
+        <div id="pass-box" class="hint" style="margin:0.75rem 0"></div>
+        <div id="acca-list" class="acca-list"></div>
+        <h2 style="margin-top:1.1rem;font-size:1.1rem">Watch List</h2>
+        <p class="sub">Lopsided H2H vs cold form, and coin-flip spots you should not stretch.</p>
+        <div id="watch-list" class="watch-list"></div>
+      </section>
+
+      <section class="panel settings" aria-labelledby="settings-title">
+        <h2 id="settings-title">Settings &amp; Automation</h2>
+        <p class="sub">Persisted in local SQLite. Dry-run is the safe default.</p>
+
+        <div class="toggle-row">
+          <div>
+            <strong>Auto-Scan</strong>
+            <div class="hint" id="auto-countdown">Next run: —</div>
+          </div>
+          <label><input type="checkbox" id="auto-scan" /> ON</label>
+        </div>
+        <div class="field" style="margin:0.75rem 0">
+          <label for="auto-interval">Interval (minutes)</label>
+          <input id="auto-interval" type="number" min="1" max="240" value="30" />
+        </div>
+
+        <div class="field">
+          <label for="execution-mode">Execution Mode</label>
+          <select id="execution-mode">
+            <option value="dry_run">Dry-Run / Booking Code Only</option>
+            <option value="live">Live Auto-Place</option>
+          </select>
+        </div>
+        <div class="live-box" id="live-confirm-box">
+          <strong>Safety confirmation required</strong>
+          <label class="hint"><input type="checkbox" id="live-checkbox" /> I understand real money may be placed</label>
+          <input id="live-phrase" type="text" placeholder='Type ENABLE LIVE AUTO-PLACE' autocomplete="off" />
+        </div>
+
+        <h2 style="margin-top:1rem;font-size:1.05rem">Strategy &amp; Risk</h2>
+        <div class="field-grid" style="margin-top:0.5rem">
+          <div class="field">
+            <label for="stake-pct">Stake % of available NGN</label>
+            <input id="stake-pct" type="number" step="0.01" min="0.01" max="1" value="0.10" />
+          </div>
+          <div class="toggle-row">
+            <div>
+              <strong>5R kill switch</strong>
+              <div class="hint" id="streak-label">Streak 0 / 5</div>
+            </div>
+            <button class="danger" id="btn-reset-streak" type="button">Reset Streak</button>
+          </div>
+          <div class="hint">
+            Ban ≤ 1.35 · sweet spot 1.45–2.15 · min acca 3.00+ · prefer clean 2-folds ·
+            H2H ~65%+ across ≥4–5 meetings · no chasing 1–2 match same-day streaks
+          </div>
+          <label class="hint"><input type="checkbox" id="prefer-two-folds" checked /> Prefer clean 2-folds over stretched 3-folds</label>
+          <label class="hint"><input type="checkbox" id="chase-streaks" /> Chase same-day 1–2 match streaks (off by default)</label>
+        </div>
+
+        <h2 style="margin-top:1rem;font-size:1.05rem">Telegram</h2>
+        <p class="hint" id="telegram-status">Status: checking…</p>
+        <div class="actions">
+          <button class="secondary" id="btn-telegram" type="button">Test Telegram Alert</button>
+          <button class="primary" id="btn-save-settings" type="button">Save Settings</button>
+        </div>
+      </section>
+
+      <section class="panel history" aria-labelledby="history-title">
+        <h2 id="history-title">Bet History, Ledger &amp; Activity</h2>
+        <p class="sub">Recent scans, booking codes, settled tickets, scorelines, and live log.</p>
+        <div class="pnl" id="pnl-row"></div>
+        <div id="ticket-list" class="ticket-list"></div>
+        <h2 style="margin-top:1rem;font-size:1.05rem">Activity Log</h2>
+        <div class="activity" id="activity-log"></div>
+      </section>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="place-modal" role="dialog" aria-modal="true" aria-labelledby="place-title">
+    <div class="modal">
+      <h3 id="place-title">Confirm Place Bet</h3>
+      <p class="hint" id="place-mode-note"></p>
+      <div id="place-summary"></div>
+      <div class="actions" style="margin-top:1rem">
+        <button class="secondary" id="btn-place-cancel" type="button">Cancel</button>
+        <button class="primary" id="btn-place-confirm" type="button">Confirm &amp; Submit</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+  <script src="/static/dashboard.js"></script>
+</body>
+</html>
