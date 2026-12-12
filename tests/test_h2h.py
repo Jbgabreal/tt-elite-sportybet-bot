@@ -328,3 +328,198 @@ class TestParseAndVerify:
         assert r2.verified
         # Selection-specific note still updates from cache
         assert "24-" in r2.reason or "25-" in r2.reason
+
+
+# Realistically escaped today payload (as served by Next.js RSC).
+PONGDATA_TODAY_HTML = (
+    "<html><body>today "
+    r'{\"t\":1797108900,\"a\":\"Damian Fira\",\"b\":\"Mateusz Sikon\",\"meetings\":14,\"live\":false,\"href\":\"/players/h2h/fira-d-detuz356ou-vs-sikon-m-u3au1gjojy\"},'
+    r'{\"t\":1797109200,\"a\":\"Dawid Pyrek\",\"b\":\"Grzegorz Mucha\",\"meetings\":9,\"live\":false,\"href\":\"/players/h2h/mucha-g-vqtqgx8md1-vs-pyrek-d-uryg6ldsdq\"},'
+    r'{\"t\":1797109500,\"a\":\"Mateusz Misiak\",\"b\":\"Piotr Maruszak\",\"meetings\":58,\"live\":false,\"href\":\"/players/h2h/maruszak-p-78jhpha7dt-vs-misiak-m-3bpdqkfrkr\"},'
+    r'{\"t\":1797110000,\"a\":\"Mateusz Woskowicz\",\"b\":\"Michal Minda\",\"meetings\":4,\"live\":false,\"href\":\"/players/h2h/minda-m-l9ppnj6hcw-vs-woskowicz-m-z1i9mq3u9z\"}'
+    " </body></html>"
+)
+
+PONGDATA_H2H_MUCHA = """
+<html><head>
+<meta name="description" content="Grzegorz Mucha v Dawid Pyrek. Mucha leads 8–1 over 9 meetings."/>
+</head><body>
+<table>
+<tr><th>Meetings</th><td>9</td></tr>
+<tr><th>Series</th><td>Grzegorz Mucha leads 8–1</td></tr>
+</table>
+</body></html>
+"""
+
+PONGDATA_H2H_FIRA = """
+<html><head>
+<meta name="description" content="Damian Fira v Mateusz Sikon. Level at 7–7 over 14 meetings."/>
+</head><body>
+<table>
+<tr><th>Meetings</th><td>14</td></tr>
+<tr><th>Series</th><td>Level 7–7</td></tr>
+</table>
+</body></html>
+"""
+
+PONGDATA_H2H_MISIAK = """
+<html><body>
+<table>
+<tr><th>Meetings</th><td>58</td></tr>
+<tr><th>Series</th><td>Mateusz Misiak leads 37–21</td></tr>
+</table>
+</body></html>
+"""
+
+PONGDATA_H2H_WOSK = """
+<html><body>
+<table>
+<tr><th>Meetings</th><td>4</td></tr>
+<tr><th>Series</th><td>Michal Minda leads 3–1</td></tr>
+</table>
+</body></html>
+"""
+
+PONGDATA_MISIAK_MATCHES = """
+<html><body>
+<table>
+<tr><th>Date</th><th>Opponent</th><th>Score</th></tr>
+<tr class="win"><td>Dec 12, 2026</td><td>Karol Sulkowski C+ 12-10 11-9 11-4</td><td class="c"><b>3 – 0</b></td></tr>
+<tr class="loss"><td>Dec 12, 2026</td><td>Mateusz Woskowicz C+ 14-16 9-11 8-11</td><td class="c"><b>0 – 3</b></td></tr>
+<tr class="win"><td>Dec 12, 2026</td><td>Michal Minda B− 11-8 11-6 11-5</td><td class="c"><b>3 – 0</b></td></tr>
+<tr class="loss"><td>Dec 5, 2026</td><td>Someone Else</td><td class="c"><b>0 – 3</b></td></tr>
+</table>
+</body></html>
+"""
+
+
+class TestPongdataParsing:
+    def test_parse_today_and_find_fixtures(self) -> None:
+        from tt_elite_bot.h2h import (
+            find_pongdata_fixture,
+            parse_pongdata_today,
+            resolve_pongdata_player_id,
+        )
+
+        fixtures = parse_pongdata_today(PONGDATA_TODAY_HTML)
+        assert len(fixtures) == 4
+        pyrek = find_pongdata_fixture(
+            fixtures, "Pyrek, Dawid", "Mucha, Grzegorz"
+        )
+        assert pyrek is not None
+        assert pyrek.meetings == 9
+        assert pyrek.href and "mucha-g" in pyrek.href
+        assert resolve_pongdata_player_id(fixtures, "Mucha, Grzegorz")
+        assert resolve_pongdata_player_id(fixtures, "Fira, Damian")
+        assert resolve_pongdata_player_id(fixtures, "Misiak, Mateusz")
+        assert resolve_pongdata_player_id(fixtures, "Woskowicz, Mateusz")
+
+    def test_parse_h2h_series_leads_and_level(self) -> None:
+        from tt_elite_bot.h2h import parse_pongdata_h2h_series
+
+        mucha = parse_pongdata_h2h_series(
+            PONGDATA_H2H_MUCHA, "Pyrek, Dawid", "Mucha, Grzegorz"
+        )
+        assert mucha == (1, 8, 9)  # SportyBet order: Pyrek then Mucha
+
+        fira = parse_pongdata_h2h_series(
+            PONGDATA_H2H_FIRA, "Fira, Damian", "Sikon, Mateusz"
+        )
+        assert fira == (7, 7, 14)
+
+        misiak = parse_pongdata_h2h_series(
+            PONGDATA_H2H_MISIAK, "Misiak, Mateusz", "Maruszak, Piotr"
+        )
+        assert misiak == (37, 21, 58)
+
+    def test_parse_today_sweeps_only(self) -> None:
+        from datetime import date
+
+        from tt_elite_bot.h2h import parse_pongdata_player_matches
+
+        rows = parse_pongdata_player_matches(
+            PONGDATA_MISIAK_MATCHES,
+            player_name="Misiak, Mateusz",
+            player_id="misiak-m-3bpdqkfrkr",
+            on_date=date(2026, 12, 12),
+        )
+        assert len(rows) == 3
+        sweeps = [r for r in rows if r.score_player == 0 and r.score_opponent == 3]
+        assert len(sweeps) == 1
+        assert "Woskowicz" in sweeps[0].opponent
+
+    def test_client_prefers_pongdata_over_ogtt(self) -> None:
+        from tt_elite_bot.h2h import H2HClient
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if url.endswith("/today"):
+                return httpx.Response(200, text=PONGDATA_TODAY_HTML)
+            if "mucha-g" in url and "pyrek-d" in url:
+                return httpx.Response(200, text=PONGDATA_H2H_MUCHA)
+            if "fira-d" in url:
+                return httpx.Response(200, text=PONGDATA_H2H_FIRA)
+            if "maruszak-p" in url:
+                return httpx.Response(200, text=PONGDATA_H2H_MISIAK)
+            if "minda-m" in url and "woskowicz" in url:
+                return httpx.Response(200, text=PONGDATA_H2H_WOSK)
+            return httpx.Response(403, text="Just a moment...")
+
+        transport = httpx.MockTransport(handler)
+        client = httpx.Client(transport=transport)
+        h2h = H2HClient(
+            primary_base="https://ogtabletennis.com/matches",
+            secondary_base="https://www.aiscore.com/head-to-head/table-tennis",
+            pongdata_base="https://pongdata.com",
+            client=client,
+            rendered_fetch=lambda url: (_ for _ in ()).throw(
+                AssertionError("ogtt should not be needed")
+            ),
+        )
+        report = h2h.verify(
+            "Pyrek, Dawid", "Mucha, Grzegorz", selection="Mucha, Grzegorz"
+        )
+        h2h.close()
+        assert report.verified and not report.auto_pass
+        assert report.source == "pongdata"
+        assert report.match_count == 9
+        assert "8-" in report.reason or "89%" in report.reason or "8/9" in report.reason.replace(
+            " ", ""
+        )
+        # Selection-bound reason for Mucha
+        assert "8-1" in report.reason or "89%" in report.reason
+
+    def test_apply_pongdata_session_sweeps(self, ledger) -> None:
+        from tt_elite_bot.h2h import H2HClient
+        from tests.conftest import make_match
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if url.endswith("/today"):
+                return httpx.Response(200, text=PONGDATA_TODAY_HTML)
+            if "/players/misiak-m-3bpdqkfrkr/matches" in url:
+                return httpx.Response(200, text=PONGDATA_MISIAK_MATCHES)
+            return httpx.Response(404)
+
+        transport = httpx.MockTransport(handler)
+        client = httpx.Client(transport=transport)
+        h2h = H2HClient(
+            primary_base="https://ogtabletennis.com/matches",
+            secondary_base="https://www.aiscore.com/head-to-head/table-tennis",
+            pongdata_base="https://pongdata.com",
+            client=client,
+        )
+        cands = [
+            make_match(
+                "Misiak, Mateusz",
+                "Maruszak, Piotr",
+                "Misiak, Mateusz",
+                1.70,
+                mid="id:1|a",
+                game_id="1",
+            )
+        ]
+        n = h2h.apply_pongdata_session_sweeps(ledger, cands)
+        h2h.close()
+        assert n >= 1
+        assert ledger.was_swept_0_3("Misiak, Mateusz")

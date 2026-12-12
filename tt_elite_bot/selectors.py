@@ -180,8 +180,15 @@ class SportyBetSelectors:
         "[class*='home-team'], [class*='away-team'], "
         "[class*='team'], [class*='participant'], [class*='player']"
     )
+    # Prefer outcome *containers* / buttons. Do NOT use bare [class*='m-outcome']
+    # alone — that also matches nested ``m-outcome-odds`` spans and duplicates
+    # Side 1's price as Side 2 (Home, Home instead of Home, Away).
     odds_button: str = (
-        "button[class*='odd'], [class*='m-outcome'], span[class*='odd']"
+        "button[class*='odd'], "
+        "div.m-outcome, "
+        ".m-outcome, "
+        "[class='m-outcome'], "
+        "span.m-outcome-odds"
     )
     kickoff_time: str = "[class*='time'], [class*='clock'], time"
 

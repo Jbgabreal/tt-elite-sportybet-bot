@@ -1,9 +1,9 @@
-"""H2H verification: ogtabletennis listing board + aiscore/scores24 fallbacks.
+"""H2H verification: pongdata (HTTP) + ogtabletennis board + aiscore/scores24.
 
-Live TT Elite Series lookups (Polish SportyBet ``Last, First`` names) are blocked
-by Cloudflare on raw httpx and on many direct H2H slug URLs. The reliable path is
-Playwright-rendered ``ogtabletennis.com/matches``, which already shows
-``wins N/M`` splits per fixture. Fail-closed: unverifiable / <2 meetings →
+Preferred path is plain-HTTP ``pongdata.com`` (today board + H2H pages + player
+match lists for same-day 0–3 sweeps). ``ogtabletennis.com/matches`` remains a
+Playwright-rendered backup/cross-check. Cloudflare still blocks many ogtt /
+aiscore / scores24 slug URLs. Fail-closed: unverifiable / <2 meetings →
 ``auto_pass=True`` (strategy rejects clean legs).
 """
 
@@ -13,7 +13,9 @@ import logging
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from typing import Callable, Optional
+from datetime import date, datetime
+from typing import Callable, Optional, Sequence
+from urllib.parse import urljoin
 
 import httpx
 from bs4 import BeautifulSoup
@@ -418,6 +420,274 @@ def card_to_report(
     )
 
 
+# ---------------------------------------------------------------------------
+# pongdata.com — plain HTTP H2H + today's set scorelines
+# ---------------------------------------------------------------------------
+
+_PONGDATA_TODAY_JSON_RE = re.compile(
+    r'\\"t\\":(?P<t>\d+),'
+    r'\\"a\\":\\"(?P<a>[^\\"]+)\\",'
+    r'\\"b\\":\\"(?P<b>[^\\"]+)\\",'
+    r'\\"meetings\\":(?P<meetings>\d+),'
+    r'\\"live\\":(?P<live>true|false),'
+    r'\\"href\\":(?:null|\\"(?P<href>[^\\"]+)\\")',
+)
+
+_PONGDATA_H2H_HREF_RE = re.compile(
+    r"/players/h2h/([a-z0-9\-]+)-vs-([a-z0-9\-]+)", re.IGNORECASE
+)
+
+_PONGDATA_SERIES_LEADS_RE = re.compile(
+    r"([A-Za-zÀ-ž][A-Za-zÀ-ž'\.\-\s]*?)\s+leads\s+(\d+)[–\-](\d+)",
+    re.IGNORECASE,
+)
+_PONGDATA_SERIES_LEVEL_RE = re.compile(
+    r"Level(?:\s+at)?\s+(\d+)[–\-](\d+)",
+    re.IGNORECASE,
+)
+_PONGDATA_SERIES_TIED_RE = re.compile(
+    r"(?:series\s+is\s+)?tied\s+(\d+)[–\-](\d+)",
+    re.IGNORECASE,
+)
+_PONGDATA_SCORE_RE = re.compile(r"(\d)\s*[–\-]\s*(\d)")
+
+
+@dataclass(frozen=True)
+class PongdataFixture:
+    """One fixture from ``pongdata.com/today`` (Given Family names)."""
+
+    name_a: str
+    name_b: str
+    meetings: int
+    href: Optional[str] = None
+    live: bool = False
+    player_id_a: Optional[str] = None
+    player_id_b: Optional[str] = None
+    kickoff_ts: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class PongdataScoreline:
+    """One finished match from a pongdata player ``/matches`` page."""
+
+    player: str
+    opponent: str
+    score_player: int
+    score_opponent: int
+    match_date: date
+    player_id: str = ""
+
+
+def _assign_pongdata_ids(
+    name_a: str, name_b: str, id1: str, id2: str
+) -> tuple[Optional[str], Optional[str]]:
+    """Map H2H href player ids onto name_a / name_b via surname slug prefix."""
+    sa = surname_token(name_a)
+    sb = surname_token(name_b)
+    s1 = (id1.split("-")[0] if id1 else "").lower()
+    s2 = (id2.split("-")[0] if id2 else "").lower()
+    id_a: Optional[str] = None
+    id_b: Optional[str] = None
+    if sa and s1 == sa:
+        id_a = id1
+    elif sa and s2 == sa:
+        id_a = id2
+    if sb and s1 == sb:
+        id_b = id1
+    elif sb and s2 == sb:
+        id_b = id2
+    if id_a is None and id_b is None:
+        return id1, id2
+    if id_a is None:
+        id_a = id2 if id_b == id1 else id1
+    if id_b is None:
+        id_b = id2 if id_a == id1 else id1
+    return id_a, id_b
+
+
+def parse_pongdata_today(html: str) -> list[PongdataFixture]:
+    """Parse the Next.js payload embedded in ``pongdata.com/today``."""
+    if not html:
+        return []
+    fixtures: list[PongdataFixture] = []
+    seen: set[tuple[str, str, int]] = set()
+    for m in _PONGDATA_TODAY_JSON_RE.finditer(html):
+        name_a = m.group("a").strip()
+        name_b = m.group("b").strip()
+        meetings = int(m.group("meetings"))
+        live = m.group("live") == "true"
+        href = m.group("href") or None
+        kickoff = int(m.group("t"))
+        key = (name_a.lower(), name_b.lower(), kickoff)
+        if key in seen:
+            continue
+        seen.add(key)
+        id_a = id_b = None
+        if href:
+            hm = _PONGDATA_H2H_HREF_RE.search(href)
+            if hm:
+                id_a, id_b = _assign_pongdata_ids(
+                    name_a, name_b, hm.group(1), hm.group(2)
+                )
+        fixtures.append(
+            PongdataFixture(
+                name_a=name_a,
+                name_b=name_b,
+                meetings=meetings,
+                href=href,
+                live=live,
+                player_id_a=id_a,
+                player_id_b=id_b,
+                kickoff_ts=kickoff,
+            )
+        )
+    return fixtures
+
+
+def find_pongdata_fixture(
+    fixtures: Sequence[PongdataFixture], player_a: str, player_b: str
+) -> Optional[PongdataFixture]:
+    """Match a SportyBet fixture to a pongdata today-board entry."""
+    for fix in fixtures:
+        if names_match(fix.name_a, player_a) and names_match(fix.name_b, player_b):
+            return fix
+        if names_match(fix.name_a, player_b) and names_match(fix.name_b, player_a):
+            return fix
+    # Surname-only fallback when given names differ slightly
+    sa, sb = surname_token(player_a), surname_token(player_b)
+    if not sa or not sb:
+        return None
+    for fix in fixtures:
+        fa, fb = surname_token(fix.name_a), surname_token(fix.name_b)
+        if {fa, fb} == {sa, sb}:
+            return fix
+    return None
+
+
+def parse_pongdata_h2h_series(
+    html: str, player_a: str, player_b: str
+) -> Optional[tuple[int, int, int]]:
+    """
+    Parse win counts from a pongdata H2H page.
+
+    Returns ``(wins_a, wins_b, meetings)`` in SportyBet player_a/player_b order,
+    or None when the series cannot be read.
+    """
+    if not html:
+        return None
+    soup = BeautifulSoup(html, "lxml")
+    series_text = ""
+    meetings_text = ""
+    for row in soup.select("tr"):
+        cells = [c.get_text(" ", strip=True) for c in row.find_all(["th", "td"])]
+        if len(cells) < 2:
+            continue
+        label = fold_ascii(cells[0])
+        if label == "series":
+            series_text = cells[1]
+        elif label == "meetings":
+            meetings_text = cells[1]
+    if not series_text:
+        meta = soup.find("meta", attrs={"name": "description"})
+        if meta and meta.get("content"):
+            series_text = meta["content"]
+    if not series_text:
+        series_text = soup.get_text(" ", strip=True)
+
+    meetings = 0
+    if meetings_text and meetings_text.isdigit():
+        meetings = int(meetings_text)
+
+    level = _PONGDATA_SERIES_LEVEL_RE.search(series_text)
+    if level:
+        left, right = int(level.group(1)), int(level.group(2))
+        meetings = meetings or (left + right)
+        return left, right, meetings
+
+    tied = _PONGDATA_SERIES_TIED_RE.search(series_text)
+    if tied:
+        left, right = int(tied.group(1)), int(tied.group(2))
+        meetings = meetings or (left + right)
+        return left, right, meetings
+
+    leads = _PONGDATA_SERIES_LEADS_RE.search(series_text)
+    if not leads:
+        return None
+    leader = leads.group(1).strip()
+    lead_n, trail_n = int(leads.group(2)), int(leads.group(3))
+    meetings = meetings or (lead_n + trail_n)
+    if names_match(leader, player_a) or surname_token(leader) == surname_token(
+        player_a
+    ):
+        return lead_n, trail_n, meetings
+    if names_match(leader, player_b) or surname_token(leader) == surname_token(
+        player_b
+    ):
+        return trail_n, lead_n, meetings
+    # Ambiguous leader label — keep order as written relative to page title.
+    return lead_n, trail_n, meetings
+
+
+def parse_pongdata_player_matches(
+    html: str,
+    *,
+    player_name: str,
+    player_id: str = "",
+    on_date: Optional[date] = None,
+) -> list[PongdataScoreline]:
+    """Parse set scorelines from ``/players/<id>/matches`` (today's rows by default)."""
+    if not html:
+        return []
+    target = on_date or date.today()
+    soup = BeautifulSoup(html, "lxml")
+    out: list[PongdataScoreline] = []
+    for tr in soup.select("tr"):
+        cells = [c.get_text(" ", strip=True) for c in tr.find_all(["td", "th"])]
+        if len(cells) < 3:
+            continue
+        date_cell, opp_cell, score_cell = cells[0], cells[1], cells[2]
+        if fold_ascii(date_cell) in {"date", ""}:
+            continue
+        try:
+            match_day = datetime.strptime(date_cell.strip(), "%b %d, %Y").date()
+        except ValueError:
+            continue
+        if match_day != target:
+            continue
+        score_m = _PONGDATA_SCORE_RE.search(score_cell.replace("<!-- -->", ""))
+        if not score_m:
+            continue
+        sp, so = int(score_m.group(1)), int(score_m.group(2))
+        # Opponent cell starts with the player link text before grade/set crumbs.
+        opponent = re.split(r"\s+[A-Z][+\-−]?\s+", opp_cell, maxsplit=1)[0].strip()
+        opponent = re.sub(r"\s+\d+-\d+(?:\s+\d+-\d+)*\s*$", "", opponent).strip()
+        if not opponent:
+            continue
+        out.append(
+            PongdataScoreline(
+                player=player_name,
+                opponent=opponent,
+                score_player=sp,
+                score_opponent=so,
+                match_date=match_day,
+                player_id=player_id,
+            )
+        )
+    return out
+
+
+def resolve_pongdata_player_id(
+    fixtures: Sequence[PongdataFixture], player_name: str
+) -> Optional[str]:
+    """Resolve a SportyBet / Given-Family name to a pongdata player id via /today."""
+    for fix in fixtures:
+        if names_match(fix.name_a, player_name) and fix.player_id_a:
+            return fix.player_id_a
+        if names_match(fix.name_b, player_name) and fix.player_id_b:
+            return fix.player_id_b
+    return None
+
+
 def _parse_score_pairs(text: str) -> list[tuple[str, str, str]]:
     """Extract (left, right, score) triples from free text where possible."""
     results: list[tuple[str, str, str]] = []
@@ -510,6 +780,7 @@ class H2HClient:
         primary_base: str,
         secondary_base: str,
         tertiary_base: str = "https://scores24.live/en/table-tennis/h2h",
+        pongdata_base: str = "https://pongdata.com",
         lookback: int = 15,
         timeout: float = 8.0,
         client: Optional[httpx.Client] = None,
@@ -519,6 +790,7 @@ class H2HClient:
         self.primary_base = primary_base
         self.secondary_base = secondary_base
         self.tertiary_base = tertiary_base
+        self.pongdata_base = (pongdata_base or "https://pongdata.com").rstrip("/")
         self.lookback = lookback
         self._owns_client = client is None
         self.client = client or httpx.Client(
@@ -531,6 +803,9 @@ class H2HClient:
         self._cache: dict[str, H2HReport] = {}
         self._ogtt_board: Optional[list[OgttBoardCard]] = None
         self._ogtt_board_status: str = "not_loaded"
+        self._pongdata_today: Optional[list[PongdataFixture]] = None
+        self._pongdata_today_status: str = "not_loaded"
+        self._pongdata_player_cache: dict[str, list[PongdataScoreline]] = {}
         self._failures: dict[str, list[str]] = {}
 
     def close(self) -> None:
@@ -546,15 +821,26 @@ class H2HClient:
     def set_browser_fetch(self, fn: Optional[BrowserFetchFn]) -> None:
         """Attach / clear a Playwright request-context fetcher mid-scan."""
         self.browser_fetch = fn
+        logger.info(
+            "H2H browser_fetch %s",
+            "attached" if fn is not None else "cleared",
+        )
 
     def set_rendered_fetch(self, fn: Optional[RenderedFetchFn]) -> None:
         """Attach / clear a Playwright page.goto rendered-text fetcher."""
         self.rendered_fetch = fn
+        logger.info(
+            "H2H rendered_fetch %s",
+            "attached" if fn is not None else "cleared",
+        )
 
     def clear_cache(self) -> None:
         self._cache.clear()
         self._ogtt_board = None
         self._ogtt_board_status = "not_loaded"
+        self._pongdata_today = None
+        self._pongdata_today_status = "not_loaded"
+        self._pongdata_player_cache.clear()
 
     def _fetch(self, url: str) -> Optional[str]:
         """
@@ -616,11 +902,33 @@ class H2HClient:
 
         text: Optional[str] = None
         # Prefer rendered Playwright navigation (JS board).
-        if self.rendered_fetch is not None:
+        if self.rendered_fetch is None:
+            logger.warning(
+                "ogtt board: rendered_fetch not attached "
+                "(web/service and runner must wire driver.fetch_rendered_page)"
+            )
+            if self._ogtt_board_status == "not_loaded":
+                self._ogtt_board_status = "no_rendered_fetcher"
+        else:
             try:
                 text = self.rendered_fetch(_OGTT_MATCHES_BOARD)
+                if not text:
+                    # Prefer driver-reported detail when available.
+                    detail = getattr(
+                        self.rendered_fetch,
+                        "__self__",
+                        None,
+                    )
+                    err = getattr(detail, "last_rendered_fetch_error", None)
+                    if err:
+                        self._ogtt_board_status = f"rendered_empty:{err}"
+                        logger.warning(
+                            "ogtt rendered board returned empty (%s)", err
+                        )
+                    elif self._ogtt_board_status == "not_loaded":
+                        self._ogtt_board_status = "rendered_empty"
             except Exception as exc:
-                logger.info("ogtt rendered board fetch failed: %s", exc)
+                logger.warning("ogtt rendered board fetch failed: %s", exc)
                 text = None
                 self._ogtt_board_status = f"rendered_error:{exc}"
 
@@ -637,7 +945,11 @@ class H2HClient:
         cards = parse_ogtt_matches_listing(text)
         self._ogtt_board = cards
         self._ogtt_board_status = f"ok:{len(cards)}" if cards else "empty"
-        logger.info("ogtt matches board loaded: %s cards (%s)", len(cards), self._ogtt_board_status)
+        logger.info(
+            "ogtt matches board loaded: %s cards (%s)",
+            len(cards),
+            self._ogtt_board_status,
+        )
         return cards
 
     def fetch_ogtt_board(
@@ -652,6 +964,162 @@ class H2HClient:
             self._note_failure(key, "ogtabletennis", "not found on matches board")
             return None
         return card_to_report(card, player_a, player_b, lookback=self.lookback)
+
+    def _load_pongdata_today(self) -> list[PongdataFixture]:
+        if self._pongdata_today is not None:
+            return self._pongdata_today
+        url = f"{self.pongdata_base}/today"
+        html = self._fetch_httpx(url)
+        if not html:
+            self._pongdata_today = []
+            self._pongdata_today_status = "unavailable"
+            logger.warning("pongdata /today unavailable")
+            return self._pongdata_today
+        fixtures = parse_pongdata_today(html)
+        self._pongdata_today = fixtures
+        self._pongdata_today_status = (
+            f"ok:{len(fixtures)}" if fixtures else "empty"
+        )
+        logger.info(
+            "pongdata /today loaded: %s fixtures (%s)",
+            len(fixtures),
+            self._pongdata_today_status,
+        )
+        return fixtures
+
+    def fetch_pongdata(
+        self, player_a: str, player_b: str, *, key: str
+    ) -> Optional[H2HReport]:
+        """Resolve H2H via pongdata.com/today + H2H page (plain HTTP)."""
+        fixtures = self._load_pongdata_today()
+        if not fixtures:
+            self._note_failure(
+                key, "pongdata", f"today {self._pongdata_today_status}"
+            )
+            return None
+        fix = find_pongdata_fixture(fixtures, player_a, player_b)
+        if fix is None:
+            self._note_failure(key, "pongdata", "not found on /today")
+            return None
+        if fix.meetings < 2 or not fix.href:
+            self._note_failure(
+                key,
+                "pongdata",
+                f"thin sample ({fix.meetings} meetings)"
+                if fix.meetings < 2
+                else "no h2h href",
+            )
+            return None
+        url = urljoin(self.pongdata_base + "/", fix.href.lstrip("/"))
+        html = self._fetch_httpx(url)
+        if not html:
+            self._note_failure(key, "pongdata", "h2h page empty/blocked")
+            return None
+        parsed = parse_pongdata_h2h_series(html, player_a, player_b)
+        if parsed is None:
+            self._note_failure(key, "pongdata", "series unparseable")
+            return None
+        wins_a, wins_b, meetings = parsed
+        if meetings < 2 or wins_a + wins_b < 2:
+            self._note_failure(
+                key, "pongdata", f"thin sample ({meetings} meetings)"
+            )
+            return None
+        report = report_from_win_counts(
+            player_a,
+            player_b,
+            wins_a=wins_a,
+            wins_b=wins_b,
+            source="pongdata",
+            url=url,
+            lookback=self.lookback,
+        )
+        return report
+
+    def _fetch_pongdata_player_matches(
+        self, player_id: str, player_name: str
+    ) -> list[PongdataScoreline]:
+        if player_id in self._pongdata_player_cache:
+            return self._pongdata_player_cache[player_id]
+        url = f"{self.pongdata_base}/players/{player_id}/matches"
+        html = self._fetch_httpx(url)
+        rows = parse_pongdata_player_matches(
+            html or "", player_name=player_name, player_id=player_id
+        )
+        self._pongdata_player_cache[player_id] = rows
+        return rows
+
+    def apply_pongdata_session_sweeps(
+        self,
+        ledger: object,
+        candidates: Sequence[object],
+    ) -> int:
+        """
+        Record today's 0–3 / 3–0 set scorelines from pongdata into the ledger.
+
+        Uses SportyBet display names from ``candidates`` so session-learning
+        vetoes match ``selection`` strings exactly. Returns number of sweeps
+        recorded.
+        """
+        record = getattr(ledger, "record_leg_scoreline", None)
+        if not callable(record):
+            return 0
+        fixtures = self._load_pongdata_today()
+        if not fixtures:
+            return 0
+
+        # Unique SportyBet selections / players appearing in this window.
+        sporty_names: list[str] = []
+        seen_names: set[str] = set()
+        for c in candidates:
+            for attr in ("selection", "player_a", "player_b"):
+                name = getattr(c, attr, None)
+                if not name:
+                    continue
+                key = str(name).strip().lower()
+                if key in seen_names:
+                    continue
+                seen_names.add(key)
+                sporty_names.append(str(name).strip())
+
+        recorded = 0
+        for sporty in sporty_names:
+            pid = resolve_pongdata_player_id(fixtures, sporty)
+            if not pid:
+                continue
+            rows = self._fetch_pongdata_player_matches(pid, sporty)
+            for row in rows:
+                if {row.score_player, row.score_opponent} != {0, 3}:
+                    continue
+                if row.score_player == 0 and row.score_opponent == 3:
+                    winner = row.opponent
+                    score_a, score_b = 0, 3
+                elif row.score_player == 3 and row.score_opponent == 0:
+                    winner = sporty
+                    score_a, score_b = 3, 0
+                else:
+                    continue
+                match_id = (
+                    f"pongdata:{pid}:{row.match_date.isoformat()}:"
+                    f"{slugify_name(row.opponent)}"
+                )
+                try:
+                    record(
+                        match_id=match_id,
+                        player_a=sporty,
+                        player_b=row.opponent,
+                        winner=winner,
+                        score_a=score_a,
+                        score_b=score_b,
+                    )
+                    recorded += 1
+                except Exception as exc:
+                    logger.info(
+                        "pongdata sweep record failed for %s: %s", sporty, exc
+                    )
+        if recorded:
+            logger.info("pongdata session sweeps recorded: %s", recorded)
+        return recorded
 
     def _fetch_source(
         self,
@@ -815,30 +1283,36 @@ class H2HClient:
 
         self._failures.setdefault(key, [])
 
-        # 1) Preferred: ogtt rendered matches board (works under Cloudflare).
+        def _bind_selection(report: H2HReport) -> H2HReport:
+            if not (selection and report.verified and not report.auto_pass):
+                return report
+            wins = sum(
+                1 for m in report.matches if selection_in_name(selection, m.winner)
+            )
+            losses = sum(
+                1 for m in report.matches if selection_in_name(selection, m.loser)
+            )
+            meetings = wins + losses or report.match_count
+            rate = wins / meetings if meetings else 0.0
+            report.reason = (
+                f"{report.source}: {wins}-{losses} "
+                f"({rate:.0%} over {meetings} meetings)"
+            )
+            return report
+
+        # 1) Preferred: pongdata.com plain HTTP (works on Windows + Linux, no CF).
+        pong_report = self.fetch_pongdata(player_a, player_b, key=key)
+        if pong_report is not None and pong_report.match_count >= 2:
+            self._cache[key] = pong_report
+            return _bind_selection(pong_report)
+
+        # 2) Backup: ogtt rendered matches board (Playwright; CF-sensitive).
         board_report = self.fetch_ogtt_board(player_a, player_b, key=key)
         if board_report is not None and board_report.match_count >= 2:
             self._cache[key] = board_report
-            if selection:
-                wins = sum(
-                    1
-                    for m in board_report.matches
-                    if selection_in_name(selection, m.winner)
-                )
-                losses = sum(
-                    1
-                    for m in board_report.matches
-                    if selection_in_name(selection, m.loser)
-                )
-                meetings = wins + losses or board_report.match_count
-                rate = wins / meetings if meetings else 0.0
-                board_report.reason = (
-                    f"{board_report.source}: {wins}-{losses} "
-                    f"({rate:.0%} over {meetings} meetings)"
-                )
-            return board_report
+            return _bind_selection(board_report)
 
-        # 2) Direct slug pages (usually CF-blocked; keep as fallback).
+        # 3) Direct slug pages (usually CF-blocked; keep as fallback).
         chosen: Optional[H2HReport] = None
         matches: list[H2HMatch] = []
 
@@ -853,6 +1327,8 @@ class H2HClient:
                 tertiary = self.fetch_tertiary(player_a, player_b)
                 if tertiary.verified and tertiary.match_count >= 2:
                     chosen, matches = tertiary, list(tertiary.matches)
+                elif pong_report is not None and pong_report.matches:
+                    chosen, matches = pong_report, list(pong_report.matches)
                 elif board_report is not None and board_report.matches:
                     chosen, matches = board_report, list(board_report.matches)
                 elif primary.matches:

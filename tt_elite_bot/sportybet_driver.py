@@ -472,27 +472,71 @@ class SportyBetDriver:
 
     # --- scrape ---
 
-    def _extract_two_winner_odds(
-        self, row
-    ) -> tuple[Optional[float], Optional[float]]:
-        """Read the two distinct Winner outcome buttons (Home=0, Away=1)."""
-        odds_btns = row.locator(self.selectors.odds_button)
-        if odds_btns.count() < 2:
-            return None, None
+    def _read_distinct_odds_values(
+        self, odds_btns, *, limit: int = 8
+    ) -> list[float]:
+        """
+        Read numeric odds, skipping consecutive duplicates from nested DOM
+        (e.g. ``div.m-outcome`` + inner ``span.m-outcome-odds`` both matching).
+        """
         values: list[float] = []
-        for j in range(min(odds_btns.count(), 4)):
+        for j in range(min(odds_btns.count(), limit)):
             try:
                 btn_txt = odds_btns.nth(j).inner_text(timeout=2000)
                 nums = re.findall(r"\d+(?:\.\d+)?", btn_txt.replace(",", ""))
-                if nums:
-                    values.append(float(nums[0]))
+                if not nums:
+                    continue
+                val = float(nums[0])
+                if values and abs(values[-1] - val) < 1e-9:
+                    continue
+                values.append(val)
             except Exception:
                 continue
             if len(values) >= 2:
                 break
-        if len(values) < 2:
-            return None, None
-        return values[0], values[1]
+        return values
+
+    def _outcome_buttons(self, row):
+        """
+        Locator for the two Winner outcomes (Home then Away).
+
+        Prefer container/button selectors that do not double-count nested odd
+        spans. Fall back to the shared ``odds_button`` selector.
+        """
+        for sel in (
+            "button[class*='odd']",
+            "div.m-outcome",
+            ".m-outcome",
+            self.selectors.odds_button,
+        ):
+            loc = row.locator(sel)
+            try:
+                if loc.count() >= 2:
+                    return loc
+            except Exception:
+                continue
+        return row.locator(self.selectors.odds_button)
+
+    def _extract_two_winner_odds(
+        self, row
+    ) -> tuple[Optional[float], Optional[float]]:
+        """Read the two distinct Winner outcome buttons (Home=0, Away=1)."""
+        for sel in (
+            "button[class*='odd']",
+            "div.m-outcome",
+            ".m-outcome",
+            self.selectors.odds_button,
+        ):
+            odds_btns = row.locator(sel)
+            try:
+                if odds_btns.count() < 2:
+                    continue
+            except Exception:
+                continue
+            values = self._read_distinct_odds_values(odds_btns)
+            if len(values) >= 2:
+                return values[0], values[1]
+        return None, None
 
     def scrape_upcoming_matches(self) -> list[MatchCandidate]:
         self.goto_tournament()
@@ -641,12 +685,32 @@ class SportyBetDriver:
                 text = row.inner_text(timeout=1500)
                 if not self._row_matches_leg(text, leg):
                     continue
-                odds_btns = row.locator(self.selectors.odds_button)
+                odds_btns = self._outcome_buttons(row)
                 if odds_btns.count() < 2:
                     continue
+                # Map side_index onto distinct outcomes (skip nested duplicate nodes).
+                distinct_idxs: list[int] = []
+                prev_val: Optional[float] = None
+                for j in range(min(odds_btns.count(), 8)):
+                    try:
+                        btn_txt = odds_btns.nth(j).inner_text(timeout=1000)
+                        nums = re.findall(
+                            r"\d+(?:\.\d+)?", btn_txt.replace(",", "")
+                        )
+                        if not nums:
+                            continue
+                        val = float(nums[0])
+                        if prev_val is not None and abs(prev_val - val) < 1e-9:
+                            continue
+                        distinct_idxs.append(j)
+                        prev_val = val
+                    except Exception:
+                        continue
+                    if len(distinct_idxs) >= 2:
+                        break
                 # Prefer exact side index (Home/Away Winner buttons).
-                if 0 <= side < odds_btns.count():
-                    btn = odds_btns.nth(side)
+                if 0 <= side < len(distinct_idxs):
+                    btn = odds_btns.nth(distinct_idxs[side])
                     btn_txt = btn.inner_text(timeout=1000)
                     nums = re.findall(r"\d+(?:\.\d+)?", btn_txt.replace(",", ""))
                     if nums and abs(float(nums[0]) - leg.odds) < 0.051:
@@ -656,7 +720,7 @@ class SportyBetDriver:
                     btn.click(timeout=3000)
                     return
                 # Odds-proximity fallback inside the matched row
-                for j in range(odds_btns.count()):
+                for j in distinct_idxs or range(odds_btns.count()):
                     btn = odds_btns.nth(j)
                     btn_txt = btn.inner_text(timeout=1000)
                     nums = re.findall(r"\d+(?:\.\d+)?", btn_txt.replace(",", ""))
@@ -828,8 +892,14 @@ class SportyBetDriver:
 
         Restores the previous page URL afterward so SportyBet scrape/book flows
         can continue. Returns None on CF challenges / errors.
+
+        On failure sets ``self.last_rendered_fetch_error`` so H2H diagnostics can
+        surface the real reason (missing page, Cloudflare, Playwright exception).
         """
+        self.last_rendered_fetch_error: Optional[str] = None
         if self._page is None:
+            self.last_rendered_fetch_error = "no_playwright_page"
+            logger.warning("Rendered H2H fetch %s → no Playwright page attached", url)
             return None
         page = self._page
         previous = None
@@ -850,7 +920,12 @@ class SportyBetDriver:
                 time.sleep(3.0)
                 title = page.title() or ""
                 if "just a moment" in title.lower():
-                    logger.info("Rendered H2H fetch %s → Cloudflare challenge", url)
+                    self.last_rendered_fetch_error = "cloudflare_challenge"
+                    logger.warning(
+                        "Rendered H2H fetch %s → Cloudflare challenge (title=%r)",
+                        url,
+                        title,
+                    )
                     return None
             if scroll:
                 try:
@@ -861,11 +936,13 @@ class SportyBetDriver:
                     pass
             text = page.inner_text("body") or ""
             if "just a moment" in text.lower() and "wins" not in text.lower():
-                logger.info("Rendered H2H fetch %s → challenge body", url)
+                self.last_rendered_fetch_error = "cloudflare_challenge_body"
+                logger.warning("Rendered H2H fetch %s → challenge body", url)
                 return None
             return text
         except Exception as exc:
-            logger.info("Rendered H2H fetch error for %s: %s", url, exc)
+            self.last_rendered_fetch_error = f"{type(exc).__name__}: {exc}"
+            logger.warning("Rendered H2H fetch error for %s: %s", url, exc)
             return None
         finally:
             if previous and "sportybet.com" in previous:
@@ -873,7 +950,9 @@ class SportyBetDriver:
                     page.goto(previous, wait_until="domcontentloaded", timeout=30_000)
                     time.sleep(1.0)
                 except Exception as exc:
-                    logger.info("Failed restoring SportyBet page after H2H: %s", exc)
+                    logger.warning(
+                        "Failed restoring SportyBet page after H2H: %s", exc
+                    )
 
     # --- bet history / loss streak ---
 

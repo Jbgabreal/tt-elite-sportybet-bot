@@ -286,11 +286,18 @@ def select_sides_after_h2h(
 def dedupe_rejected(
     rejected: Sequence[tuple[MatchCandidate, str]],
 ) -> list[tuple[MatchCandidate, str]]:
-    """Each rejected fixture appears once (by match key + reason)."""
-    seen: set[tuple[str, str]] = set()
+    """
+    Each rejected *side* appears once (by match key + selection + reason).
+
+    Must NOT collapse Home and Away of the same fixture — Side 2 diagnostics
+    (e.g. Mucha @ 1.54 inside the sweet spot while Pyrek @ 2.20 is outside)
+    have to remain visible in ``/api/scan/result``.
+    """
+    seen: set[tuple[str, str, str]] = set()
     out: list[tuple[MatchCandidate, str]] = []
     for match, reason in rejected:
-        key = (match_key_for(match), reason)
+        selection = (match.selection or "").strip().lower()
+        key = (match_key_for(match), selection, reason)
         if key in seen:
             continue
         seen.add(key)
@@ -674,6 +681,15 @@ def evaluate_window(
     """Full selection pipeline for one scrape window."""
     rejected: list[tuple[MatchCandidate, str]] = []
     watch_list: list[WatchItem] = []
+
+    # Pull today's 0–3 sweeps from pongdata before session-learning vetoes.
+    if h2h_client is not None and ledger is not None:
+        apply_sweeps = getattr(h2h_client, "apply_pongdata_session_sweeps", None)
+        if callable(apply_sweeps):
+            try:
+                apply_sweeps(ledger, candidates)
+            except Exception:
+                pass
 
     odds_ok, odds_rej = filter_odds(candidates, settings)
     rejected.extend(odds_rej)

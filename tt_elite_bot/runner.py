@@ -69,6 +69,7 @@ class Runner:
             primary_base=self.settings.h2h_primary_base,
             secondary_base=self.settings.h2h_secondary_base,
             tertiary_base=self.settings.h2h_tertiary_base,
+            pongdata_base=self.settings.h2h_pongdata_base,
             lookback=self.settings.h2h_lookback,
         )
 
@@ -76,8 +77,15 @@ class Runner:
             with SportyBetDriver(
                 self.settings, headed=self.headed
             ) as driver:
+                # Wire Playwright fetchers for ogtt backup (pongdata is plain HTTP).
                 h2h.set_browser_fetch(driver.fetch_url_text)
                 h2h.set_rendered_fetch(driver.fetch_rendered_page)
+                logger.info(
+                    "H2H fetchers wired (browser=%s rendered=%s pongdata=%s)",
+                    h2h.browser_fetch is not None,
+                    h2h.rendered_fetch is not None,
+                    h2h.pongdata_base,
+                )
 
                 try:
                     balance = driver.read_balance_and_bets()

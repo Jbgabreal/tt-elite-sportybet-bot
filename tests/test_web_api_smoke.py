@@ -254,17 +254,33 @@ def test_scan_success_qualify(api_env, monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
     class InstantH2H:
+        wired: dict[str, Any] = {}
+
         def __init__(self, *a, **k):
-            pass
+            self.browser_fetch = None
+            self.rendered_fetch = None
+            self.pongdata_base = k.get("pongdata_base")
+            InstantH2H.wired = {
+                "pongdata_base": k.get("pongdata_base"),
+                "browser": False,
+                "rendered": False,
+            }
 
         def close(self) -> None:
             return None
 
         def set_browser_fetch(self, fn) -> None:
-            return None
+            self.browser_fetch = fn
+            InstantH2H.wired["browser"] = fn is not None
+            InstantH2H.wired["browser_fn"] = fn
 
         def set_rendered_fetch(self, fn) -> None:
-            return None
+            self.rendered_fetch = fn
+            InstantH2H.wired["rendered"] = fn is not None
+            InstantH2H.wired["rendered_fn"] = fn
+
+        def apply_pongdata_session_sweeps(self, ledger, candidates) -> int:
+            return 0
 
         def verify(self, player_a, player_b, selection=None):
             from tt_elite_bot.h2h import H2HMatch, H2HReport
@@ -292,6 +308,10 @@ def test_scan_success_qualify(api_env, monkeypatch: pytest.MonkeyPatch) -> None:
     # Run scan synchronously so TestClient does not race the daemon thread.
     status = service.start_scan(background=False)
     assert status.last_status in {"QUALIFY", "PASS", "ERROR", "ABORT_SESSION"}
+    # Bug B: dashboard must wire Playwright fetchers identically to runner.py.
+    assert InstantH2H.wired.get("browser") is True
+    assert InstantH2H.wired.get("rendered") is True
+    assert InstantH2H.wired.get("pongdata_base")
     # With two mid-odds legs + verified H2H, strategy should QUALIFY under defaults.
     result = client.get("/api/scan/result").json()
     assert result["status"] in {"QUALIFY", "PASS"}
