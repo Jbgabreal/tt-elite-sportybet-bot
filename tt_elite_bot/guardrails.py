@@ -1,0 +1,265 @@
+"""Hard risk guardrails: mode, stake, kill-switch, daily caps, locks, odds-drift."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Optional, Sequence
+
+from tt_elite_bot.config import ExecutionMode, Settings
+from tt_elite_bot.ledger import Ledger
+from tt_elite_bot.strategy import AccaTicket, CleanLeg
+
+
+@dataclass
+class StakePlan:
+    balance_ngn: float
+    raw_stake_ngn: float
+    stake_ngn: float
+    capped: bool
+    floored: bool
+    share: float = 1.0
+
+
+@dataclass
+class DriftCheckResult:
+    ok: bool
+    reasons: list[str] = field(default_factory=list)
+
+
+@dataclass
+class GuardDecision:
+    allowed: bool
+    reasons: list[str] = field(default_factory=list)
+    stake: Optional[StakePlan] = None
+
+
+class Guardrails:
+    def __init__(self, settings: Settings, ledger: Ledger) -> None:
+        self.settings = settings
+        self.ledger = ledger
+
+    # --- mode ---
+
+    def assert_live_allowed(self, confirm_live: bool) -> GuardDecision:
+        if self.settings.mode != ExecutionMode.LIVE:
+            return GuardDecision(
+                allowed=False,
+                reasons=[f"MODE={self.settings.mode.value}; live placement disabled"],
+            )
+        if not confirm_live:
+            return GuardDecision(
+                allowed=False,
+                reasons=["Live placement requires --confirm-live CLI flag"],
+            )
+        return GuardDecision(allowed=True)
+
+    def execution_is_dry_run(self, confirm_live: bool) -> bool:
+        decision = self.assert_live_allowed(confirm_live)
+        return not decision.allowed
+
+    # --- kill switch ---
+
+    def check_kill_switch(self) -> GuardDecision:
+        if self.ledger.is_kill_switch_active():
+            reason = self.ledger.get_meta("kill_switch_reason") or "kill switch active"
+            return GuardDecision(allowed=False, reasons=[f"Kill switch active: {reason}"])
+        return GuardDecision(allowed=True)
+
+    def on_ticket_settled(self, ticket_id: str, result: str) -> tuple[int, bool]:
+        settled = self.ledger.settle_ticket(ticket_id, result)
+        if result == "loss":
+            self.ledger.add_daily_loss(settled.stake_ngn)
+        streak, tripped = self.ledger.apply_settlement_to_streak(
+            result, self.settings.max_consecutive_losses
+        )
+        return streak, tripped
+
+    def reset_kill_switch(self) -> None:
+        self.ledger.reset_kill_switch()
+
+    # --- stake ---
+
+    def size_stake(self, balance_ngn: float, share: float = 1.0) -> StakePlan:
+        """
+        10% of current live available NGN balance, split by share across tickets,
+        capped by MAX_STAKE_NGN and floored by MIN_STAKE_NGN.
+        """
+        if balance_ngn < 0:
+            balance_ngn = 0.0
+        share = max(0.0, min(1.0, share))
+        raw = balance_ngn * self.settings.stake_pct * share
+        capped = False
+        floored = False
+        stake = raw
+        if stake > self.settings.max_stake_ngn:
+            stake = self.settings.max_stake_ngn
+            capped = True
+        if stake < self.settings.min_stake_ngn:
+            # If balance cannot support min stake, still report floored value
+            # but caller should refuse if stake > balance.
+            stake = self.settings.min_stake_ngn
+            floored = True
+        return StakePlan(
+            balance_ngn=balance_ngn,
+            raw_stake_ngn=round(raw, 2),
+            stake_ngn=round(stake, 2),
+            capped=capped,
+            floored=floored,
+            share=share,
+        )
+
+    def stake_affordable(self, plan: StakePlan) -> bool:
+        return plan.stake_ngn <= plan.balance_ngn and plan.balance_ngn > 0
+
+    # --- daily caps ---
+
+    def check_daily_caps(self) -> GuardDecision:
+        stats = self.ledger.get_daily_stats()
+        reasons: list[str] = []
+        if int(stats["bets_count"]) >= self.settings.max_daily_bets:
+            reasons.append(
+                f"MAX_DAILY_BETS reached ({stats['bets_count']}/{self.settings.max_daily_bets})"
+            )
+        if float(stats["loss_ngn"]) >= self.settings.max_daily_loss_ngn:
+            reasons.append(
+                f"MAX_DAILY_LOSS_NGN reached "
+                f"({stats['loss_ngn']:.0f}/{self.settings.max_daily_loss_ngn:.0f})"
+            )
+        return GuardDecision(allowed=not reasons, reasons=reasons)
+
+    # --- duplicate lock ---
+
+    def check_and_lock_ticket(
+        self,
+        ticket: AccaTicket,
+        *,
+        ticket_id: Optional[str] = None,
+    ) -> GuardDecision:
+        match_ids = ticket.match_ids
+        # Also key by player pairs for resilience if match_id changes
+        pairs = [
+            (leg.match.player_a, leg.match.player_b) for leg in ticket.legs
+        ]
+        start_times = [leg.match.start_time or "" for leg in ticket.legs]
+        start_key = "|".join(start_times) if any(start_times) else None
+
+        keys = [
+            self.ledger.make_lock_key(match_ids, start_key),
+            self.ledger.make_lock_key(pairs, start_key),
+        ]
+        for key in keys:
+            if self.ledger.has_duplicate_lock(key):
+                return GuardDecision(
+                    allowed=False,
+                    reasons=[f"Duplicate-bet lock hit: {key}"],
+                )
+
+        # Acquire both keys
+        for key in keys:
+            ok = self.ledger.acquire_duplicate_lock(
+                key,
+                match_ids=match_ids,
+                start_time=start_key,
+                ticket_id=ticket_id,
+            )
+            if not ok:
+                return GuardDecision(
+                    allowed=False,
+                    reasons=[f"Duplicate-bet lock race: {key}"],
+                )
+        return GuardDecision(allowed=True)
+
+    # --- pre-confirm odds-drift abort ---
+
+    def check_odds_drift(
+        self,
+        expected_legs: Sequence[CleanLeg],
+        *,
+        slip_legs: Sequence[dict],
+        slip_total_odds: float,
+        slip_stake: float,
+        planned_stake: float,
+    ) -> DriftCheckResult:
+        """
+        Abort without placing if:
+        - any leg odds <= banned_short_odds (1.35)
+        - total odds < min_acca_odds (3.00)
+        - stake mismatches planned stake
+        - unexpected legs present / missing expected legs
+        """
+        reasons: list[str] = []
+        banned = self.settings.banned_short_odds
+        min_total = self.settings.min_acca_odds
+
+        expected_ids = {leg.match_id for leg in expected_legs}
+        slip_ids = {str(leg.get("match_id", "")) for leg in slip_legs}
+
+        if expected_ids != slip_ids:
+            reasons.append(
+                f"Unexpected/missing legs: expected={sorted(expected_ids)} "
+                f"slip={sorted(slip_ids)}"
+            )
+
+        for leg in slip_legs:
+            odds = float(leg.get("odds", 0))
+            if odds <= banned:
+                reasons.append(
+                    f"Leg drifted to short price <= {banned}: "
+                    f"{leg.get('selection')} @{odds}"
+                )
+
+        if slip_total_odds < min_total:
+            reasons.append(
+                f"Total odds drifted below {min_total}: {slip_total_odds}"
+            )
+
+        # Allow tiny float tolerance on stake
+        if abs(slip_stake - planned_stake) > 0.51:
+            reasons.append(
+                f"Stake mismatch: slip={slip_stake} planned={planned_stake}"
+            )
+
+        return DriftCheckResult(ok=not reasons, reasons=reasons)
+
+    # --- combined pre-placement gate ---
+
+    def preflight(
+        self,
+        *,
+        balance_ngn: float,
+        ticket: AccaTicket,
+        confirm_live: bool,
+        ticket_id: Optional[str] = None,
+        require_live: bool = False,
+    ) -> GuardDecision:
+        reasons: list[str] = []
+
+        ks = self.check_kill_switch()
+        if not ks.allowed:
+            return ks
+
+        daily = self.check_daily_caps()
+        if not daily.allowed:
+            return daily
+
+        if require_live:
+            live = self.assert_live_allowed(confirm_live)
+            if not live.allowed:
+                return live
+
+        stake = self.size_stake(balance_ngn, share=ticket.stake_share)
+        if not self.stake_affordable(stake):
+            return GuardDecision(
+                allowed=False,
+                reasons=[
+                    f"Stake {stake.stake_ngn} NGN not affordable on balance "
+                    f"{balance_ngn} NGN"
+                ],
+                stake=stake,
+            )
+
+        lock = self.check_and_lock_ticket(ticket, ticket_id=ticket_id)
+        if not lock.allowed:
+            return GuardDecision(allowed=False, reasons=lock.reasons, stake=stake)
+
+        return GuardDecision(allowed=True, reasons=reasons, stake=stake)

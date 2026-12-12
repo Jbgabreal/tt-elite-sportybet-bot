@@ -1,0 +1,82 @@
+"""Application settings loaded from environment / .env."""
+
+from __future__ import annotations
+
+from enum import Enum
+from pathlib import Path
+
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class ExecutionMode(str, Enum):
+    DRY_RUN = "dry_run"
+    LIVE = "live"
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+
+    mode: ExecutionMode = ExecutionMode.DRY_RUN
+
+    sportybet_url: str = (
+        "https://www.sportybet.com/ng/sport/tableTennis/"
+        "sr:category:88/sr:tournament:36377/"
+    )
+
+    min_leg_odds: float = 1.45
+    max_leg_odds: float = 2.15
+    banned_short_odds: float = 1.35
+    min_acca_odds: float = 3.00
+    preferred_acca_odds: float = 4.00
+
+    stake_pct: float = 0.10
+    min_stake_ngn: float = 100.0
+    max_stake_ngn: float = 50_000.0
+
+    max_consecutive_losses: int = 5
+    max_daily_bets: int = 20
+    max_daily_loss_ngn: float = 100_000.0
+
+    interval_minutes: int = 30
+    headed: bool = False
+    user_data_dir: Path = Path(".browser_profile")
+    sqlite_path: Path = Path("data/tt_elite.db")
+    artifacts_dir: Path = Path("artifacts")
+
+    h2h_primary_base: str = "https://ogtabletennis.com/matches"
+    h2h_secondary_base: str = "https://www.aiscore.com/head-to-head/table-tennis"
+    h2h_lookback: int = 15
+
+    silent_on_pass: bool = True
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _normalize_mode(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    def ensure_dirs(self) -> None:
+        self.user_data_dir.mkdir(parents=True, exist_ok=True)
+        self.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+        self.artifacts_dir.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def is_live(self) -> bool:
+        return self.mode == ExecutionMode.LIVE
+
+
+def load_settings(**overrides: object) -> Settings:
+    """Load settings, applying optional keyword overrides (useful in tests)."""
+    settings = Settings(**overrides)  # type: ignore[arg-type]
+    settings.ensure_dirs()
+    return settings
