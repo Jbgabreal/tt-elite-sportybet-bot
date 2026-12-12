@@ -397,12 +397,23 @@ class TestNoRepeatedMatches:
                 assert key not in seen, "match repeated across accas"
                 seen.add(key)
 
-    def test_rejected_list_deduped(self) -> None:
+    def test_rejected_list_keeps_both_sides(self) -> None:
+        """Bug A: Side 2 must remain visible even with the same reject reason."""
         m1 = make_match("A", "B", "A", 1.20, mid="id:1|a", game_id="1")
         m2 = make_match("A", "B", "B", 1.20, mid="id:1|b", game_id="1")
         rejected = [
             (m1, "banned short-priced favorite trap odds=1.20"),
             (m2, "banned short-priced favorite trap odds=1.20"),
+        ]
+        out = dedupe_rejected(rejected)
+        assert len(out) == 2
+        assert {m.selection for m, _ in out} == {"A", "B"}
+
+    def test_rejected_list_dedupes_exact_side_duplicate(self) -> None:
+        m1 = make_match("A", "B", "A", 1.20, mid="id:1|a", game_id="1")
+        rejected = [
+            (m1, "banned short-priced favorite trap odds=1.20"),
+            (m1, "banned short-priced favorite trap odds=1.20"),
         ]
         out = dedupe_rejected(rejected)
         assert len(out) == 1
@@ -467,6 +478,208 @@ class TestBookingCodeNoStake:
         assert result.booking_code == "ABC123"
         assert clicked == ["A", "C"]
         assert stake_calls == [], "dry-run Booking Code must not touch stake input"
+
+
+class TestSide2EvaluationBugA:
+    def test_nested_outcome_odds_do_not_duplicate_home(
+        self, tmp_settings: Settings
+    ) -> None:
+        """SportyBet DOM: div.m-outcome + span.m-outcome-odds must not yield Home,Home."""
+        driver = SportyBetDriver(tmp_settings, headed=False)
+
+        class FakeBtn:
+            def __init__(self, text: str) -> None:
+                self._text = text
+
+            def inner_text(self, timeout: int = 0) -> str:
+                return self._text
+
+        class NestedOdds:
+            """Simulates [div 1.54, span 1.54, div 2.20, span 2.20] matching."""
+
+            def __init__(self) -> None:
+                self._odds = ["1.54", "1.54", "2.20", "2.20"]
+
+            def count(self) -> int:
+                return len(self._odds)
+
+            def nth(self, i: int) -> FakeBtn:
+                return FakeBtn(self._odds[i])
+
+        class PreferContainers:
+            def count(self) -> int:
+                return 2
+
+            def nth(self, i: int) -> FakeBtn:
+                return FakeBtn(["1.54", "2.20"][i])
+
+        class FakeRow:
+            def locator(self, sel: str):
+                if sel in {"div.m-outcome", ".m-outcome", "button[class*='odd']"}:
+                    return PreferContainers()
+                if "odd" in sel or "outcome" in sel:
+                    return NestedOdds()
+                return NestedOdds()
+
+        odd_a, odd_b = driver._extract_two_winner_odds(FakeRow())
+        assert odd_a == 1.54
+        assert odd_b == 2.20
+
+    def test_side2_inside_sweet_spot_qualifies_when_side1_outside(
+        self, tmp_settings: Settings
+    ) -> None:
+        """Pyrek @ 2.20 out / Mucha @ 1.54 in → Mucha must become the clean leg."""
+
+        class FakeH2H:
+            def apply_pongdata_session_sweeps(self, ledger, candidates) -> int:
+                return 0
+
+            def verify(self, player_a, player_b, selection=None):
+                from tt_elite_bot.h2h import selection_in_name
+
+                # 8-1 for Mucha (player_b when SportyBet lists Pyrek vs Mucha)
+                matches = []
+                for _ in range(8):
+                    matches.append(
+                        H2HMatch(
+                            winner="Mucha, Grzegorz",
+                            loser="Pyrek, Dawid",
+                            score="3-1",
+                        )
+                    )
+                matches.append(
+                    H2HMatch(
+                        winner="Pyrek, Dawid",
+                        loser="Mucha, Grzegorz",
+                        score="3-2",
+                    )
+                )
+                sel = selection or player_a
+                wins = sum(
+                    1 for m in matches if selection_in_name(sel, m.winner)
+                )
+                losses = sum(
+                    1 for m in matches if selection_in_name(sel, m.loser)
+                )
+                meetings = wins + losses
+                rate = wins / meetings if meetings else 0.0
+                return H2HReport(
+                    player_a=player_a,
+                    player_b=player_b,
+                    source="pongdata",
+                    matches=matches,
+                    verified=True,
+                    auto_pass=False,
+                    reason=(
+                        f"pongdata: {wins}-{losses} "
+                        f"({rate:.0%} over {meetings} meetings)"
+                    ),
+                )
+
+        cands = [
+            make_match(
+                "Pyrek, Dawid",
+                "Mucha, Grzegorz",
+                "Pyrek, Dawid",
+                2.20,
+                mid="id:100|a",
+                game_id="100",
+                side_index=0,
+            ),
+            make_match(
+                "Pyrek, Dawid",
+                "Mucha, Grzegorz",
+                "Mucha, Grzegorz",
+                1.54,
+                mid="id:100|b",
+                game_id="100",
+                side_index=1,
+            ),
+            make_match(
+                "Fira, Damian",
+                "Sikon, Mateusz",
+                "Fira, Damian",
+                1.90,
+                mid="id:200|a",
+                game_id="200",
+                side_index=0,
+            ),
+            make_match(
+                "Fira, Damian",
+                "Sikon, Mateusz",
+                "Sikon, Mateusz",
+                1.90,
+                mid="id:200|b",
+                game_id="200",
+                side_index=1,
+            ),
+        ]
+
+        class FakeH2HMulti(FakeH2H):
+            def verify(self, player_a, player_b, selection=None):
+                if "Pyrek" in player_a or "Mucha" in player_a:
+                    return FakeH2H.verify(self, player_a, player_b, selection)
+                # Fira/Sikon level 7-7 — coin flip but verified ≥2
+                matches = []
+                for _ in range(7):
+                    matches.append(
+                        H2HMatch(
+                            winner="Fira, Damian",
+                            loser="Sikon, Mateusz",
+                            score="3-1",
+                        )
+                    )
+                for _ in range(7):
+                    matches.append(
+                        H2HMatch(
+                            winner="Sikon, Mateusz",
+                            loser="Fira, Damian",
+                            score="3-1",
+                        )
+                    )
+                sel = selection or player_a
+                from tt_elite_bot.h2h import selection_in_name
+
+                wins = sum(
+                    1 for m in matches if selection_in_name(sel, m.winner)
+                )
+                losses = sum(
+                    1 for m in matches if selection_in_name(sel, m.loser)
+                )
+                meetings = wins + losses
+                rate = wins / meetings if meetings else 0.0
+                return H2HReport(
+                    player_a=player_a,
+                    player_b=player_b,
+                    source="pongdata",
+                    matches=matches,
+                    verified=True,
+                    auto_pass=False,
+                    reason=(
+                        f"pongdata: {wins}-{losses} "
+                        f"({rate:.0%} over {meetings} meetings)"
+                    ),
+                )
+
+        result = evaluate_window(
+            cands, tmp_settings, h2h_client=FakeH2HMulti()
+        )
+        # Pyrek @ 2.20 outside sweet spot → rejected; Mucha @ 1.54 must qualify
+        assert any(
+            m.selection == "Pyrek, Dawid" and "outside sweet spot" in r
+            for m, r in result.rejected
+        )
+        assert any("Mucha" in leg.selection for leg in result.clean_legs)
+        assert not any(
+            leg.selection == "Pyrek, Dawid" and leg.match.game_id == "100"
+            for leg in result.clean_legs
+        )
+        # Side 2 still visible in rejected when skipped after H2H on other fixture
+        # or Pyrek remains listed — never silently drop Side 2 of game 100 from rejected
+        pyrek_rej = [
+            m for m, r in result.rejected if m.selection == "Pyrek, Dawid"
+        ]
+        assert pyrek_rej
 
 
 class TestLossStreakFromHistory:

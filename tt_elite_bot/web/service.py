@@ -585,14 +585,23 @@ class DashboardService:
             primary_base=settings.h2h_primary_base,
             secondary_base=settings.h2h_secondary_base,
             tertiary_base=settings.h2h_tertiary_base,
+            pongdata_base=settings.h2h_pongdata_base,
             lookback=settings.h2h_lookback,
         )
         try:
             self._set_scan(phase="browser", message="Opening SportyBet…")
             with self._driver_factory(settings, headed=settings.headed) as driver:
-                # Prefer Playwright for H2H (Cloudflare-safe request + rendered board).
+                # Same wiring as runner.py: Playwright for ogtt backup;
+                # pongdata.com is preferred over plain HTTP (no Cloudflare).
                 h2h.set_browser_fetch(driver.fetch_url_text)
                 h2h.set_rendered_fetch(driver.fetch_rendered_page)
+                logger.info(
+                    "H2H fetchers wired for dashboard scan "
+                    "(browser=%s rendered=%s pongdata=%s)",
+                    h2h.browser_fetch is not None,
+                    h2h.rendered_fetch is not None,
+                    h2h.pongdata_base,
+                )
 
                 self._set_scan(phase="balance", message="Reading balance…")
                 try:
