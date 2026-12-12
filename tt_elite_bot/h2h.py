@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import unicodedata
 from dataclasses import dataclass, field
@@ -9,6 +10,8 @@ from typing import Optional
 
 import httpx
 from bs4 import BeautifulSoup
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -35,8 +38,24 @@ class H2HReport:
         return len(self.matches)
 
 
+def normalize_player_name(name: str) -> str:
+    """
+    Normalize SportyBet-style names to 'Given Family'.
+
+    SportyBet often renders ``Kowalski, Kamil`` (surname, given). Convert that
+    to ``Kamil Kowalski`` before slug building.
+    """
+    text = (name or "").strip()
+    if "," in text:
+        left, right = [p.strip() for p in text.split(",", 1)]
+        if left and right:
+            return f"{right} {left}"
+    return text
+
+
 def slugify_name(name: str) -> str:
     """Lowercase ASCII slug: 'Fan Zhendong' -> 'fan-zhendong'."""
+    name = normalize_player_name(name)
     normalized = unicodedata.normalize("NFKD", name)
     ascii_only = normalized.encode("ascii", "ignore").decode("ascii")
     ascii_only = ascii_only.lower().strip()
@@ -54,6 +73,7 @@ def surname_first_slug(full_name: str) -> str:
     surname-first URLs like 'ma-long-vs-fan-zhendong'. Heuristic: last token is
     surname when there are 2+ tokens; keep as-is for single-token names.
     """
+    full_name = normalize_player_name(full_name)
     parts = [p for p in re.split(r"\s+", full_name.strip()) if p]
     if len(parts) >= 2:
         reordered = " ".join([parts[-1], *parts[:-1]])
@@ -150,6 +170,21 @@ def parse_h2h_html(html: str, player_a: str, player_b: str, source: str) -> H2HR
     )
 
 
+# Browser-like fallback headers help when sites soft-block bare bot UAs.
+# Cloudflare 403s can still happen; callers must treat None as auto-PASS.
+_DEFAULT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/122.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Cache-Control": "no-cache",
+    "Pragma": "no-cache",
+}
+
+
 class H2HClient:
     def __init__(
         self,
@@ -157,7 +192,7 @@ class H2HClient:
         primary_base: str,
         secondary_base: str,
         lookback: int = 15,
-        timeout: float = 15.0,
+        timeout: float = 8.0,
         client: Optional[httpx.Client] = None,
     ) -> None:
         self.primary_base = primary_base
@@ -166,11 +201,7 @@ class H2HClient:
         self._owns_client = client is None
         self.client = client or httpx.Client(
             timeout=timeout,
-            headers={
-                "User-Agent": (
-                    "tt-elite-sportybet-bot/0.1 (+local desktop; form research)"
-                )
-            },
+            headers=dict(_DEFAULT_HEADERS),
             follow_redirects=True,
         )
 
@@ -185,13 +216,38 @@ class H2HClient:
         self.close()
 
     def _fetch(self, url: str) -> Optional[str]:
+        """
+        Best-effort GET. 403/429/5xx/timeouts return None without raising so
+        Scan Now never crashes on blocked H2H sources.
+        """
         try:
             resp = self.client.get(url)
-            if resp.status_code == 404:
+            if resp.status_code in {403, 404, 429, 503}:
+                logger.info(
+                    "H2H fetch %s → HTTP %s (treating as unavailable)",
+                    url,
+                    resp.status_code,
+                )
                 return None
-            resp.raise_for_status()
-            return resp.text
-        except httpx.HTTPError:
+            if resp.status_code >= 400:
+                logger.info(
+                    "H2H fetch %s → HTTP %s (treating as unavailable)",
+                    url,
+                    resp.status_code,
+                )
+                return None
+            # Cloudflare challenge pages often return 200 with a JS interstitial.
+            body = resp.text or ""
+            lower = body.lower()
+            if "just a moment" in lower or "cf-browser-verification" in lower:
+                logger.info("H2H fetch %s → Cloudflare challenge (unavailable)", url)
+                return None
+            return body
+        except httpx.TimeoutException as exc:
+            logger.info("H2H fetch timeout for %s: %s", url, exc)
+            return None
+        except httpx.HTTPError as exc:
+            logger.info("H2H fetch error for %s: %s", url, exc)
             return None
 
     def fetch_primary(self, player_a: str, player_b: str) -> H2HReport:

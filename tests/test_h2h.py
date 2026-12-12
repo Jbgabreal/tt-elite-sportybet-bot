@@ -8,6 +8,7 @@ from tt_elite_bot.h2h import (
     H2HClient,
     build_aiscore_url,
     build_ogtt_url,
+    normalize_player_name,
     parse_h2h_html,
     slugify_name,
     surname_first_slug,
@@ -22,6 +23,11 @@ class TestSlugs:
     def test_surname_first(self) -> None:
         assert surname_first_slug("Zhendong Fan") == "fan-zhendong"
         assert surname_first_slug("Long Ma") == "ma-long"
+
+    def test_sportybet_comma_name(self) -> None:
+        assert normalize_player_name("Kowalski, Kamil") == "Kamil Kowalski"
+        assert surname_first_slug("Kowalski, Kamil") == "kowalski-kamil"
+        assert slugify_name("Kowalski, Kamil") == "kamil-kowalski"
 
     def test_ogtt_url_order_and_swap_base(self) -> None:
         url = build_ogtt_url(
@@ -90,6 +96,37 @@ class TestParseAndVerify:
         report = h2h.verify("Alice", "Bob")
         assert report.auto_pass
         assert report.match_count <= 1
+        h2h.close()
+
+    def test_auto_pass_on_http_403(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(403, text="Just a moment...")
+
+        transport = httpx.MockTransport(handler)
+        client = httpx.Client(transport=transport)
+        h2h = H2HClient(
+            primary_base="https://ogtabletennis.com/matches",
+            secondary_base="https://www.aiscore.com/head-to-head/table-tennis",
+            client=client,
+        )
+        report = h2h.verify("Alice", "Bob")
+        assert report.auto_pass
+        assert report.verified is False
+        h2h.close()
+
+    def test_auto_pass_on_timeout(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.TimeoutException("slow")
+
+        transport = httpx.MockTransport(handler)
+        client = httpx.Client(transport=transport)
+        h2h = H2HClient(
+            primary_base="https://ogtabletennis.com/matches",
+            secondary_base="https://www.aiscore.com/head-to-head/table-tennis",
+            client=client,
+        )
+        report = h2h.verify("Alice", "Bob")
+        assert report.auto_pass
         h2h.close()
 
     def test_swap_player_order_on_empty(self) -> None:

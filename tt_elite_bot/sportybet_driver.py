@@ -25,6 +25,43 @@ class SessionWallError(RuntimeError):
         super().__init__(f"Session wall ({kind}): {detail}")
 
 
+class BrowserBusyError(RuntimeError):
+    """Raised when the shared Chromium profile is already locked by another process."""
+
+
+def humanize_playwright_error(exc: BaseException) -> str:
+    """Turn noisy Playwright / Chromium errors into short operator-facing messages."""
+    msg = str(exc) or type(exc).__name__
+    lower = msg.lower()
+    if (
+        "existing browser session" in lower
+        or "profile is already in use" in lower
+        or "singletonlock" in lower
+        or "user data directory is already in use" in lower
+    ):
+        return (
+            "Chromium profile is already open (.browser_profile). "
+            "Close every SportyBet/Chromium window started by this bot, "
+            "then click Scan / Refresh / Login again. "
+            "On Windows, also check Task Manager for leftover chrome.exe / chromium.exe."
+        )
+    if "notimplementederror" in type(exc).__name__.lower() or (
+        not msg.strip() and type(exc).__name__ == "NotImplementedError"
+    ):
+        return (
+            "Playwright failed to start a browser subprocess "
+            "(Windows asyncio event-loop issue). "
+            "Restart the dashboard with `python -m tt_elite_bot --web` "
+            "(do not use --reload / multiple workers)."
+        )
+    if "target closed" in lower or "has been closed" in lower:
+        return "Browser window was closed before the operation finished."
+    # Truncate huge Chromium command-line dumps
+    if len(msg) > 400:
+        return msg[:400].rstrip() + "…"
+    return msg
+
+
 @dataclass
 class BalanceSnapshot:
     available_ngn: float
@@ -76,13 +113,34 @@ class SportyBetDriver:
         from playwright.sync_api import sync_playwright
 
         self.settings.ensure_dirs()
-        self._playwright = sync_playwright().start()
-        self._context = self._playwright.chromium.launch_persistent_context(
-            user_data_dir=str(self.settings.user_data_dir),
-            headless=not self.headed,
-            viewport={"width": 1440, "height": 900},
-            args=["--disable-blink-features=AutomationControlled"],
-        )
+        playwright = None
+        try:
+            playwright = sync_playwright().start()
+            context = playwright.chromium.launch_persistent_context(
+                user_data_dir=str(self.settings.user_data_dir),
+                headless=not self.headed,
+                viewport={"width": 1440, "height": 900},
+                args=["--disable-blink-features=AutomationControlled"],
+            )
+        except Exception as exc:
+            if playwright is not None:
+                try:
+                    playwright.stop()
+                except Exception:  # pragma: no cover - best effort cleanup
+                    pass
+            friendly = humanize_playwright_error(exc)
+            lower = str(exc).lower()
+            if (
+                "existing browser session" in lower
+                or "profile is already in use" in lower
+                or "singletonlock" in lower
+                or "user data directory is already in use" in lower
+            ):
+                raise BrowserBusyError(friendly) from exc
+            raise RuntimeError(friendly) from exc
+
+        self._playwright = playwright
+        self._context = context
         self._page = (
             self._context.pages[0]
             if self._context.pages
@@ -97,8 +155,10 @@ class SportyBetDriver:
             self._context = None
             self._page = None
             if self._playwright is not None:
-                self._playwright.stop()
-                self._playwright = None
+                try:
+                    self._playwright.stop()
+                finally:
+                    self._playwright = None
 
     def __enter__(self) -> "SportyBetDriver":
         self.start()
@@ -113,6 +173,11 @@ class SportyBetDriver:
             raise RuntimeError("Driver not started")
         return self._page
 
+    def goto_tournament(self) -> None:
+        """Navigate to the configured TT Elite Series URL and wait for DOM."""
+        self.page.goto(self.settings.sportybet_url, wait_until="domcontentloaded")
+        time.sleep(2)
+
     # --- screenshots / inspect ---
 
     def screenshot(self, label: str) -> Path:
@@ -125,8 +190,7 @@ class SportyBetDriver:
 
     def inspect_selectors(self) -> dict[str, Any]:
         """Probe which selectors currently match; helpful when SportyBet DOM drifts."""
-        self.page.goto(self.settings.sportybet_url, wait_until="domcontentloaded")
-        time.sleep(2)
+        self.goto_tournament()
         report: dict[str, Any] = {"url": self.page.url, "matches": {}}
         for name, sel in self.selectors.as_dict().items():
             try:
@@ -135,6 +199,21 @@ class SportyBetDriver:
                 report["matches"][name] = {"error": str(exc), "selector": sel}
             else:
                 report["matches"][name] = {"count": count, "selector": sel}
+        # Also probe composed multi-engine locators
+        for name, factory in (
+            ("balance_display", self.selectors.locate_balance),
+            ("remove_all", self.selectors.locate_remove_all),
+            ("booking_code_value", self.selectors.locate_booking_code),
+        ):
+            try:
+                count = factory(self.page).count()
+            except Exception as exc:  # noqa: BLE001
+                report["matches"][name] = {"error": str(exc), "selector": "composed"}
+            else:
+                report["matches"][name] = {
+                    "count": count,
+                    "selector": "composed(.or_)",
+                }
         path = self.screenshot("inspect_selectors")
         report["screenshot"] = str(path)
         return report
@@ -162,7 +241,7 @@ class SportyBetDriver:
                 self.page.locator(sel.login_button).count() > 0
                 and self.page.locator(sel.login_button).first.is_visible()
             )
-            balance_visible = self.page.locator(sel.balance_display).count() > 0
+            balance_visible = sel.locate_balance(self.page).count() > 0
             if login_visible and not balance_visible:
                 return "signed_out"
         except Exception:
@@ -188,7 +267,7 @@ class SportyBetDriver:
             self.headed = True
             self.start()
 
-        self.page.goto(self.settings.sportybet_url, wait_until="domcontentloaded")
+        self.goto_tournament()
         logger.info(
             "Sign into SportyBet manually in the opened window. "
             "Waiting up to %ss for balance to appear...",
@@ -201,12 +280,14 @@ class SportyBetDriver:
                 logger.warning("Detected %s wall — complete it manually.", wall)
             # Success: balance visible and login CTA gone/hidden
             try:
-                if self.page.locator(self.selectors.balance_display).count() > 0:
-                    bal = self.read_balance_and_bets()
+                if self.selectors.locate_balance(self.page).count() > 0:
+                    bal = self.read_balance_and_bets(navigate=False)
                     if bal.available_ngn >= 0 and wall != "signed_out":
                         # Extra check: prefer seeing a numeric balance
                         if bal.raw_text:
-                            logger.info("Login session detected. Balance text: %s", bal.raw_text)
+                            logger.info(
+                                "Login session detected. Balance text: %s", bal.raw_text
+                            )
                             self.screenshot("login_success")
                             return
             except Exception:
@@ -229,17 +310,25 @@ class SportyBetDriver:
             return 0.0
         return float(nums[0])
 
-    def read_balance_and_bets(self) -> BalanceSnapshot:
+    def read_balance_and_bets(self, *, navigate: bool = True) -> BalanceSnapshot:
+        """
+        Read wallet balance + open-bets count.
+
+        By default navigates to the TT Elite URL first — a fresh persistent
+        context opens on about:blank, where balance nodes never exist.
+        """
+        if navigate:
+            self.goto_tournament()
         self.assert_session_ok()
         raw = ""
-        loc = self.page.locator(self.selectors.balance_display)
+        loc = self.selectors.locate_balance(self.page)
         if loc.count() > 0:
             raw = loc.first.inner_text(timeout=5000)
         available = self._parse_ngn(raw)
         # Open bets count is best-effort
         open_bets = 0
         try:
-            open_loc = self.page.locator("text=/Open Bets|My Bets/i")
+            open_loc = self.page.locator(self.selectors.open_bets)
             if open_loc.count() > 0:
                 t = open_loc.first.inner_text(timeout=2000)
                 m = re.search(r"(\d+)", t)
@@ -247,13 +336,14 @@ class SportyBetDriver:
                     open_bets = int(m.group(1))
         except Exception:
             pass
-        return BalanceSnapshot(available_ngn=available, open_bets=open_bets, raw_text=raw)
+        return BalanceSnapshot(
+            available_ngn=available, open_bets=open_bets, raw_text=raw
+        )
 
     # --- scrape ---
 
     def scrape_upcoming_matches(self) -> list[MatchCandidate]:
-        self.page.goto(self.settings.sportybet_url, wait_until="domcontentloaded")
-        time.sleep(2)
+        self.goto_tournament()
         self.assert_session_ok()
 
         candidates: list[MatchCandidate] = []
@@ -279,8 +369,12 @@ class SportyBetDriver:
                     continue
                 odd_a_txt = odds_btns.nth(0).inner_text(timeout=2000)
                 odd_b_txt = odds_btns.nth(1).inner_text(timeout=2000)
-                odd_a = float(re.findall(r"\d+(?:\.\d+)?", odd_a_txt.replace(",", ""))[0])
-                odd_b = float(re.findall(r"\d+(?:\.\d+)?", odd_b_txt.replace(",", ""))[0])
+                odd_a = float(
+                    re.findall(r"\d+(?:\.\d+)?", odd_a_txt.replace(",", ""))[0]
+                )
+                odd_b = float(
+                    re.findall(r"\d+(?:\.\d+)?", odd_b_txt.replace(",", ""))[0]
+                )
 
                 start_time = None
                 tloc = row.locator(self.selectors.kickoff_time)
@@ -320,9 +414,8 @@ class SportyBetDriver:
     # --- betslip hygiene ---
 
     def clear_betslip(self) -> None:
-        sel = self.selectors.remove_all
         try:
-            loc = self.page.locator(sel)
+            loc = self.selectors.locate_remove_all(self.page)
             if loc.count() > 0 and loc.first.is_visible():
                 loc.first.click(timeout=3000)
                 time.sleep(0.5)
@@ -352,7 +445,10 @@ class SportyBetDriver:
                         btn.click(timeout=3000)
                         return
                 # Fallback: click first/second based on which player
-                if leg.selection.lower() == leg.match.player_a.lower() and odds_btns.count() > 0:
+                if (
+                    leg.selection.lower() == leg.match.player_a.lower()
+                    and odds_btns.count() > 0
+                ):
                     odds_btns.nth(0).click(timeout=3000)
                     return
                 if odds_btns.count() > 1:
@@ -360,7 +456,9 @@ class SportyBetDriver:
                     return
             except Exception:
                 continue
-        raise RuntimeError(f"Could not click selection for {leg.selection} @ {leg.odds}")
+        raise RuntimeError(
+            f"Could not click selection for {leg.selection} @ {leg.odds}"
+        )
 
     def read_betslip(self) -> tuple[list[dict[str, Any]], float, float]:
         """Return (legs, total_odds, stake). Best-effort DOM parse."""
@@ -415,12 +513,16 @@ class SportyBetDriver:
         sloc.first.fill("")
         sloc.first.fill(f"{stake_ngn:.2f}")
 
-    def book_bet(self, legs: list[CleanLeg], stake_ngn: float) -> BookResult:
+    def book_bet(
+        self, legs: list[CleanLeg], stake_ngn: float, *, navigate: bool = True
+    ) -> BookResult:
         """
         Dry-run booking code flow:
         clear slip → add legs → set stake → Book a Bet → capture 6-char code → clear slip.
         Places ZERO real money.
         """
+        if navigate:
+            self.goto_tournament()
         self.assert_session_ok()
         self.clear_betslip()
         for leg in legs:
@@ -462,7 +564,7 @@ class SportyBetDriver:
     def _read_booking_code(self) -> str:
         # Prefer dedicated node
         try:
-            loc = self.page.locator(self.selectors.booking_code_value)
+            loc = self.selectors.locate_booking_code(self.page)
             if loc.count() > 0:
                 text = loc.first.inner_text(timeout=3000).strip()
                 m = re.search(r"\b([A-Z0-9]{6})\b", text.upper())
@@ -495,12 +597,15 @@ class SportyBetDriver:
         *,
         drift_checker,
         expected_total_odds: float,
+        navigate: bool = True,
     ) -> PlaceResult:
         """
         Live placement with pre-confirm odds-drift abort.
         drift_checker(expected_legs, slip_legs, slip_total_odds, slip_stake, planned_stake)
         → object with .ok and .reasons
         """
+        if navigate:
+            self.goto_tournament()
         self.assert_session_ok()
         self.clear_betslip()
         for leg in legs:

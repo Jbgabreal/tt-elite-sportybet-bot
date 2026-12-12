@@ -14,7 +14,12 @@ from tt_elite_bot.guardrails import Guardrails
 from tt_elite_bot.h2h import H2HClient
 from tt_elite_bot.ledger import Ledger
 from tt_elite_bot.notifier import TelegramNotifier
-from tt_elite_bot.sportybet_driver import SessionWallError, SportyBetDriver
+from tt_elite_bot.sportybet_driver import (
+    BrowserBusyError,
+    SessionWallError,
+    SportyBetDriver,
+    humanize_playwright_error,
+)
 from tt_elite_bot.strategy import (
     AccaTicket,
     CleanLeg,
@@ -74,6 +79,10 @@ class DashboardService:
         self._lock = threading.RLock()
         self._scan_lock = threading.Lock()
         self._login_lock = threading.Lock()
+        # One shared Chromium profile (.browser_profile) — serialize all browser work
+        # so Scan / Refresh / Login / Place cannot collide on Windows.
+        # Must be acquired+released on the SAME thread (threading.Lock is owned).
+        self._browser_lock = threading.Lock()
 
         self._session = SessionStatusOut(status="Unknown", detail="Not checked yet")
         self._balance_ngn: Optional[float] = None
@@ -295,11 +304,25 @@ class DashboardService:
 
     # ------------------------------------------------------------------ login / refresh
 
+    def _browser_busy_message(self) -> str:
+        return (
+            "Another browser action is already running "
+            "(Scan / Login / Refresh / Place). Wait for it to finish."
+        )
+
     def open_login(self) -> MessageOut:
         if not self._login_lock.acquire(blocking=False):
             return MessageOut(ok=False, message="Login window already opening")
 
         def _worker() -> None:
+            # Acquire browser lock on THIS thread (Lock ownership is thread-local).
+            if not self._browser_lock.acquire(blocking=False):
+                with self._lock:
+                    self._session = SessionStatusOut(
+                        status="Unknown", detail=self._browser_busy_message()
+                    )
+                self._login_lock.release()
+                return
             try:
                 settings = self.effective_settings()
                 settings = settings.model_copy(update={"headed": True})
@@ -309,7 +332,7 @@ class DashboardService:
                 with self._driver_factory(settings, headed=True) as driver:
                     driver.login_interactive()
                     try:
-                        bal = driver.read_balance_and_bets()
+                        bal = driver.read_balance_and_bets(navigate=False)
                         with self._lock:
                             self._balance_ngn = bal.available_ngn
                             self._session = SessionStatusOut(
@@ -332,14 +355,16 @@ class DashboardService:
                 )
             except Exception as exc:
                 logger.exception("Login failed")
+                friendly = humanize_playwright_error(exc)
                 self.ledger.log_activity(
-                    f"Login failed: {exc}", level="error", category="session"
+                    f"Login failed: {friendly}", level="error", category="session"
                 )
                 with self._lock:
                     self._session = SessionStatusOut(
-                        status="Unknown", detail=f"Login error: {exc}"
+                        status="Unknown", detail=f"Login error: {friendly}"
                     )
             finally:
+                self._browser_lock.release()
                 self._login_lock.release()
 
         threading.Thread(target=_worker, name="sportybet-login", daemon=True).start()
@@ -351,20 +376,17 @@ class DashboardService:
 
     def refresh_balance(self) -> SessionStatusOut:
         settings = self.effective_settings()
+        if not self._browser_lock.acquire(blocking=False):
+            sess = SessionStatusOut(
+                status="Unknown", detail=self._browser_busy_message()
+            )
+            with self._lock:
+                self._session = sess
+            return sess
         try:
             with self._driver_factory(settings, headed=settings.headed) as driver:
-                wall = driver.detect_session_wall()
-                if wall:
-                    status = "Signed Out" if wall == "signed_out" else "Unknown"
-                    detail = f"Session wall: {wall}"
-                    sess = SessionStatusOut(status=status, detail=detail)
-                    with self._lock:
-                        self._session = sess
-                        self._balance_ngn = None
-                    self.ledger.log_activity(detail, level="warning", category="session")
-                    return sess
-
-                bal = driver.read_balance_and_bets()
+                # read_balance_and_bets navigates to the tournament page first
+                bal = driver.read_balance_and_bets(navigate=True)
                 sess = SessionStatusOut(
                     status="Signed In",
                     balance_ngn=bal.available_ngn,
@@ -390,15 +412,31 @@ class DashboardService:
                 self._balance_ngn = None
             self.ledger.log_activity(str(exc), level="warning", category="session")
             return sess
-        except Exception as exc:
-            logger.exception("Refresh failed")
-            sess = SessionStatusOut(status="Unknown", detail=f"Refresh error: {exc}")
+        except (BrowserBusyError, RuntimeError) as exc:
+            friendly = humanize_playwright_error(exc)
+            sess = SessionStatusOut(
+                status="Unknown", detail=f"Refresh error: {friendly}"
+            )
             with self._lock:
                 self._session = sess
             self.ledger.log_activity(
-                f"Refresh failed: {exc}", level="error", category="session"
+                f"Refresh failed: {friendly}", level="error", category="session"
             )
             return sess
+        except Exception as exc:
+            logger.exception("Refresh failed")
+            friendly = humanize_playwright_error(exc)
+            sess = SessionStatusOut(
+                status="Unknown", detail=f"Refresh error: {friendly}"
+            )
+            with self._lock:
+                self._session = sess
+            self.ledger.log_activity(
+                f"Refresh failed: {friendly}", level="error", category="session"
+            )
+            return sess
+        finally:
+            self._browser_lock.release()
 
     # ------------------------------------------------------------------ scan
 
@@ -593,9 +631,30 @@ class DashboardService:
 
     def start_scan(self, *, background: bool = True) -> ScanStatusOut:
         if not self._scan_lock.acquire(blocking=False):
-            return self.get_scan_status()
+            status = self.get_scan_status()
+            if not status.running:
+                return status.model_copy(
+                    update={"message": "Scan already in progress"}
+                )
+            return status
 
         def _worker() -> None:
+            # Acquire browser lock on THIS thread (Lock ownership is thread-local).
+            if not self._browser_lock.acquire(blocking=False):
+                self._set_scan(
+                    running=False,
+                    phase="error",
+                    message=self._browser_busy_message(),
+                    last_status="ERROR",
+                    finished_at=_iso(_utc_now()),
+                )
+                with self._lock:
+                    self._last_result = ScanResultOut(
+                        status="ERROR", reason=self._browser_busy_message()
+                    )
+                self._scan_lock.release()
+                return
+
             started = _utc_now()
             self._set_scan(
                 running=True,
@@ -613,27 +672,34 @@ class DashboardService:
                 self._set_scan(
                     running=False,
                     phase="done",
-                    message=result.reason,
+                    message=result.reason or result.status,
                     finished_at=_iso(_utc_now()),
                     last_status=result.status,
                     pass_reason=result.reason if result.status == "PASS" else None,
                 )
             except Exception as exc:
                 logger.exception("Scan failed")
+                friendly = humanize_playwright_error(exc)
+                if not friendly.strip():
+                    friendly = (
+                        f"{type(exc).__name__}: browser/runtime failure "
+                        "(see dashboard activity log)"
+                    )
                 self.ledger.log_activity(
-                    f"Scan failed: {exc}", level="error", category="scan"
+                    f"Scan failed: {friendly}", level="error", category="scan"
                 )
-                fail = ScanResultOut(status="ERROR", reason=str(exc))
+                fail = ScanResultOut(status="ERROR", reason=friendly)
                 with self._lock:
                     self._last_result = fail
                 self._set_scan(
                     running=False,
                     phase="error",
-                    message=str(exc),
+                    message=friendly,
                     finished_at=_iso(_utc_now()),
                     last_status="ERROR",
                 )
             finally:
+                self._browser_lock.release()
                 self._scan_lock.release()
                 if self._auto_scan_enabled:
                     self._schedule_next_auto_scan()
@@ -730,9 +796,14 @@ class DashboardService:
             for leg in ticket.legs
         ]
 
+        if not self._browser_lock.acquire(blocking=False):
+            return PlaceBetResponse(
+                ok=False, dry_run=dry_run, message=self._browser_busy_message()
+            )
         try:
             with self._driver_factory(settings, headed=True) as driver:
-                book = driver.book_bet(ticket.legs, stake)
+                # Navigate to tournament page before clicking selections.
+                book = driver.book_bet(ticket.legs, stake, navigate=True)
                 if dry_run:
                     self.ledger.record_open_ticket(
                         ticket_id,
@@ -772,6 +843,7 @@ class DashboardService:
                     stake,
                     drift_checker=_drift,
                     expected_total_odds=ticket.total_odds,
+                    navigate=False,  # already on tournament page from book_bet
                 )
                 if place.aborted:
                     msg = f"Live place aborted: {place.reason}"
@@ -816,7 +888,13 @@ class DashboardService:
             )
         except Exception as exc:
             logger.exception("Place bet failed")
-            return PlaceBetResponse(ok=False, dry_run=dry_run, message=str(exc))
+            return PlaceBetResponse(
+                ok=False,
+                dry_run=dry_run,
+                message=humanize_playwright_error(exc),
+            )
+        finally:
+            self._browser_lock.release()
 
     # ------------------------------------------------------------------ misc actions
 
