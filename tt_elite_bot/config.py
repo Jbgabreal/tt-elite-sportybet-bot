@@ -43,11 +43,12 @@ class Settings(BaseSettings):
     prefer_two_folds: bool = True
     max_acca_legs: int = 3
 
-    # Real recent H2H separation: ~65%+ across at least 4–5 meetings.
+    # Real recent H2H separation required for clean_legs / accas:
+    # ≥65% win rate across at least 4 meetings. Below that → watch_list only.
     h2h_min_meetings: int = 4
     h2h_strong_win_rate: float = 0.65
-    # Near coin-flips (< this gap from 0.50) stay eligible but are watch-listed
-    # and should not be used to stretch a 2-fold into a 3-fold.
+    # Near coin-flips (< this gap from 0.50) are classified for messaging;
+    # any verified H2H below h2h_strong_win_rate is excluded from clean_legs.
     h2h_coin_flip_band: float = 0.10
 
     # Same-day form is a veto (0–3 sweeps / collapses), not a chase signal.

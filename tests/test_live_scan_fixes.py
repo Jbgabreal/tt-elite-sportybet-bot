@@ -345,14 +345,19 @@ class TestPostH2HSideSelection:
         # Both sides of Pyrek/Mucha were verified (not pre-dropped).
         pyrek_calls = [c for c in calls if "Pyrek" in c[0] or "Pyrek" in c[1]]
         assert len(pyrek_calls) >= 2
-        # After H2H, Mucha (90%) must win the side selection over Pyrek (10%).
-        clean_ids = {leg.match_id for leg in result.clean_legs}
+        # After H2H, Mucha (90%) is clean; Pyrek (10%) fails the ≥65% gate
+        # and is watch-listed (never clean / never an "after H2H" discard of a
+        # clean peer — weak H2H never enters clean_legs).
         assert any("Mucha" in leg.selection for leg in result.clean_legs)
         assert not any(
             leg.selection == "Pyrek, Dawid" and leg.match.game_id == "100"
             for leg in result.clean_legs
         )
-        assert any("after H2H" in r for _, r in result.rejected)
+        assert any(
+            w.match.selection == "Pyrek, Dawid"
+            and ("Coin-flip" in w.reason or "weak H2H" in w.reason)
+            for w in result.watch_list
+        )
         # Never both sides in clean legs
         assert sum(1 for leg in result.clean_legs if leg.match.game_id == "100") == 1
 
@@ -674,6 +679,14 @@ class TestSide2EvaluationBugA:
             leg.selection == "Pyrek, Dawid" and leg.match.game_id == "100"
             for leg in result.clean_legs
         )
+        # Fira/Sikon 7–7 coin-flip must stay on watch_list, never clean_legs / accas
+        assert not any("Fira" in leg.selection for leg in result.clean_legs)
+        assert not any("Sikon" in leg.selection for leg in result.clean_legs)
+        assert any(
+            "Fira" in w.match.selection or "Sikon" in w.match.selection
+            for w in result.watch_list
+        )
+        assert result.tickets == []
         # Side 2 still visible in rejected when skipped after H2H on other fixture
         # or Pyrek remains listed — never silently drop Side 2 of game 100 from rejected
         pyrek_rej = [

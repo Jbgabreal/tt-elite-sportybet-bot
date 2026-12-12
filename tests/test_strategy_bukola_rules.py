@@ -93,7 +93,7 @@ class TestPreferTwoFolds:
 
 
 class TestH2HSeparationWeighting:
-    def test_strong_h2h_marked_and_coin_flip_watchlisted(
+    def test_strong_h2h_marked_and_coin_flip_watchlisted_only(
         self, tmp_settings: Settings
     ) -> None:
         strong = _strong_report("A1", "B1", "A1", wins=5, losses=1)  # 83%
@@ -108,9 +108,24 @@ class TestH2HSeparationWeighting:
         )
         assert not rejected
         by_id = {leg.match_id: leg for leg in clean}
+        assert list(by_id) == ["m1"]
         assert by_id["m1"].h2h_strong is True
-        assert by_id["m2"].h2h_coin_flip is True
+        assert "m2" not in by_id
         assert any("Coin-flip" in w.reason for w in watch)
+        assert any(w.match.match_id == "m2" for w in watch)
+
+    def test_insufficient_h2h_sample_watchlisted_not_clean(
+        self, tmp_settings: Settings
+    ) -> None:
+        thin = _strong_report("A1", "B1", "A1", wins=2, losses=1)  # 3 meetings
+        client = FakeH2H({("A1", "B1"): thin})
+        cands = [make_match("A1", "B1", "A1", 1.70, mid="m1")]
+        clean, rejected, watch = verify_legs_h2h(
+            cands, client, None, settings=tmp_settings  # type: ignore[arg-type]
+        )
+        assert clean == []
+        assert not rejected
+        assert any("Insufficient H2H sample" in w.reason for w in watch)
 
     def test_lopsided_h2h_vs_cold_form_on_watchlist(
         self, tmp_settings: Settings, ledger: Ledger
@@ -176,3 +191,117 @@ class TestNoSameDayStreakChase:
         result = evaluate_window(legs_src, tmp_settings, ledger=ledger)
         assert all(t.match_id != "m1" for t in result.clean_legs)
         assert any("swept 0-3" in r for _, r in result.rejected)
+
+
+class TestStrictCleanH2HGateLiveScanRegression:
+    """Live scan 2820859: Fira 51% coin-flip must never pad Panczyk into an acca."""
+
+    def test_fira_coin_flip_excluded_even_when_product_would_clear_3(
+        self, tmp_settings: Settings
+    ) -> None:
+        # Panczyk @ 1.52 — 6W-1L (86%) over 7 meetings → CLEAN
+        panczyk = _strong_report(
+            "Mucha, Grzegorz",
+            "Panczyk, Adrian",
+            "Panczyk, Adrian",
+            wins=6,
+            losses=1,
+        )
+        # Fira @ 1.86 — 91W-88L (51%) over 179 → WATCH only (not clean)
+        fira = _strong_report(
+            "Fira, Damian",
+            "Wiza, Roman",
+            "Fira, Damian",
+            wins=91,
+            losses=88,
+        )
+        client = FakeH2H(
+            {
+                ("Mucha, Grzegorz", "Panczyk, Adrian"): panczyk,
+                ("Fira, Damian", "Wiza, Roman"): fira,
+            }
+        )
+        legs = [
+            make_match(
+                "Mucha, Grzegorz",
+                "Panczyk, Adrian",
+                "Panczyk, Adrian",
+                1.52,
+                mid="panczyk",
+            ),
+            make_match(
+                "Fira, Damian",
+                "Wiza, Roman",
+                "Fira, Damian",
+                1.86,
+                mid="fira",
+            ),
+        ]
+        result = evaluate_window(
+            legs, tmp_settings, h2h_client=client  # type: ignore[arg-type]
+        )
+        assert len(result.clean_legs) == 1
+        assert result.clean_legs[0].selection == "Panczyk, Adrian"
+        assert result.clean_legs[0].h2h_strong is True
+        assert result.tickets == []
+        assert result.status == "PASS"
+        assert "Fewer than 2 clean legs" in result.reason
+        assert any(
+            w.match.selection == "Fira, Damian" and "Coin-flip" in w.reason
+            for w in result.watch_list
+        )
+        assert all(leg.selection != "Fira, Damian" for leg in result.clean_legs)
+
+    def test_fira_at_205_still_cannot_build_acca(
+        self, tmp_settings: Settings
+    ) -> None:
+        """1.52 × 2.05 = 3.12 ≥ 3.00 — still PASS if Fira is a 51% coin flip."""
+        panczyk = _strong_report(
+            "Mucha, Grzegorz",
+            "Panczyk, Adrian",
+            "Panczyk, Adrian",
+            wins=6,
+            losses=1,
+        )
+        fira = _strong_report(
+            "Fira, Damian",
+            "Wiza, Roman",
+            "Fira, Damian",
+            wins=91,
+            losses=88,
+        )
+        client = FakeH2H(
+            {
+                ("Mucha, Grzegorz", "Panczyk, Adrian"): panczyk,
+                ("Fira, Damian", "Wiza, Roman"): fira,
+            }
+        )
+        legs = [
+            make_match(
+                "Mucha, Grzegorz",
+                "Panczyk, Adrian",
+                "Panczyk, Adrian",
+                1.52,
+                mid="panczyk",
+            ),
+            make_match(
+                "Fira, Damian",
+                "Wiza, Roman",
+                "Fira, Damian",
+                2.05,
+                mid="fira",
+            ),
+        ]
+        result = evaluate_window(
+            legs, tmp_settings, h2h_client=client  # type: ignore[arg-type]
+        )
+        assert result.status == "PASS"
+        assert "Fewer than 2 clean legs" in result.reason
+        assert result.tickets == []
+        assert len(result.clean_legs) == 1
+        assert result.clean_legs[0].selection == "Panczyk, Adrian"
+        assert all(
+            "Fira" not in leg.selection
+            for ticket in result.tickets
+            for leg in ticket.legs
+        )

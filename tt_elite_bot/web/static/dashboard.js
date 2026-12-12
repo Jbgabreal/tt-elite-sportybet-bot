@@ -89,6 +89,35 @@
     });
   }
 
+  function h2hSummary(leg) {
+    const meetings = Number(leg.h2h_meetings || 0);
+    if (leg.h2h_win_rate !== null && leg.h2h_win_rate !== undefined && meetings > 0) {
+      const pct = Math.round(Number(leg.h2h_win_rate) * 100);
+      return `${pct}% over ${meetings}`;
+    }
+    return leg.h2h_note || "H2H n/a";
+  }
+
+  function renderCleanLegs(legs) {
+    const root = $("clean-legs");
+    if (!root) return;
+    if (!legs || !legs.length) {
+      root.innerHTML = `<div class="empty">No clean legs this window.</div>`;
+      return;
+    }
+    const countLabel = legs.length === 1 ? "1 clean leg" : `${legs.length} clean legs`;
+    root.innerHTML = `
+      <div class="hint" style="margin-bottom:0.5rem">${escapeHtml(countLabel)}</div>
+      ${legs.map((leg) => `
+        <div class="watch-card">
+          <strong>${escapeHtml(leg.selection)}</strong>
+          <div class="meta">${escapeHtml(leg.player_a)} vs ${escapeHtml(leg.player_b)} @ ${Number(leg.odds).toFixed(2)}</div>
+          <div class="hint">${escapeHtml(h2hSummary(leg))}${leg.form_note ? " · " + escapeHtml(leg.form_note) : ""}</div>
+        </div>
+      `).join("")}
+    `;
+  }
+
   function renderWatch(items) {
     const root = $("watch-list");
     if (!items || !items.length) {
@@ -262,6 +291,7 @@
 
   async function refreshScanResult() {
     const result = await api("/api/scan/result");
+    renderCleanLegs(result.clean_legs || []);
     renderAccas(result.accas || []);
     renderWatch(result.watch_list || []);
     if (result.status === "PASS") {
