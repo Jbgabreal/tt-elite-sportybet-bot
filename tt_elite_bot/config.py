@@ -54,6 +54,22 @@ class Settings(BaseSettings):
     # any verified H2H below h2h_strong_win_rate is excluded from clean_legs.
     h2h_coin_flip_band: float = 0.10
 
+    # All-time H2H floor: a ≥65% last-10 run alone must not clean-qualify a
+    # career coin-flip / negative rivalry once the sample is large enough.
+    all_time_h2h_min_meetings: int = 20
+    min_all_time_h2h_win_rate: float = 0.52
+
+    # Recent set-dominance / 3-2 decider guard (when real set scorelines exist).
+    # Reject if ≥50% of scored recent wins were 3-2 deciders (sample ≥3 wins),
+    # or if recent set win rate is below the floor when set totals are known.
+    max_recent_decider_win_share: float = 0.5
+    min_recent_decider_wins_sample: int = 3
+    min_recent_h2h_set_win_rate: float = 0.58
+
+    # Stale recent-run guard: old last meeting + soft all-time WR → reject.
+    max_stale_h2h_days: int = 21
+    stale_h2h_min_all_time_win_rate: float = 0.55
+
     # Same-day form is a veto (0–3 sweeps / collapses), not a chase signal.
     chase_same_day_streaks: bool = False
 

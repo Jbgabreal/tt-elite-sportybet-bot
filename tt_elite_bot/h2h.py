@@ -82,6 +82,8 @@ class H2HReport:
     # True when ``matches`` / strategy scoring use the recent window rather
     # than synthetic all-time totals (requires per-match history).
     uses_recent: bool = False
+    # Days since the newest dated H2H meeting (None when dates unavailable).
+    last_h2h_days_ago: Optional[int] = None
 
     @property
     def match_count(self) -> int:
@@ -253,6 +255,125 @@ def fixture_cache_key(player_a: str, player_b: str) -> str:
     return f"{left}__{right}"
 
 
+_SET_SCORE_RE = re.compile(r"(\d)\s*[-:–—]\s*(\d)")
+
+
+def parse_set_score(score: str) -> Optional[tuple[int, int]]:
+    """Parse a set scoreline like ``3-1`` / ``2 – 3`` into ``(left, right)``."""
+    if not score:
+        return None
+    cleaned = str(score).replace("–", "-").replace("—", "-")
+    cleaned = re.sub(r"\s+", "", cleaned)
+    m = _SET_SCORE_RE.search(cleaned)
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
+def is_decider_set_score(score: str) -> bool:
+    """True when the match went to a 3–2 (BO5) deciding set, either orientation."""
+    parsed = parse_set_score(score)
+    if parsed is None:
+        return False
+    return set(parsed) == {3, 2}
+
+
+def parse_h2h_match_date(raw: Optional[str]) -> Optional[date]:
+    """Parse pongdata-style meeting dates (``Nov 21, 2026``) and ISO dates."""
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    for fmt in ("%b %d, %Y", "%B %d, %Y", "%Y-%m-%d", "%d %b %Y"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def compute_last_h2h_days_ago(
+    matches: Sequence[H2HMatch],
+    *,
+    today: Optional[date] = None,
+) -> Optional[int]:
+    """Days since the newest dated meeting in ``matches`` (None if undated)."""
+    as_of = today or date.today()
+    dates = [
+        parsed
+        for m in matches
+        if (parsed := parse_h2h_match_date(m.date)) is not None
+    ]
+    if not dates:
+        return None
+    newest = max(dates)
+    return max(0, (as_of - newest).days)
+
+
+def sets_for_selection(
+    match: H2HMatch, selection: str
+) -> Optional[tuple[int, int]]:
+    """
+    Return ``(sets_won, sets_lost)`` for ``selection`` when a usable score exists.
+
+    Winner is assumed to hold ``max(left, right)`` sets (BO5/BO7), so page
+    orientation ``2-3`` still resolves correctly from winner/loser labels.
+    """
+    parsed = parse_set_score(match.score)
+    if parsed is None:
+        return None
+    left, right = parsed
+    won_sets, lost_sets = max(left, right), min(left, right)
+    if selection_in_name(selection, match.winner) or names_match(
+        selection, match.winner
+    ):
+        return won_sets, lost_sets
+    if selection_in_name(selection, match.loser) or names_match(
+        selection, match.loser
+    ):
+        return lost_sets, won_sets
+    return None
+
+
+def recent_set_dominance(
+    matches: Sequence[H2HMatch],
+    selection: str,
+) -> tuple[Optional[float], int, int, Optional[float], int, int]:
+    """
+    Summarize recent set margins for ``selection``.
+
+    Returns:
+        set_win_rate, sets_won, sets_lost,
+        decider_win_share, decider_wins, scored_wins
+    """
+    sets_won = sets_lost = 0
+    scored_meetings = 0
+    scored_wins = 0
+    decider_wins = 0
+    for m in matches:
+        pair = sets_for_selection(m, selection)
+        if pair is None:
+            continue
+        sw, sl = pair
+        sets_won += sw
+        sets_lost += sl
+        scored_meetings += 1
+        if selection_in_name(selection, m.winner) or names_match(
+            selection, m.winner
+        ):
+            scored_wins += 1
+            if is_decider_set_score(m.score):
+                decider_wins += 1
+    set_wr = (
+        sets_won / (sets_won + sets_lost)
+        if (sets_won + sets_lost) > 0
+        else None
+    )
+    decider_share = (decider_wins / scored_wins) if scored_wins > 0 else None
+    return set_wr, sets_won, sets_lost, decider_share, decider_wins, scored_wins
+
+
 def build_ogtt_url(base: str, player_a: str, player_b: str) -> str:
     a = surname_first_slug(player_a)
     b = surname_first_slug(player_b)
@@ -313,10 +434,11 @@ def report_from_win_counts(
         keep_b = hard_cap - keep_a
         synth_wins_a, synth_wins_b = keep_a, keep_b
     matches: list[H2HMatch] = []
+    # Empty score = aggregate-only / synthetic rows (set-dominance checks skip).
     for _ in range(synth_wins_a):
-        matches.append(H2HMatch(winner=player_a, loser=player_b, score="3-1"))
+        matches.append(H2HMatch(winner=player_a, loser=player_b, score=""))
     for _ in range(synth_wins_b):
-        matches.append(H2HMatch(winner=player_b, loser=player_a, score="3-1"))
+        matches.append(H2HMatch(winner=player_b, loser=player_a, score=""))
     rate = (wins_a / meetings) if meetings else 0.0
     reason = (
         f"{source}: {wins_a}-{wins_b} ({rate:.0%} over {meetings} meetings)"
@@ -341,6 +463,7 @@ def report_from_win_counts(
         recent_wins_b=0,
         recent_window=max(1, int(recent_window)),
         uses_recent=False,
+        last_h2h_days_ago=None,
     )
 
 
@@ -423,6 +546,7 @@ def report_from_recent_and_all_time(
         recent_wins_b=recent_wins_b,
         recent_window=window,
         uses_recent=True,
+        last_h2h_days_ago=compute_last_h2h_days_ago(primary),
     )
 
 
@@ -1014,6 +1138,7 @@ def _copy_h2h_report(
         recent_wins_b=recent_b,
         recent_window=cached.recent_window,
         uses_recent=cached.uses_recent,
+        last_h2h_days_ago=cached.last_h2h_days_ago,
     )
 
 
@@ -1662,6 +1787,9 @@ class H2HClient:
             return report
 
         # Preserve all-time / recent aggregates from the chosen source when present.
+        last_days = chosen.last_h2h_days_ago
+        if last_days is None:
+            last_days = compute_last_h2h_days_ago(matches)
         report = H2HReport(
             player_a=player_a,
             player_b=player_b,
@@ -1679,6 +1807,7 @@ class H2HClient:
             recent_wins_b=chosen.recent_wins_b,
             recent_window=chosen.recent_window or self.recent_window,
             uses_recent=chosen.uses_recent,
+            last_h2h_days_ago=last_days,
         )
         if report.wins_a == 0 and report.wins_b == 0 and matches:
             report.wins_a = sum(

@@ -38,6 +38,14 @@ class StrategySettingsOut(BaseModel):
     max_acca_legs: int = 3
     h2h_min_meetings: int = 4
     h2h_strong_win_rate: float = 0.65
+    h2h_recent_window: int = 10
+    all_time_h2h_min_meetings: int = 20
+    min_all_time_h2h_win_rate: float = 0.52
+    max_recent_decider_win_share: float = 0.5
+    min_recent_decider_wins_sample: int = 3
+    min_recent_h2h_set_win_rate: float = 0.58
+    max_stale_h2h_days: int = 21
+    stale_h2h_min_all_time_win_rate: float = 0.55
     chase_same_day_streaks: bool = False
     max_consecutive_losses: int = 5
 

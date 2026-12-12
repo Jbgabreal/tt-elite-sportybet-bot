@@ -354,69 +354,7 @@ class TestStrictCleanH2HGateLiveScanRegression:
 
 
 class TestRecentH2HWindowOverAllTime:
-    """Dec 12 live false negative: Wiza 7–3 last 10 must beat 88–91 all-time."""
-
-    def test_wiza_recent_7_3_is_clean_despite_all_time_coin_flip(
-        self, tmp_settings: Settings
-    ) -> None:
-        # All-time Fira 91–88 / 179 (~51%); recent Wiza 7–3 / 10 (70%).
-        report = _recent_vs_all_time_report(
-            "Fira, Damian",
-            "Wiza, Roman",
-            recent_wins_a=3,
-            recent_wins_b=7,
-            all_wins_a=91,
-            all_wins_b=88,
-        )
-        peer = _strong_report(
-            "Mucha, Grzegorz",
-            "Panczyk, Adrian",
-            "Panczyk, Adrian",
-            wins=6,
-            losses=1,
-        )
-        client = FakeH2H(
-            {
-                ("Fira, Damian", "Wiza, Roman"): report,
-                ("Mucha, Grzegorz", "Panczyk, Adrian"): peer,
-            }
-        )
-        legs = [
-            make_match(
-                "Fira, Damian",
-                "Wiza, Roman",
-                "Wiza, Roman",
-                1.75,
-                mid="wiza",
-            ),
-            make_match(
-                "Mucha, Grzegorz",
-                "Panczyk, Adrian",
-                "Panczyk, Adrian",
-                1.80,
-                mid="panczyk",
-            ),
-        ]
-        result = evaluate_window(
-            legs, tmp_settings, h2h_client=client  # type: ignore[arg-type]
-        )
-        by_sel = {leg.selection: leg for leg in result.clean_legs}
-        assert "Wiza, Roman" in by_sel
-        wiza = by_sel["Wiza, Roman"]
-        assert wiza.h2h_strong is True
-        assert wiza.h2h_win_rate == pytest.approx(0.70)
-        assert wiza.h2h_meetings == 10
-        assert "Strong recent H2H" in wiza.reason
-        assert "7W-3L" in wiza.reason
-        assert "70%" in wiza.reason
-        assert "all-time 88W-91L / 179" in wiza.reason
-        # 1.75 × 1.80 = 3.15 → QUALIFY with Wiza as a CLEAN recent-H2H leg
-        assert result.status == "QUALIFY"
-        assert any(
-            "Wiza, Roman" in leg.selection
-            for ticket in result.tickets
-            for leg in ticket.legs
-        )
+    """Recent window still drives separation notes; all-time floor demotes rivals."""
 
     def test_fira_recent_3_7_stays_watch_despite_all_time_lead(
         self, tmp_settings: Settings
@@ -469,3 +407,258 @@ class TestRecentH2HWindowOverAllTime:
         )
         assert note == "Strong H2H separation (6W-1L, 86% across 7)"
         assert "all-time" not in note
+
+
+def _panczyk_mucha_report() -> H2HReport:
+    """Dec 12 live: Panczyk 6–1 all-time / recent, one 3-2 among wins — still clean."""
+    a, b = "Mucha, Grzegorz", "Panczyk, Adrian"
+    recent = [
+        H2HMatch(winner=b, loser=a, score="1-3", date="Dec 12, 2026"),
+        H2HMatch(winner=b, loser=a, score="0-3", date="Dec 6, 2026"),
+        H2HMatch(winner=b, loser=a, score="2-3", date="Dec 6, 2026"),
+        H2HMatch(winner=b, loser=a, score="1-3", date="Nov 23, 2026"),
+        H2HMatch(winner=b, loser=a, score="0-3", date="Nov 23, 2026"),
+        H2HMatch(winner=a, loser=b, score="3-2", date="Oct 5, 2024"),
+        H2HMatch(winner=b, loser=a, score="1-3", date="Oct 5, 2024"),
+    ]
+    return H2HReport(
+        player_a=a,
+        player_b=b,
+        source="pongdata",
+        matches=recent,
+        verified=True,
+        auto_pass=False,
+        reason="verified recent",
+        meetings=7,
+        wins_a=1,
+        wins_b=6,
+        recent_meetings=7,
+        recent_wins_a=1,
+        recent_wins_b=6,
+        recent_window=10,
+        uses_recent=True,
+        last_h2h_days_ago=0,
+    )
+
+
+def _wiza_fira_report() -> H2HReport:
+    """Dec 12 live false positive: Wiza 7–3 last 10 but 88–91 all-time."""
+    report = _recent_vs_all_time_report(
+        "Fira, Damian",
+        "Wiza, Roman",
+        recent_wins_a=3,
+        recent_wins_b=7,
+        all_wins_a=91,
+        all_wins_b=88,
+    )
+    report.last_h2h_days_ago = 21
+    return report
+
+
+def _sikon_sawicki_report() -> H2HReport:
+    """
+    Dec 12 live false positive: Sikon 7–3 last 10, but 15–18 all-time and
+    3 of last 4 wins were 3-2 deciders (thin set margin).
+    """
+    a, b = "Sawicki, Piotr", "Sikon, Mateusz"
+    # Newest-first recent window: 7 Sikon wins / 3 Sawicki wins.
+    # 3 of Sikon's last 4 wins are 3-2; 4/7 scored wins are deciders (≥50%).
+    # Set WR stays ≥58% so the decider-share guard is what fires when the
+    # all-time floor is disabled in tests.
+    recent = [
+        H2HMatch(winner=b, loser=a, score="3-2", date="Nov 28, 2026"),
+        H2HMatch(winner=b, loser=a, score="2-3", date="Nov 20, 2026"),
+        H2HMatch(winner=a, loser=b, score="3-1", date="Nov 15, 2026"),
+        H2HMatch(winner=b, loser=a, score="3-2", date="Nov 10, 2026"),
+        H2HMatch(winner=b, loser=a, score="3-0", date="Nov 5, 2026"),
+        H2HMatch(winner=a, loser=b, score="3-1", date="Oct 30, 2026"),
+        H2HMatch(winner=b, loser=a, score="3-0", date="Oct 25, 2026"),
+        H2HMatch(winner=b, loser=a, score="3-0", date="Oct 20, 2026"),
+        H2HMatch(winner=a, loser=b, score="3-1", date="Oct 15, 2026"),
+        H2HMatch(winner=b, loser=a, score="3-2", date="Oct 10, 2026"),
+    ]
+    return H2HReport(
+        player_a=a,
+        player_b=b,
+        source="pongdata",
+        matches=recent,
+        verified=True,
+        auto_pass=False,
+        reason="verified recent",
+        meetings=33,
+        wins_a=18,
+        wins_b=15,
+        recent_meetings=10,
+        recent_wins_a=3,
+        recent_wins_b=7,
+        recent_window=10,
+        uses_recent=True,
+        last_h2h_days_ago=14,
+    )
+
+
+class TestCleanLegH2HQualityGuards:
+    """Dec 12 live: all-time floor + set-dominance / 3-2 decider guards."""
+
+    def test_panczyk_mucha_still_qualifies_as_clean_leg(
+        self, tmp_settings: Settings
+    ) -> None:
+        report = _panczyk_mucha_report()
+        peer = _strong_report("A1", "B1", "A1", wins=5, losses=1)
+        client = FakeH2H(
+            {
+                ("Mucha, Grzegorz", "Panczyk, Adrian"): report,
+                ("A1", "B1"): peer,
+            }
+        )
+        legs = [
+            make_match(
+                "Mucha, Grzegorz",
+                "Panczyk, Adrian",
+                "Panczyk, Adrian",
+                1.54,
+                mid="panczyk",
+            ),
+            # 1.54 × 1.95 = 3.003 → clears min acca 3.00
+            make_match("A1", "B1", "A1", 1.95, mid="peer"),
+        ]
+        result = evaluate_window(
+            legs, tmp_settings, h2h_client=client  # type: ignore[arg-type]
+        )
+        by_sel = {leg.selection: leg for leg in result.clean_legs}
+        assert "Panczyk, Adrian" in by_sel
+        panczyk = by_sel["Panczyk, Adrian"]
+        assert panczyk.h2h_strong is True
+        assert panczyk.h2h_win_rate == pytest.approx(6 / 7)
+        assert panczyk.h2h_meetings == 7
+        assert not any(
+            "Panczyk" in m.selection for m, _ in result.rejected
+        )
+        assert result.status == "QUALIFY"
+        assert any(
+            "Panczyk, Adrian" in leg.selection
+            for ticket in result.tickets
+            for leg in ticket.legs
+        )
+
+    def test_wiza_rejected_for_all_time_h2h_floor(
+        self, tmp_settings: Settings
+    ) -> None:
+        report = _wiza_fira_report()
+        client = FakeH2H({("Fira, Damian", "Wiza, Roman"): report})
+        cands = [
+            make_match(
+                "Fira, Damian",
+                "Wiza, Roman",
+                "Wiza, Roman",
+                1.72,
+                mid="wiza",
+            )
+        ]
+        clean, rejected, watch = verify_legs_h2h(
+            cands, client, None, settings=tmp_settings  # type: ignore[arg-type]
+        )
+        assert clean == []
+        assert not any(w.match.selection == "Wiza, Roman" for w in watch)
+        assert len(rejected) == 1
+        match, reason = rejected[0]
+        assert match.selection == "Wiza, Roman"
+        assert "all-time H2H below floor" in reason
+        assert "88-91" in reason
+        assert "49%" in reason
+
+    def test_sikon_rejected_for_all_time_floor_and_deciders(
+        self, tmp_settings: Settings
+    ) -> None:
+        report = _sikon_sawicki_report()
+        client = FakeH2H({("Sawicki, Piotr", "Sikon, Mateusz"): report})
+        cands = [
+            make_match(
+                "Sawicki, Piotr",
+                "Sikon, Mateusz",
+                "Sikon, Mateusz",
+                2.00,
+                mid="sikon",
+            )
+        ]
+        clean, rejected, watch = verify_legs_h2h(
+            cands, client, None, settings=tmp_settings  # type: ignore[arg-type]
+        )
+        assert clean == []
+        assert not watch
+        assert len(rejected) == 1
+        _, reason = rejected[0]
+        # All-time floor fires first (15-18 / 33 = 45%).
+        assert "all-time H2H below floor" in reason
+        assert "15-18" in reason
+        assert "45%" in reason
+
+        # With the all-time floor disabled, the 3-2 decider / set guard still rejects.
+        relaxed = tmp_settings.model_copy(
+            update={"all_time_h2h_min_meetings": 1000}
+        )
+        clean2, rejected2, _ = verify_legs_h2h(
+            cands, client, None, settings=relaxed  # type: ignore[arg-type]
+        )
+        assert clean2 == []
+        assert len(rejected2) == 1
+        set_reason = rejected2[0][1]
+        assert "thin H2H set margin" in set_reason
+        assert "3-2 deciders" in set_reason
+
+    def test_absent_set_scorelines_skip_set_dominance_guard(
+        self, tmp_settings: Settings
+    ) -> None:
+        # Strong recent 7-3 with healthy all-time (60%), but no usable scores.
+        report = _recent_vs_all_time_report(
+            "Alpha, A",
+            "Beta, B",
+            recent_wins_a=7,
+            recent_wins_b=3,
+            all_wins_a=30,
+            all_wins_b=20,
+        )
+        for m in report.matches:
+            m.score = ""
+        report.last_h2h_days_ago = 5
+        client = FakeH2H({("Alpha, A", "Beta, B"): report})
+        cands = [
+            make_match("Alpha, A", "Beta, B", "Alpha, A", 1.70, mid="alpha")
+        ]
+        clean, rejected, watch = verify_legs_h2h(
+            cands, client, None, settings=tmp_settings  # type: ignore[arg-type]
+        )
+        assert rejected == []
+        assert watch == []
+        assert len(clean) == 1
+        assert clean[0].selection == "Alpha, A"
+        assert clean[0].h2h_strong is True
+
+    def test_stale_recent_run_rejected_when_all_time_soft(
+        self, tmp_settings: Settings
+    ) -> None:
+        report = _recent_vs_all_time_report(
+            "Alpha, A",
+            "Beta, B",
+            recent_wins_a=7,
+            recent_wins_b=3,
+            all_wins_a=28,
+            all_wins_b=22,  # 56% all-time would pass; use soft 53%
+        )
+        # Force soft all-time under the stale ceiling (0.55) but above the
+        # hard all-time floor (0.52) so only the stale guard fires.
+        report.wins_a, report.wins_b, report.meetings = 27, 23, 50  # 54%
+        report.last_h2h_days_ago = 30
+        for m in report.matches:
+            m.score = ""
+        client = FakeH2H({("Alpha, A", "Beta, B"): report})
+        cands = [
+            make_match("Alpha, A", "Beta, B", "Alpha, A", 1.70, mid="alpha")
+        ]
+        clean, rejected, _ = verify_legs_h2h(
+            cands, client, None, settings=tmp_settings  # type: ignore[arg-type]
+        )
+        assert clean == []
+        assert len(rejected) == 1
+        assert "stale recent H2H run" in rejected[0][1]
+        assert "30d ago" in rejected[0][1]

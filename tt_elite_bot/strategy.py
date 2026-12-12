@@ -4,8 +4,11 @@ Bukola 2026-12-12 strategy notes (tightened):
 - Do not chase 1–2 match same-day streaks; same-day form is primarily a veto
   against players swept 0–3 or collapsing today.
 - CLEAN legs require verified **recent** H2H with ≥65% win rate across ≥4
-  meetings in the last-10 window (not stale all-time H2H). Coin-flip / weak /
-  sub-threshold H2H never enters clean_legs or accas — watch-list only.
+  meetings in the last-10 window. Coin-flip / weak / sub-threshold H2H never
+  enters clean_legs or accas — watch-list only.
+- Even a ≥65% last-10 run is demoted when all-time H2H is a career coin-flip
+  (≥20 meetings below the all-time floor), recent wins are thin 3–2 deciders,
+  or the recent run is stale vs a soft all-time record.
 - Prefer clean 2-folds (3.00+) over stretching tickets.
 """
 
@@ -20,6 +23,7 @@ from tt_elite_bot.h2h import (
     H2HClient,
     H2HReport,
     names_match,
+    recent_set_dominance,
     selection_in_name,
 )
 from tt_elite_bot.ledger import Ledger
@@ -251,6 +255,90 @@ def is_h2h_coin_flip(
     return abs(win_rate - 0.5) <= coin_flip_band
 
 
+def all_time_h2h_floor_reason(
+    report: H2HReport,
+    selection: str,
+    *,
+    min_meetings: int,
+    min_win_rate: float,
+) -> Optional[str]:
+    """
+    Reject career coin-flip / negative all-time H2H once the sample is large.
+
+    Example: ``all-time H2H below floor (88-91, 49%)``.
+    """
+    wins, losses, meetings = h2h_all_time_record(report, selection)
+    if wins is None or losses is None or meetings < min_meetings:
+        return None
+    total = wins + losses
+    if total <= 0:
+        return None
+    wr = wins / total
+    if wr >= min_win_rate:
+        return None
+    return f"all-time H2H below floor ({wins}-{losses}, {wr:.0%})"
+
+
+def recent_set_dominance_reason(
+    report: H2HReport,
+    selection: str,
+    *,
+    max_decider_win_share: float,
+    min_decider_wins_sample: int,
+    min_set_win_rate: float,
+) -> Optional[str]:
+    """
+    Reject thin 3–2 decider edges / weak set margins when real scorelines exist.
+
+    Gracefully no-ops when set scores are absent (aggregate-only sources).
+    """
+    set_wr, _sw, _sl, decider_share, decider_wins, scored_wins = recent_set_dominance(
+        report.matches, selection
+    )
+    if (
+        scored_wins >= min_decider_wins_sample
+        and decider_share is not None
+        and decider_share >= max_decider_win_share
+    ):
+        return (
+            f"thin H2H set margin ({decider_wins}/{scored_wins} recent wins "
+            f"were 3-2 deciders)"
+        )
+    if set_wr is not None and set_wr < min_set_win_rate:
+        return (
+            f"thin H2H set margin (recent set WR {set_wr:.0%} "
+            f"< {min_set_win_rate:.0%} required)"
+        )
+    return None
+
+
+def stale_recent_h2h_reason(
+    report: H2HReport,
+    selection: str,
+    *,
+    max_stale_days: int,
+    min_all_time_win_rate: float,
+) -> Optional[str]:
+    """
+    Flag a stale recent hot streak when all-time WR is still soft.
+
+    Requires ``last_h2h_days_ago`` from dated PongData meetings.
+    """
+    days = report.last_h2h_days_ago
+    if days is None or days <= max_stale_days:
+        return None
+    wins, losses, meetings = h2h_all_time_record(report, selection)
+    if wins is None or losses is None or meetings <= 0:
+        return None
+    wr = wins / (wins + losses)
+    if wr >= min_all_time_win_rate:
+        return None
+    return (
+        f"stale recent H2H run (last meeting {days}d ago; "
+        f"all-time {wins}-{losses}, {wr:.0%})"
+    )
+
+
 def filter_odds(
     candidates: Sequence[MatchCandidate], settings: Settings
 ) -> tuple[list[MatchCandidate], list[tuple[MatchCandidate, str]]]:
@@ -446,6 +534,9 @@ def verify_legs_h2h(
     CLEAN legs (acca-eligible) require ALL of:
     - Odds already in sweet spot (caller filtered)
     - Verified H2H with ≥ ``h2h_min_meetings`` and win rate ≥ ``h2h_strong_win_rate``
+    - All-time H2H floor (when meetings ≥ ``all_time_h2h_min_meetings``)
+    - Recent set-dominance / 3-2 decider guard when scorelines exist
+    - Not a stale recent run vs soft all-time WR
     - Not vetoed earlier by a same-day 0–3 sweep
 
     Coin-flip / weak / sub-threshold verified H2H is watch-listed only —
@@ -460,6 +551,25 @@ def verify_legs_h2h(
 
     min_meetings = settings.h2h_min_meetings if settings else 4
     strong_rate = settings.h2h_strong_win_rate if settings else 0.65
+    all_time_min_meetings = (
+        settings.all_time_h2h_min_meetings if settings else 20
+    )
+    min_all_time_wr = (
+        settings.min_all_time_h2h_win_rate if settings else 0.52
+    )
+    max_decider_share = (
+        settings.max_recent_decider_win_share if settings else 0.5
+    )
+    min_decider_sample = (
+        settings.min_recent_decider_wins_sample if settings else 3
+    )
+    min_set_wr = (
+        settings.min_recent_h2h_set_win_rate if settings else 0.58
+    )
+    max_stale_days = settings.max_stale_h2h_days if settings else 21
+    stale_min_all_time_wr = (
+        settings.stale_h2h_min_all_time_win_rate if settings else 0.55
+    )
 
     for c in candidates:
         report: Optional[H2HReport] = None
@@ -577,6 +687,39 @@ def verify_legs_h2h(
                     form_note=form_note,
                 )
             )
+            continue
+
+        # Quality gates on top of a strong recent window (Dec 12 live false
+        # positives: Wiza career parity; Sikon thin 3-2 deciders).
+        floor_reason = all_time_h2h_floor_reason(
+            report,
+            c.selection,
+            min_meetings=all_time_min_meetings,
+            min_win_rate=min_all_time_wr,
+        )
+        if floor_reason:
+            rejected.append((c, floor_reason))
+            continue
+
+        set_reason = recent_set_dominance_reason(
+            report,
+            c.selection,
+            max_decider_win_share=max_decider_share,
+            min_decider_wins_sample=min_decider_sample,
+            min_set_win_rate=min_set_wr,
+        )
+        if set_reason:
+            rejected.append((c, set_reason))
+            continue
+
+        stale_reason = stale_recent_h2h_reason(
+            report,
+            c.selection,
+            max_stale_days=max_stale_days,
+            min_all_time_win_rate=stale_min_all_time_wr,
+        )
+        if stale_reason:
+            rejected.append((c, stale_reason))
             continue
 
         watch_reason = ""
