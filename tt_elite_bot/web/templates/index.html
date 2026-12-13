@@ -128,8 +128,13 @@
             reject thin 3-2 set margins · stale &gt;21d soft all-time · default stake 2.5%
           </div>
           <label class="hint"><input type="checkbox" id="prefer-two-folds" checked /> Prefer clean 2-folds over stretched 3-folds</label>
+          <label class="hint"><input type="checkbox" id="skip-open-bets" checked /> Skip legs already in open/unsettled bets</label>
           <label class="hint"><input type="checkbox" id="chase-streaks" /> Chase same-day 1–2 match streaks (off by default)</label>
         </div>
+
+        <h2 style="margin-top:1rem;font-size:1.05rem">Session leg blocklist</h2>
+        <p class="hint" id="auto-place-pause-note"></p>
+        <div id="leg-blocklist" class="watch-list"></div>
 
         <h2 style="margin-top:1rem;font-size:1.05rem">Telegram</h2>
         <p class="hint" id="telegram-status">Status: checking…</p>

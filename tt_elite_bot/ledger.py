@@ -437,6 +437,25 @@ class Ledger:
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (player, session_date)
                 );
+
+                CREATE TABLE IF NOT EXISTS leg_blocklist (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_date TEXT NOT NULL,
+                    match_key TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT,
+                    UNIQUE(session_date, match_key, source)
+                );
+
+                CREATE TABLE IF NOT EXISTS failed_combos (
+                    signature TEXT NOT NULL,
+                    session_date TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (signature, session_date)
+                );
                 """
             )
             self._ensure_column(conn, "scan_history", "clean_json", "TEXT")
@@ -706,6 +725,232 @@ class Ledger:
                 ),
             )
             return True
+
+    def release_duplicate_lock(self, ticket_id: str) -> int:
+        """
+        Release every duplicate_locks row acquired for ``ticket_id``.
+
+        Returns the number of rows deleted. Safe to call when none exist.
+        Never call this after a Place Bet click — a bet may really have gone through.
+        """
+        if not ticket_id:
+            return 0
+        with self._conn() as conn:
+            cur = conn.execute(
+                "DELETE FROM duplicate_locks WHERE ticket_id = ?",
+                (ticket_id,),
+            )
+            return int(cur.rowcount or 0)
+
+    # --- session leg blocklist ---
+
+    def add_leg_block(
+        self,
+        match_key: str,
+        *,
+        reason: str,
+        source: str,
+        expires_at: Optional[str] = None,
+        session_date: Optional[str] = None,
+    ) -> None:
+        """
+        Block a fixture (by match_key) for the rest of the session / until expires_at.
+
+        Sources: ``open_bet``, ``leg_conflict``, ``place_failed_leg``.
+        """
+        session_date = session_date or _today()
+        match_key = (match_key or "").strip()
+        if not match_key:
+            return
+        source = (source or "place_failed_leg").strip() or "place_failed_leg"
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO leg_blocklist(
+                    session_date, match_key, reason, source, created_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_date, match_key, source) DO UPDATE SET
+                    reason = excluded.reason,
+                    expires_at = excluded.expires_at,
+                    created_at = excluded.created_at
+                """,
+                (
+                    session_date,
+                    match_key,
+                    reason or source,
+                    source,
+                    _utc_now(),
+                    expires_at,
+                ),
+            )
+
+    def get_leg_blocks(
+        self,
+        *,
+        session_date: Optional[str] = None,
+        include_expired: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Active (or all) blocklist rows for a session date."""
+        session_date = session_date or _today()
+        now = _utc_now()
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, session_date, match_key, reason, source,
+                       created_at, expires_at
+                FROM leg_blocklist
+                WHERE session_date = ?
+                ORDER BY created_at DESC, id DESC
+                """,
+                (session_date,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            expires = r["expires_at"]
+            if (
+                not include_expired
+                and expires
+                and str(expires) <= now
+            ):
+                continue
+            out.append(
+                {
+                    "id": r["id"],
+                    "session_date": r["session_date"],
+                    "match_key": r["match_key"],
+                    "reason": r["reason"],
+                    "source": r["source"],
+                    "created_at": r["created_at"],
+                    "expires_at": r["expires_at"],
+                }
+            )
+        return out
+
+    def get_blocked_match_keys(
+        self, *, session_date: Optional[str] = None
+    ) -> set[str]:
+        return {row["match_key"] for row in self.get_leg_blocks(session_date=session_date)}
+
+    # --- failed combos (session-scoped; never re-attempt) ---
+
+    def remember_failed_combo(
+        self,
+        signature: str,
+        *,
+        reason: str = "",
+        session_date: Optional[str] = None,
+    ) -> None:
+        signature = (signature or "").strip()
+        if not signature:
+            return
+        session_date = session_date or _today()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO failed_combos(signature, session_date, reason, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(signature, session_date) DO UPDATE SET
+                    reason = excluded.reason
+                """,
+                (signature, session_date, reason or "", _utc_now()),
+            )
+
+    def is_failed_combo(
+        self, signature: str, *, session_date: Optional[str] = None
+    ) -> bool:
+        signature = (signature or "").strip()
+        if not signature:
+            return False
+        session_date = session_date or _today()
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM failed_combos
+                WHERE signature = ? AND session_date = ?
+                """,
+                (signature, session_date),
+            ).fetchone()
+            return row is not None
+
+    def get_failed_combo_signatures(
+        self, *, session_date: Optional[str] = None
+    ) -> set[str]:
+        session_date = session_date or _today()
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT signature FROM failed_combos WHERE session_date = ?
+                """,
+                (session_date,),
+            ).fetchall()
+        return {str(r["signature"]) for r in rows}
+
+    # --- auto-place pause (infra backoff; one alert per session) ---
+
+    def is_auto_place_paused(self, *, session_date: Optional[str] = None) -> bool:
+        session_date = session_date or _today()
+        paused = self.get_meta("auto_place_paused_session") or ""
+        return paused == session_date
+
+    def get_auto_place_pause_reason(self) -> str:
+        return self.get_meta("auto_place_pause_reason") or ""
+
+    def pause_auto_place(
+        self, reason: str, *, session_date: Optional[str] = None
+    ) -> bool:
+        """
+        Pause live auto-placement for the session.
+
+        Returns True if this call newly paused (caller should send one alert),
+        False if already paused for this session (do not re-alert).
+        """
+        session_date = session_date or _today()
+        if self.is_auto_place_paused(session_date=session_date):
+            return False
+        self.set_meta("auto_place_paused_session", session_date)
+        self.set_meta("auto_place_pause_reason", reason or "infrastructure backoff")
+        self.set_meta("auto_place_pause_alerted", "1")
+        return True
+
+    def clear_auto_place_pause(self) -> None:
+        self.set_meta("auto_place_paused_session", "")
+        self.set_meta("auto_place_pause_reason", "")
+        self.set_meta("auto_place_pause_alerted", "")
+        self.set_meta("auto_place_infra_fingerprint", "")
+        self.set_meta("auto_place_infra_count", "0")
+
+    def note_infra_failure(
+        self, fingerprint: str, *, session_date: Optional[str] = None
+    ) -> tuple[int, bool]:
+        """
+        Record a consecutive identical infrastructure failure.
+
+        Returns ``(consecutive_count, newly_paused)``.
+        After 2 consecutive identical fingerprints, pauses auto-placement.
+        """
+        session_date = session_date or _today()
+        prev = self.get_meta("auto_place_infra_fingerprint") or ""
+        try:
+            count = int(self.get_meta("auto_place_infra_count") or "0")
+        except ValueError:
+            count = 0
+        if fingerprint and fingerprint == prev:
+            count += 1
+        else:
+            count = 1
+            self.set_meta("auto_place_infra_fingerprint", fingerprint)
+        self.set_meta("auto_place_infra_count", str(count))
+        newly_paused = False
+        if count >= 2:
+            newly_paused = self.pause_auto_place(
+                f"Two consecutive infrastructure failures: {fingerprint}",
+                session_date=session_date,
+            )
+        return count, newly_paused
+
+    def reset_infra_failure_streak(self) -> None:
+        self.set_meta("auto_place_infra_fingerprint", "")
+        self.set_meta("auto_place_infra_count", "0")
 
     # --- scorelines & session learning ---
 

@@ -147,24 +147,28 @@ class Guardrails:
 
     # --- duplicate lock ---
 
+    def _ticket_lock_keys(
+        self, ticket: AccaTicket
+    ) -> tuple[list[str], list[str], Optional[str]]:
+        match_ids = ticket.match_ids
+        pairs = [
+            (leg.match.player_a, leg.match.player_b) for leg in ticket.legs
+        ]
+        start_times = [leg.match.start_time or "" for leg in ticket.legs]
+        start_key = "|".join(start_times) if any(start_times) else None
+        keys = [
+            self.ledger.make_lock_key(match_ids, start_key),
+            self.ledger.make_lock_key(pairs, start_key),
+        ]
+        return keys, match_ids, start_key
+
     def check_and_lock_ticket(
         self,
         ticket: AccaTicket,
         *,
         ticket_id: Optional[str] = None,
     ) -> GuardDecision:
-        match_ids = ticket.match_ids
-        # Also key by player pairs for resilience if match_id changes
-        pairs = [
-            (leg.match.player_a, leg.match.player_b) for leg in ticket.legs
-        ]
-        start_times = [leg.match.start_time or "" for leg in ticket.legs]
-        start_key = "|".join(start_times) if any(start_times) else None
-
-        keys = [
-            self.ledger.make_lock_key(match_ids, start_key),
-            self.ledger.make_lock_key(pairs, start_key),
-        ]
+        keys, match_ids, start_key = self._ticket_lock_keys(ticket)
         for key in keys:
             if self.ledger.has_duplicate_lock(key):
                 return GuardDecision(
@@ -186,6 +190,16 @@ class Guardrails:
                     reasons=[f"Duplicate-bet lock race: {key}"],
                 )
         return GuardDecision(allowed=True)
+
+    def release_ticket_lock(self, ticket_id: Optional[str]) -> int:
+        """
+        Release duplicate locks for a ticket that was never Place-clicked.
+
+        Safe no-op when ``ticket_id`` is empty or no rows exist.
+        """
+        if not ticket_id:
+            return 0
+        return self.ledger.release_duplicate_lock(ticket_id)
 
     # --- pre-confirm odds-drift abort ---
 
@@ -273,7 +287,15 @@ class Guardrails:
         confirm_live: bool,
         ticket_id: Optional[str] = None,
         require_live: bool = False,
+        acquire_lock: bool = True,
     ) -> GuardDecision:
+        """
+        Combined pre-placement gate.
+
+        When ``acquire_lock`` is False, duplicate-lock checks still run (deny if
+        already locked) but locks are not acquired — acquire just before the
+        Place Bet click via ``check_and_lock_ticket``.
+        """
         reasons: list[str] = []
 
         ks = self.check_kill_switch()
@@ -300,8 +322,21 @@ class Guardrails:
                 stake=stake,
             )
 
-        lock = self.check_and_lock_ticket(ticket, ticket_id=ticket_id)
-        if not lock.allowed:
-            return GuardDecision(allowed=False, reasons=lock.reasons, stake=stake)
+        if acquire_lock:
+            lock = self.check_and_lock_ticket(ticket, ticket_id=ticket_id)
+            if not lock.allowed:
+                return GuardDecision(
+                    allowed=False, reasons=lock.reasons, stake=stake
+                )
+        else:
+            # Soft check: deny if already locked, but do not acquire yet.
+            keys, _match_ids, _start_key = self._ticket_lock_keys(ticket)
+            for key in keys:
+                if self.ledger.has_duplicate_lock(key):
+                    return GuardDecision(
+                        allowed=False,
+                        reasons=[f"Duplicate-bet lock hit: {key}"],
+                        stake=stake,
+                    )
 
         return GuardDecision(allowed=True, reasons=reasons, stake=stake)

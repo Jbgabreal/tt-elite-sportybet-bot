@@ -19,6 +19,7 @@
     "execution-mode",
     "stake-pct",
     "prefer-two-folds",
+    "skip-open-bets",
     "chase-streaks",
     "loss-streak-override",
     "sync-loss-streak",
@@ -278,7 +279,35 @@
     $("live-confirm-box").classList.toggle("on", settings.execution_mode === "live" && !settings.live_confirmed);
     $("stake-pct").value = settings.strategy.stake_pct;
     $("prefer-two-folds").checked = !!settings.strategy.prefer_two_folds;
+    if ($("skip-open-bets")) {
+      $("skip-open-bets").checked = settings.strategy.skip_legs_in_open_bets !== false;
+    }
     $("chase-streaks").checked = !!settings.strategy.chase_same_day_streaks;
+  }
+
+  function renderBlocklist(status) {
+    const root = $("leg-blocklist");
+    const pauseNote = $("auto-place-pause-note");
+    if (pauseNote) {
+      if (status.auto_place_paused) {
+        pauseNote.textContent = `Auto-place paused: ${status.auto_place_pause_reason || "infrastructure backoff"}`;
+      } else {
+        pauseNote.textContent = "";
+      }
+    }
+    if (!root) return;
+    const items = status.leg_blocklist || [];
+    if (!items.length) {
+      root.innerHTML = `<div class="empty">No active blocklist entries this session.</div>`;
+      return;
+    }
+    root.innerHTML = items.map((b) => `
+      <div class="watch-card">
+        <strong>${escapeHtml(b.match_key)}</strong>
+        <div class="meta">${escapeHtml(b.source)} · ${escapeHtml(b.created_at || "")}</div>
+        <div class="hint">${escapeHtml(b.reason || "")}${b.expires_at ? ` · expires ${escapeHtml(b.expires_at)}` : ""}</div>
+      </div>
+    `).join("");
   }
 
   /**
@@ -314,6 +343,7 @@
     if (syncSettings) {
       applySettings(status.settings);
     }
+    renderBlocklist(status);
 
     const scan = status.scan;
     $("scan-badge").textContent = scan.phase || "idle";
@@ -592,6 +622,7 @@
         min_acca_odds: 3.0,
         preferred_acca_odds: 4.0,
         prefer_two_folds: $("prefer-two-folds").checked,
+        skip_legs_in_open_bets: $("skip-open-bets") ? $("skip-open-bets").checked : true,
         max_acca_legs: 3,
         h2h_min_meetings: 4,
         h2h_strong_win_rate: 0.65,

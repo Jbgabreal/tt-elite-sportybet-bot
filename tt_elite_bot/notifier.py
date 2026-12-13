@@ -105,3 +105,26 @@ class TelegramNotifier:
 
     def alert_error(self, title: str, detail: str) -> bool:
         return self.send(f"⚠️ <b>{title}</b>\n{detail}")
+
+    def alert_placement_issue(
+        self,
+        *,
+        reason_code: str,
+        detail: str,
+        legs: Optional[list[str]] = None,
+        next_action: str = "",
+    ) -> bool:
+        """Alert on failed / skipped / paused live auto-placement."""
+        lines = [
+            f"⚠️ <b>TT Elite — placement {reason_code}</b>",
+            detail.strip() or reason_code,
+        ]
+        if legs:
+            lines.append("")
+            lines.append("<b>Legs</b>:")
+            for leg in legs:
+                lines.append(f"• {leg}")
+        if next_action:
+            lines.append("")
+            lines.append(f"<b>Next</b>: {next_action}")
+        return self.send("\n".join(lines))

@@ -127,10 +127,27 @@ class Settings(BaseSettings):
 
     silent_on_pass: bool = True
 
+    # Exclude legs already present in the user's open/unsettled SportyBet bets
+    # when building live auto-place combos (default on).
+    skip_legs_in_open_bets: bool = True
+
+    # Configurable SportyBet Place-decline toast/error patterns (regex fragments).
+    # Comma-separated via env PLACE_DECLINE_PATTERNS; empty uses built-in defaults.
+    place_decline_patterns: str = (
+        "already,duplicate,same selection,unavailable,suspended,"
+        "not available,cannot be combined,conflict"
+    )
+
     # Local dashboard defaults (also persisted via SQLite dashboard_settings).
     web_host: str = "127.0.0.1"
     web_port: int = 8000
     auto_scan_enabled: bool = False
+
+    def decline_patterns_list(self) -> list[str]:
+        raw = (self.place_decline_patterns or "").strip()
+        if not raw:
+            return []
+        return [p.strip() for p in raw.split(",") if p.strip()]
 
     @field_validator("mode", mode="before")
     @classmethod

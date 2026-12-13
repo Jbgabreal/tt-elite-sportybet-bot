@@ -64,6 +64,17 @@ class StrategySettingsOut(BaseModel):
     fade_cold_opp_net_max: int = -2
     same_day_form_fail_closed: bool = True
     max_consecutive_losses: int = 5
+    # Exclude legs already in open/unsettled SportyBet bets when building.
+    skip_legs_in_open_bets: bool = True
+
+
+class LegBlockOut(BaseModel):
+    match_key: str
+    reason: str
+    source: str
+    created_at: str = ""
+    expires_at: Optional[str] = None
+    session_date: str = ""
 
 
 class DashboardSettingsOut(BaseModel):
@@ -188,6 +199,9 @@ class StatusOut(BaseModel):
     auto_scan_next_at: Optional[str] = None
     balance_ngn: Optional[float] = None
     next_stake_ngn: Optional[float] = None
+    leg_blocklist: list[LegBlockOut] = Field(default_factory=list)
+    auto_place_paused: bool = False
+    auto_place_pause_reason: str = ""
 
 
 class HistoryOut(BaseModel):

@@ -239,6 +239,7 @@ class Runner:
             confirm_live=self.confirm_live,
             ticket_id=ticket_id,
             require_live=not dry_run,
+            acquire_lock=False,
         )
         if not decision.allowed or decision.stake is None:
             msg = "; ".join(decision.reasons) or "preflight denied"
@@ -247,6 +248,8 @@ class Runner:
             return RunReport(status="SKIP", messages=messages)
 
         stake = decision.stake.stake_ngn
+        lock_acquired = False
+        place_clicked = False
 
         def _legs_payload(book_legs: list) -> list[dict]:
             payload: list[dict] = []
@@ -307,10 +310,26 @@ class Runner:
                     f"Booked {book.booking_code} stake=₦{stake:.2f} odds={ticket.total_odds:.2f}"
                 )
             else:
-                # Live: still generate booking code first for the alert, then place
+                # Live: booking code first, then lock immediately before Place.
                 book = driver.generate_booking_code(ticket.legs, stake)
                 codes.append(book.booking_code)
                 booking_odds = float(book.total_odds or ticket.total_odds)
+
+                lock = self.guardrails.check_and_lock_ticket(
+                    ticket, ticket_id=ticket_id
+                )
+                if not lock.allowed:
+                    msg = "; ".join(lock.reasons) or "duplicate lock denied"
+                    messages.append(msg)
+                    try:
+                        driver.clear_betslip(require_empty=False)
+                    except Exception:
+                        pass
+                    self.notifier.alert_error("Duplicate lock", msg)
+                    return RunReport(
+                        status="SKIP", messages=messages, booking_codes=codes
+                    )
+                lock_acquired = True
 
                 def _drift(expected_legs, **kwargs):
                     return self.guardrails.check_odds_drift(expected_legs, **kwargs)
@@ -321,9 +340,17 @@ class Runner:
                     drift_checker=_drift,
                     expected_total_odds=ticket.total_odds,
                 )
+                place_clicked = bool(getattr(place, "place_clicked", False))
                 if place.aborted:
                     msg = f"Live place aborted: {place.reason} {place.drift_reasons}"
                     messages.append(msg)
+                    if lock_acquired and not place_clicked:
+                        self.guardrails.release_ticket_lock(ticket_id)
+                        lock_acquired = False
+                    try:
+                        driver.clear_betslip(require_empty=False)
+                    except Exception:
+                        pass
                     self.notifier.alert_error("Odds-drift abort", msg)
                     return RunReport(
                         status="ABORT_DRIFT", messages=messages, booking_codes=codes
@@ -352,10 +379,22 @@ class Runner:
                     f"stake=₦{stake:.2f}"
                 )
         except SessionWallError as exc:
+            if lock_acquired and not place_clicked:
+                self.guardrails.release_ticket_lock(ticket_id)
+            try:
+                driver.clear_betslip(require_empty=False)
+            except Exception:
+                pass
             self.notifier.alert_session_wall(exc.kind, str(exc))
             return RunReport(status="ABORT_SESSION", messages=[str(exc)], booking_codes=codes)
         except Exception as exc:
             logger.exception("Ticket handling failed")
+            if lock_acquired and not place_clicked:
+                self.guardrails.release_ticket_lock(ticket_id)
+            try:
+                driver.clear_betslip(require_empty=False)
+            except Exception:
+                pass
             self.notifier.alert_error("Ticket error", str(exc))
             return RunReport(status="ERROR", messages=[str(exc)], booking_codes=codes)
 

@@ -90,6 +90,11 @@ class FakeDriver:
             self.navigated = True
         return 0
 
+    def read_open_bet_legs(self, *, candidates=None, navigate: bool = True):
+        if navigate:
+            self.navigated = True
+        return []
+
     def fetch_url_text(self, url: str, *, timeout_ms: float = 12_000):
         return None
 
