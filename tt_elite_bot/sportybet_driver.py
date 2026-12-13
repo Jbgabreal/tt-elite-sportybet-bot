@@ -12,7 +12,7 @@ from typing import Any, Optional
 
 from tt_elite_bot.config import Settings
 from tt_elite_bot.selectors import DEFAULT_SELECTORS, SportyBetSelectors
-from tt_elite_bot.strategy import CleanLeg, MatchCandidate
+from tt_elite_bot.strategy import CleanLeg, MatchCandidate, live_odds_rejection_reason
 
 logger = logging.getLogger(__name__)
 
@@ -864,8 +864,10 @@ class SportyBetDriver:
         (0=Home/player_a, 1=Away/player_b) among the same clickable 2-Way
         Winner cells used by ``scrape_upcoming_matches``.
 
-        Live odds ticks (e.g. 1.54 → 1.52) must NOT fail the click —
-        ``game_id`` + ``side_index`` uniquely identify the Winner button.
+        Small live odds ticks that stay inside allowed bands (e.g. 1.54 → 1.52)
+        must NOT fail the click — ``game_id`` + ``side_index`` uniquely identify
+        the Winner button. Ticks into the 1.67–1.79 dead zone, outside
+        1.45–1.66 / 1.80–1.99, or ≥ +0.08 vs the scanned price abort the click.
         """
         self.ensure_on_tt_elite_page()
         side = self._leg_side_index(leg)
@@ -905,9 +907,21 @@ class SportyBetDriver:
                 )
                 continue
 
-            # side_index is authoritative — ignore live odds ticks.
+            # side_index is authoritative for *which* Winner button — but live
+            # price must still clear Bukola bands / drift before we click.
             target_idx = side if 0 <= side < len(outcomes) else 0
             _j, btn, live_odds = outcomes[target_idx]
+            band_reason = live_odds_rejection_reason(
+                float(live_odds),
+                self.settings,
+                scanned_odds=leg.odds,
+            )
+            if band_reason:
+                raise RuntimeError(
+                    f"Live odds re-validation failed for {leg.selection} "
+                    f"@ scanned {leg.odds:.2f} → live {float(live_odds):.2f} "
+                    f"(game_id={leg.match.game_id}): {band_reason}"
+                )
             try:
                 btn.scroll_into_view_if_needed(timeout=2000)
             except Exception:
@@ -938,7 +952,7 @@ class SportyBetDriver:
                 if abs(live_odds - leg.odds) >= 0.02:
                     logger.info(
                         "Clicked side_index=%s for game_id=%s despite odds tick "
-                        "%.2f → %.2f",
+                        "%.2f → %.2f (still inside allowed bands)",
                         side,
                         leg.match.game_id,
                         leg.odds,

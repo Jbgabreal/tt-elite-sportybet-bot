@@ -32,7 +32,7 @@ SPORTYBET_MATCH_LIST_HTML = """
           <span class="m-outcome-odds">1.54</span>
         </button>
         <button class="m-outcome odd" data-side="1">
-          <span class="m-outcome-odds">2.00</span>
+          <span class="m-outcome-odds">1.90</span>
         </button>
         <button class="m-outcome odd locked" disabled data-side="x">
           <span class="m-outcome-odds">0.00</span>
@@ -49,7 +49,7 @@ SPORTYBET_MATCH_LIST_HTML = """
           <span class="m-outcome-odds">1.80</span>
         </button>
         <button class="m-outcome odd" data-side="1">
-          <span class="m-outcome-odds">2.00</span>
+          <span class="m-outcome-odds">1.95</span>
         </button>
       </div>
     </div>
@@ -204,9 +204,7 @@ class TestClickSelectionByGameId:
     def test_click_side_index_1_by_game_id_live_error_leg(
         self, sporty_page, tmp_settings: Settings
     ) -> None:
-        """Live QUALIFY failure case: Panczyk @ 1.54 was side… wait — in the
-        live error Panczyk was the selection at 1.54. Here game 13905 lists
-        Mucha @ 1.54 (home) / Panczyk @ 2.00 (away). Click Away by game_id."""
+        """Click Away by game_id + side_index (fixture away @ 1.90 in upper band)."""
         page, context = sporty_page
         driver = _driver_on_page(tmp_settings, page, context)
         leg = CleanLeg(
@@ -214,7 +212,7 @@ class TestClickSelectionByGameId:
                 "Mucha, Grzegorz",
                 "Panczyk, Adrian",
                 "Panczyk, Adrian",
-                2.00,
+                1.90,
                 mid="id:13905|b",
                 game_id="13905",
                 side_index=1,
@@ -246,6 +244,33 @@ class TestClickSelectionByGameId:
         driver._click_selection(leg)
         assert page.locator(".bs-item").count() == 1
         assert "1.52" in page.locator(".bs-item").first.inner_text()
+
+    def test_dead_zone_tick_1_66_to_1_69_aborts_click(
+        self, sporty_page, tmp_settings: Settings
+    ) -> None:
+        """Kotwica regression: scanned 1.66 drifted to 1.69 in the banned band."""
+        page, context = sporty_page
+        driver = _driver_on_page(tmp_settings, page, context)
+        # Reuse home button on 13905 — tick into the 1.67–1.79 dead zone.
+        _tick_odds_on_page(page, "13905", 0, "1.69")
+        leg = CleanLeg(
+            match=make_match(
+                "Mucha, Grzegorz",
+                "Panczyk, Adrian",
+                "Mucha, Grzegorz",
+                1.66,
+                mid="id:13905|a",
+                game_id="13905",
+                side_index=0,
+            )
+        )
+        with pytest.raises(RuntimeError) as excinfo:
+            driver._click_selection(leg)
+        msg = str(excinfo.value)
+        assert "Live odds re-validation failed" in msg
+        assert "1.69" in msg
+        assert "excluded_odds_band" in msg
+        assert page.locator(".bs-item").count() == 0
 
     def test_rich_diagnostics_when_game_missing(
         self, sporty_page, tmp_settings: Settings
@@ -360,7 +385,7 @@ class TestGenerateBookingCodeFullFlow:
                     "Mucha, Grzegorz",
                     "Panczyk, Adrian",
                     "Panczyk, Adrian",
-                    2.00,
+                    1.90,
                     mid="id:13905|b",
                     game_id="13905",
                     side_index=1,
@@ -386,7 +411,7 @@ class TestRowMatchWhitespace:
                 side_index=1,
             )
         )
-        row_text = "18:30\nID:\n  13905\nMucha, Grzegorz\nPanczyk, Adrian\n1.54\n2.00"
+        row_text = "18:30\nID:\n  13905\nMucha, Grzegorz\nPanczyk, Adrian\n1.54\n1.90"
         assert driver._row_matches_leg(row_text, leg) is True
 
     def test_player_name_fallback(self, tmp_settings: Settings) -> None:

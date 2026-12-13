@@ -60,9 +60,16 @@ class Settings(BaseSettings):
     # Near coin-flips (< this gap from 0.50) are classified for messaging;
     # any verified H2H below h2h_strong_win_rate is excluded from clean_legs.
     h2h_coin_flip_band: float = 0.10
+    # Extended recent floor (last ``h2h_lookback`` meetings): a cherry-picked
+    # last-10 ≥65% run must not clean-qualify when the wider recent sample is
+    # still a coin-flip / losing streak (e.g. Kotwica 7-3 last 10 but 8-7/7-8
+    # over last 15). Applied only when ≥ h2h_lookback dated meetings exist.
+    h2h_extended_min_win_rate: float = 0.55
 
     # All-time H2H floor: a ≥65% last-10 run alone must not clean-qualify a
     # career coin-flip / negative rivalry once the sample is large enough.
+    # Soft 52% is intentional for healthy rivalries, but same-day H2H loss +
+    # extended-window floor catch near-parity cases like Kotwica 22-19.
     all_time_h2h_min_meetings: int = 20
     min_all_time_h2h_win_rate: float = 0.52
 

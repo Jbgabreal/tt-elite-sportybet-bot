@@ -203,7 +203,10 @@ class TestOddsDrift:
             planned_stake=1000,
         )
         assert not result.ok
-        assert any("short price" in r for r in result.reasons)
+        assert any(
+            "short price" in r or "Live odds re-validation" in r or "banned short" in r
+            for r in result.reasons
+        )
 
     def test_abort_on_total_below_3(
         self, tmp_settings: Settings, ledger: Ledger

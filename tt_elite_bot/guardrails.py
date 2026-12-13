@@ -7,7 +7,7 @@ from typing import Optional, Sequence
 
 from tt_elite_bot.config import ExecutionMode, Settings
 from tt_elite_bot.ledger import Ledger
-from tt_elite_bot.strategy import AccaTicket, CleanLeg
+from tt_elite_bot.strategy import AccaTicket, CleanLeg, live_odds_rejection_reason
 
 
 @dataclass
@@ -200,6 +200,9 @@ class Guardrails:
     ) -> DriftCheckResult:
         """
         Abort without placing if:
+        - any leg live odds leave allowed bands (1.45–1.66 / 1.80–1.99)
+          or enter the 1.67–1.79 dead zone / banned short / ≥2.00
+        - any leg drifted ≥ max_negative_drift vs the scanned qualified price
         - any leg odds <= banned_short_odds (1.35)
         - total odds < min_acca_odds (3.00)
         - stake mismatches planned stake
@@ -218,12 +221,33 @@ class Guardrails:
                 f"slip={sorted(slip_ids)}"
             )
 
-        for leg in slip_legs:
-            odds = float(leg.get("odds", 0))
+        expected_by_id = {leg.match_id: leg for leg in expected_legs}
+        expected_by_sel = {
+            (leg.selection or "").strip().lower(): leg for leg in expected_legs
+        }
+
+        for slip in slip_legs:
+            odds = float(slip.get("odds", 0))
+            selection = str(slip.get("selection", ""))
+            match_id = str(slip.get("match_id", ""))
+            expected = expected_by_id.get(match_id) or expected_by_sel.get(
+                selection.strip().lower()
+            )
+            scanned = expected.odds if expected is not None else None
+            band_reason = live_odds_rejection_reason(
+                odds, self.settings, scanned_odds=scanned
+            )
+            if band_reason:
+                reasons.append(
+                    f"Live odds re-validation failed for "
+                    f"{selection or (expected.selection if expected else '?')}: "
+                    f"{band_reason}"
+                )
+                continue
             if odds <= banned:
                 reasons.append(
                     f"Leg drifted to short price <= {banned}: "
-                    f"{leg.get('selection')} @{odds}"
+                    f"{selection} @{odds}"
                 )
 
         if slip_total_odds < min_total:

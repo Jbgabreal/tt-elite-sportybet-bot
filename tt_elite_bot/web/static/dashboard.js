@@ -433,6 +433,7 @@
         h2h_min_meetings: 4,
         h2h_strong_win_rate: 0.65,
         h2h_recent_window: 10,
+        h2h_extended_min_win_rate: 0.55,
         all_time_h2h_min_meetings: 20,
         min_all_time_h2h_win_rate: 0.52,
         max_recent_decider_win_share: 0.5,
