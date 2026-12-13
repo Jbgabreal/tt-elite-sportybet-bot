@@ -151,6 +151,10 @@ class RejectedItem:
 
     Unpacks as ``(match, reason)`` so existing ``for m, r in rejected`` loops
     keep working.
+
+    ``clean_outside_sweet_spot`` is display-only: the leg passed H2H / same-day
+    form / drift gates but remains rejected solely for odds band — never enters
+    ``clean_legs`` or accas.
     """
 
     match: MatchCandidate
@@ -164,6 +168,12 @@ class RejectedItem:
     opp_same_day_net: Optional[int] = None
     opp_same_day_status: str = ""
     fade_cold_opp: bool = False
+    h2h_note: str = ""
+    h2h_win_rate: Optional[float] = None
+    h2h_meetings: int = 0
+    form_note: str = ""
+    non_odds_reason: str = ""
+    clean_outside_sweet_spot: bool = False
 
     def __iter__(self):
         yield self.match
@@ -734,8 +744,14 @@ def as_rejected(
     opp_same_day_net: Optional[int] = None,
     opp_same_day_status: str = "",
     fade_cold_opp: bool = False,
+    h2h_note: str = "",
+    h2h_win_rate: Optional[float] = None,
+    h2h_meetings: int = 0,
+    form_note: str = "",
+    non_odds_reason: str = "",
+    clean_outside_sweet_spot: bool = False,
 ) -> RejectedItem:
-    """Build a RejectedItem (forensic form fields optional)."""
+    """Build a RejectedItem (forensic form / H2H fields optional)."""
     return RejectedItem(
         match=match,
         reason=reason,
@@ -748,7 +764,227 @@ def as_rejected(
         opp_same_day_net=opp_same_day_net,
         opp_same_day_status=opp_same_day_status,
         fade_cold_opp=fade_cold_opp,
+        h2h_note=h2h_note,
+        h2h_win_rate=h2h_win_rate,
+        h2h_meetings=h2h_meetings,
+        form_note=form_note,
+        non_odds_reason=non_odds_reason,
+        clean_outside_sweet_spot=clean_outside_sweet_spot,
     )
+
+
+def is_outside_sweet_spot_reason(reason: str) -> bool:
+    """True when the rejection reason is the odds sweet-spot band veto."""
+    return "outside sweet spot" in (reason or "").lower()
+
+
+def forensic_negative_drift_reason(
+    match: MatchCandidate,
+    settings: Settings,
+    ledger: Optional[Ledger],
+) -> Optional[str]:
+    """
+    Read-only negative-drift check for forensic enrichment.
+
+    Does not call ``observe_prematch_odds`` (avoids polluting earliest prices for
+    non-bettable outside-band sides). Uses an existing earliest row when present.
+    """
+    if ledger is None:
+        return None
+    game_id = (match.game_id or "").strip()
+    if not game_id:
+        return None
+    side_key = (match.selection or "").strip() or f"side:{match.side_index}"
+    earliest = ledger.get_earliest_prematch_odds(game_id=game_id, side_key=side_key)
+    if earliest is None:
+        return None
+    drift = round(float(match.odds) - float(earliest), 4)
+    max_drift = float(settings.max_negative_drift)
+    if drift >= max_drift:
+        return (
+            f"negative_drift {earliest:.2f} -> {match.odds:.2f} "
+            f"(+{drift:.2f} >= {max_drift:.2f})"
+        )
+    return None
+
+
+def _rejected_side_key(match: MatchCandidate) -> tuple[str, str]:
+    return (match_key_for(match), (match.selection or "").strip().lower())
+
+
+def enrich_outside_sweet_spot_rejects(
+    rejected: Sequence[Any],
+    *,
+    settings: Settings,
+    ledger: Optional[Ledger] = None,
+    h2h_client: Optional[H2HClient] = None,
+) -> list[RejectedItem]:
+    """
+    Forensic-only enrichment for outside-sweet-spot rejects.
+
+    Evaluates the same non-odds gates used for CLEAN legs (session sweep, drift,
+    H2H dominance / quality, same-day form) and attaches summaries / a
+    ``clean_outside_sweet_spot`` badge flag. Never promotes legs into
+    ``clean_legs`` or accas. Skips work when ``h2h_client`` is None (tests /
+    H2H disabled) so we do not invent a clean forensic label.
+    """
+    items = [normalize_rejected_item(item) for item in rejected]
+    if h2h_client is None:
+        return items
+
+    outside_idxs = [
+        i for i, item in enumerate(items) if is_outside_sweet_spot_reason(item.reason)
+    ]
+    if not outside_idxs:
+        return items
+
+    outside_matches = [items[i].match for i in outside_idxs]
+    odds_reason_by_side = {
+        _rejected_side_key(items[i].match): items[i].reason for i in outside_idxs
+    }
+    outcome: dict[tuple[str, str], RejectedItem] = {}
+
+    def _odds_reason_for(match: MatchCandidate) -> str:
+        return odds_reason_by_side.get(
+            _rejected_side_key(match), "outside sweet spot"
+        )
+
+    # Session sweep veto (same hard gate as the betting path).
+    if ledger is not None:
+        session_ok, session_rej = apply_session_learning(
+            outside_matches,
+            ledger,
+            chase_same_day_streaks=settings.chase_same_day_streaks,
+        )
+        for match, sess_reason in session_rej:
+            outcome[_rejected_side_key(match)] = as_rejected(
+                match,
+                _odds_reason_for(match),
+                form_note=sess_reason,
+                non_odds_reason=sess_reason,
+                clean_outside_sweet_spot=False,
+            )
+        candidates = list(session_ok)
+    else:
+        candidates = list(outside_matches)
+
+    # Read-only drift check against any earlier observed price.
+    drift_ok: list[MatchCandidate] = []
+    for match in candidates:
+        drift_reason = forensic_negative_drift_reason(match, settings, ledger)
+        if drift_reason:
+            outcome[_rejected_side_key(match)] = as_rejected(
+                match,
+                _odds_reason_for(match),
+                non_odds_reason=drift_reason,
+                clean_outside_sweet_spot=False,
+            )
+            continue
+        drift_ok.append(match)
+
+    # Reuse verify_legs_h2h so forensic gates stay identical to CLEAN evaluation.
+    # Fixture H2H lookups hit the same in-memory cache as the betting path.
+    forensic_clean, forensic_rej, forensic_watch = verify_legs_h2h(
+        drift_ok, h2h_client, ledger, settings=settings
+    )
+
+    for leg in forensic_clean:
+        outcome[_rejected_side_key(leg.match)] = as_rejected(
+            leg.match,
+            _odds_reason_for(leg.match),
+            same_day_wins=leg.same_day_wins,
+            same_day_losses=leg.same_day_losses,
+            same_day_net=leg.same_day_net,
+            same_day_status=leg.same_day_status,
+            opp_same_day_wins=leg.opp_same_day_wins,
+            opp_same_day_losses=leg.opp_same_day_losses,
+            opp_same_day_net=leg.opp_same_day_net,
+            opp_same_day_status=leg.opp_same_day_status,
+            fade_cold_opp=leg.fade_cold_opp,
+            h2h_note=leg.reason,
+            h2h_win_rate=leg.h2h_win_rate,
+            h2h_meetings=leg.h2h_meetings,
+            form_note=leg.form_note,
+            non_odds_reason="",
+            clean_outside_sweet_spot=True,
+        )
+
+    for item in forensic_rej:
+        rej = normalize_rejected_item(item)
+        outcome[_rejected_side_key(rej.match)] = as_rejected(
+            rej.match,
+            _odds_reason_for(rej.match),
+            same_day_wins=rej.same_day_wins,
+            same_day_losses=rej.same_day_losses,
+            same_day_net=rej.same_day_net,
+            same_day_status=rej.same_day_status,
+            opp_same_day_wins=rej.opp_same_day_wins,
+            opp_same_day_losses=rej.opp_same_day_losses,
+            opp_same_day_net=rej.opp_same_day_net,
+            opp_same_day_status=rej.opp_same_day_status,
+            fade_cold_opp=rej.fade_cold_opp,
+            h2h_note=rej.h2h_note or rej.reason,
+            h2h_win_rate=rej.h2h_win_rate,
+            h2h_meetings=rej.h2h_meetings,
+            form_note=rej.form_note,
+            non_odds_reason=rej.reason,
+            clean_outside_sweet_spot=False,
+        )
+
+    for watch in forensic_watch:
+        outcome[_rejected_side_key(watch.match)] = as_rejected(
+            watch.match,
+            _odds_reason_for(watch.match),
+            opp_same_day_wins=watch.opp_same_day_wins,
+            opp_same_day_losses=watch.opp_same_day_losses,
+            opp_same_day_net=watch.opp_same_day_net,
+            fade_cold_opp=watch.fade_cold_opp,
+            h2h_note=watch.reason,
+            h2h_win_rate=watch.h2h_win_rate,
+            h2h_meetings=watch.h2h_meetings,
+            form_note=watch.form_note,
+            non_odds_reason=watch.reason,
+            clean_outside_sweet_spot=False,
+        )
+
+    out: list[RejectedItem] = []
+    for i, item in enumerate(items):
+        if i in outside_idxs:
+            key = _rejected_side_key(item.match)
+            out.append(outcome.get(key, item))
+        else:
+            out.append(item)
+    return out
+
+
+def serialize_rejected_dict(
+    item: Any,
+    *,
+    odds_as_string: bool = True,
+) -> dict[str, Any]:
+    """API / ledger JSON shape for a rejected side (incl. forensic enrichment)."""
+    rej = normalize_rejected_item(item)
+    m = rej.match
+    odds_val: Any = f"{m.odds:.2f}" if odds_as_string else round(float(m.odds), 2)
+    return {
+        "match": f"{m.player_a} vs {m.player_b}",
+        "selection": m.selection,
+        "odds": odds_val,
+        "reason": rej.reason,
+        "clean_outside_sweet_spot": bool(rej.clean_outside_sweet_spot),
+        "h2h_note": rej.h2h_note or "",
+        "h2h_win_rate": rej.h2h_win_rate,
+        "h2h_meetings": int(rej.h2h_meetings or 0),
+        "form_note": rej.form_note or "",
+        "non_odds_reason": rej.non_odds_reason or "",
+        "same_day_wins": rej.same_day_wins,
+        "same_day_losses": rej.same_day_losses,
+        "same_day_net": rej.same_day_net,
+        "opp_same_day_wins": rej.opp_same_day_wins,
+        "opp_same_day_losses": rej.opp_same_day_losses,
+        "opp_same_day_net": rej.opp_same_day_net,
+        "fade_cold_opp": bool(rej.fade_cold_opp),
+    }
 
 
 def normalize_rejected_item(item: Any) -> RejectedItem:
@@ -1650,6 +1886,9 @@ def serialize_evaluated_legs(result: StrategyResult) -> list[dict]:
         opp_same_day_net: Optional[int] = None,
         opp_same_day_status: str = "",
         fade_cold_opp: bool = False,
+        form_note: str = "",
+        non_odds_reason: str = "",
+        clean_outside_sweet_spot: bool = False,
     ) -> None:
         key = (match_key_for(match), (match.selection or "").lower(), status)
         if key in seen:
@@ -1680,6 +1919,9 @@ def serialize_evaluated_legs(result: StrategyResult) -> list[dict]:
                 "opp_same_day_net": opp_same_day_net,
                 "opp_same_day_status": opp_same_day_status,
                 "fade_cold_opp": 1 if fade_cold_opp else 0,
+                "form_note": form_note,
+                "non_odds_reason": non_odds_reason,
+                "clean_outside_sweet_spot": 1 if clean_outside_sweet_spot else 0,
             }
         )
 
@@ -1706,6 +1948,9 @@ def serialize_evaluated_legs(result: StrategyResult) -> list[dict]:
             rej.match,
             status="rejected",
             rejection_reason=rej.reason,
+            h2h_summary=rej.h2h_note or rej.non_odds_reason or "",
+            h2h_win_rate=rej.h2h_win_rate,
+            h2h_meetings=rej.h2h_meetings or None,
             same_day_wins=rej.same_day_wins,
             same_day_losses=rej.same_day_losses,
             same_day_net=rej.same_day_net,
@@ -1715,6 +1960,9 @@ def serialize_evaluated_legs(result: StrategyResult) -> list[dict]:
             opp_same_day_net=rej.opp_same_day_net,
             opp_same_day_status=rej.opp_same_day_status,
             fade_cold_opp=rej.fade_cold_opp,
+            form_note=rej.form_note,
+            non_odds_reason=rej.non_odds_reason,
+            clean_outside_sweet_spot=bool(rej.clean_outside_sweet_spot),
         )
     for item in result.watch_list:
         _add(
@@ -1740,7 +1988,7 @@ def evaluate_window(
     h2h_client: Optional[H2HClient] = None,
 ) -> StrategyResult:
     """Full selection pipeline for one scrape window."""
-    rejected: list[tuple[MatchCandidate, str]] = []
+    rejected: list = []
     watch_list: list[WatchItem] = []
 
     # Pull today's 0–3 sweeps from pongdata before session-learning vetoes.
@@ -1753,6 +2001,8 @@ def evaluate_window(
                 pass
 
     odds_ok, odds_rej = filter_odds(candidates, settings)
+    # Odds-band rejects stay out of clean_legs / accas. Enrich outside-sweet-spot
+    # rows forensically AFTER the betting H2H pass so fixture caches are warm.
     rejected.extend(odds_rej)
 
     if ledger is not None:
@@ -1791,6 +2041,13 @@ def evaluate_window(
     )
     rejected.extend(side_rej)
     rejected = dedupe_rejected(rejected)
+    # Display-only: label outside-sweet-spot rejects that would otherwise be CLEAN.
+    rejected = enrich_outside_sweet_spot_rejects(
+        rejected,
+        settings=settings,
+        ledger=ledger,
+        h2h_client=h2h_client,
+    )
 
     if len(clean) < 2:
         return StrategyResult(
