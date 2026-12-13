@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
+import unicodedata
+from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, Optional, Sequence
+from typing import Any, Iterator, Mapping, Optional, Sequence
 
 
 def _utc_now() -> str:
@@ -17,6 +20,205 @@ def _utc_now() -> str:
 
 def _today() -> str:
     return date.today().isoformat()
+
+
+# Polish letters NFKD does not fold (notably ł/Ł). Keep in sync with h2h._POLISH_FOLD.
+_POLISH_FOLD = str.maketrans(
+    {
+        "ł": "l",
+        "Ł": "l",
+        "ą": "a",
+        "Ą": "a",
+        "ć": "c",
+        "Ć": "c",
+        "ę": "e",
+        "Ę": "e",
+        "ń": "n",
+        "Ń": "n",
+        "ó": "o",
+        "Ó": "o",
+        "ś": "s",
+        "Ś": "s",
+        "ź": "z",
+        "Ź": "z",
+        "ż": "z",
+        "Ż": "z",
+    }
+)
+
+
+def _canonical_player_tokens(name: str) -> tuple[str, ...]:
+    """
+    Alphabetic name tokens after diacritic fold (order preserved).
+
+    ``\"Krolak, Arkadiusz\"`` → ``(\"krolak\", \"arkadiusz\")``.
+    ``\"Arkadiusz Krolak\"`` → ``(\"arkadiusz\", \"krolak\")``.
+    ``\"Królak, Arkadiusz\"`` / ``\"Łukaszewski\"`` fold ł/Ł and accents.
+    """
+    translated = (name or "").translate(_POLISH_FOLD)
+    normalized = unicodedata.normalize("NFKD", translated)
+    ascii_only = normalized.encode("ascii", "ignore").decode("ascii").lower()
+    return tuple(re.findall(r"[a-z]+", ascii_only))
+
+
+def _canonical_player_key(name: str) -> tuple[str, ...]:
+    """
+    Order-independent player identity key.
+
+    ``\"Krolak, Arkadiusz\"``, ``\"Arkadiusz Krolak\"``, and ``\"Królak, Arkadiusz\"``
+    all become ``(\"arkadiusz\", \"krolak\")``.
+    """
+    return tuple(sorted(_canonical_player_tokens(name)))
+
+
+def _player_keys_equal(left: str, right: str) -> bool:
+    """True when two display names share the same canonical token key."""
+    a = _canonical_player_key(left)
+    b = _canonical_player_key(right)
+    return bool(a) and a == b
+
+
+def _pair_key(player_a: str, player_b: str) -> Optional[frozenset[tuple[str, ...]]]:
+    """Unordered canonical pair key, or None if either name is empty."""
+    a = _canonical_player_key(player_a)
+    b = _canonical_player_key(player_b)
+    if not a or not b:
+        return None
+    return frozenset({a, b})
+
+
+def _row_get(row: Mapping[str, Any], key: str, default: Any = None) -> Any:
+    """Read a key from dict or ``sqlite3.Row`` (which lacks ``.get``)."""
+    try:
+        value = row[key]
+    except (KeyError, IndexError, TypeError):
+        return default
+    return default if value is None else value
+
+
+def _scoreline_match_identity(
+    row: Mapping[str, Any],
+) -> tuple[tuple[str, ...], tuple[int, int]]:
+    """
+    Identity for mirror PongData rows of the same match.
+
+    Same canonical winner + same sorted (score_a, score_b) means ``3-2`` and
+    ``2-3`` mirrors collapse to one result.
+    """
+    winner_key = _canonical_player_key(str(_row_get(row, "winner") or ""))
+    scores = tuple(
+        sorted((int(row["score_a"]), int(row["score_b"])))
+    )
+    return (winner_key, scores)  # type: ignore[return-value]
+
+
+def _dedupe_mirror_scorelines(
+    rows: Sequence[Mapping[str, Any]],
+) -> list[Mapping[str, Any]]:
+    """Keep one representative per (winner, sorted scores) match identity."""
+    by_id: dict[tuple[tuple[str, ...], tuple[int, int]], Mapping[str, Any]] = {}
+    for row in rows:
+        identity = _scoreline_match_identity(row)
+        # Prefer the first-seen row; mirrors are equivalent for settlement.
+        by_id.setdefault(identity, row)
+    return list(by_id.values())
+
+
+def _parse_iso_timestamp(value: Optional[str]) -> Optional[datetime]:
+    text = (value or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _pick_scoreline_for_leg(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    created_at: Optional[str] = None,
+) -> Optional[Mapping[str, Any]]:
+    """
+    Choose a scoreline for a scan/ticket leg among same-day pair matches.
+
+    Mirror rows of one match are collapsed. Multiple distinct same-day results
+    prefer ``settled_at >= created_at`` (closest after); if none qualify, the
+    closest overall. Still-ambiguous ties (equal distance) refuse to settle.
+    """
+    unique = _dedupe_mirror_scorelines(candidates)
+    if not unique:
+        return None
+    if len(unique) == 1:
+        return unique[0]
+
+    created = _parse_iso_timestamp(created_at)
+    if created is None:
+        # Without a scan timestamp we only settle when the match result is unique.
+        return None
+
+    dated: list[tuple[datetime, Mapping[str, Any]]] = []
+    for row in unique:
+        settled = _parse_iso_timestamp(str(_row_get(row, "settled_at") or ""))
+        if settled is None:
+            continue
+        dated.append((settled, row))
+    if not dated:
+        return None
+
+    after = [(ts, row) for ts, row in dated if ts >= created]
+    pool = after if after else dated
+
+    def _distance(ts: datetime) -> float:
+        return abs((ts - created).total_seconds())
+
+    pool_sorted = sorted(pool, key=lambda item: _distance(item[0]))
+    best_ts, best_row = pool_sorted[0]
+    best_dist = _distance(best_ts)
+    # Refuse when two distinct matches are equally close.
+    ties = [row for ts, row in pool_sorted if _distance(ts) == best_dist]
+    if len(ties) > 1:
+        return None
+    return best_row
+
+
+def _outcome_from_scoreline(
+    *,
+    selection: str,
+    winner: str,
+) -> Optional[str]:
+    """Return WON/LOST by canonical selection vs winner; None if unusable."""
+    sel_key = _canonical_player_key(selection)
+    win_key = _canonical_player_key(winner)
+    if not sel_key or not win_key:
+        return None
+    return "WON" if sel_key == win_key else "LOST"
+
+
+def _final_score_for_leg(
+    *,
+    leg_player_a: str,
+    leg_player_b: str,
+    score: Mapping[str, Any],
+) -> str:
+    """
+    Format ``final_score`` from the scan/ticket leg's player_a/player_b view.
+
+    Falls back to the scoreline's native ``score_a-score_b`` if orientation
+    cannot be resolved.
+    """
+    score_a = int(score["score_a"])
+    score_b = int(score["score_b"])
+    sa = _canonical_player_key(str(_row_get(score, "player_a") or ""))
+    sb = _canonical_player_key(str(_row_get(score, "player_b") or ""))
+    la = _canonical_player_key(leg_player_a)
+    lb = _canonical_player_key(leg_player_b)
+    if la and lb and sa and sb:
+        if la == sa and lb == sb:
+            return f"{score_a}-{score_b}"
+        if la == sb and lb == sa:
+            return f"{score_b}-{score_a}"
+    return f"{score_a}-{score_b}"
 
 
 @dataclass(frozen=True)
@@ -564,8 +766,16 @@ class Ledger:
         session_date: str,
     ) -> None:
         """Flag 0-3 sweeps and hot/cold same-day opponents."""
-        loser = player_b if winner.lower() == player_a.lower() else player_a
-        winner_name = player_a if winner.lower() == player_a.lower() else player_b
+        if _player_keys_equal(winner, player_a):
+            loser = player_b
+            winner_name = player_a
+        elif _player_keys_equal(winner, player_b):
+            loser = player_a
+            winner_name = player_b
+        else:
+            # Legacy fallback when winner text does not canonically match either side.
+            loser = player_b if winner.lower() == player_a.lower() else player_a
+            winner_name = player_a if winner.lower() == player_a.lower() else player_b
 
         # Detect 0-3 sweep against loser
         if (score_a == 0 and score_b == 3) or (score_a == 3 and score_b == 0):
@@ -1305,7 +1515,11 @@ class Ledger:
         Backfill WON/LOST/VOID onto scan_legs and open tickets using
         ``leg_scorelines`` (PongData / manual results).
 
-        Matching is by player names (case-insensitive) on the same session_date.
+        Matching prefers exact ``match_id`` when present, otherwise an
+        order-independent canonical player-pair key on the same
+        ``session_date`` (so SportyBet ``Last, First`` matches PongData
+        ``First Last``, including Polish diacritics / ł). Mirror scorelines
+        for the same match are deduplicated before disambiguation.
         Ticket settlement requires every leg to have a known outcome.
         """
         session_date = session_date or _today()
@@ -1315,7 +1529,7 @@ class Ledger:
             score_rows = conn.execute(
                 """
                 SELECT match_id, player_a, player_b, winner, score_a, score_b,
-                       session_date
+                       session_date, settled_at
                 FROM leg_scorelines
                 WHERE session_date = ?
                 """,
@@ -1324,19 +1538,39 @@ class Ledger:
             if not score_rows:
                 return {"scan_legs": 0, "tickets": 0}
 
-            def _norm(name: str) -> str:
-                return (name or "").strip().lower()
-
-            # Index winners by unordered player-pair key.
-            by_pair: dict[tuple[str, str], sqlite3.Row] = {}
+            by_match_id: dict[str, sqlite3.Row] = {}
+            by_pair: dict[
+                frozenset[tuple[str, ...]], list[sqlite3.Row]
+            ] = defaultdict(list)
             for row in score_rows:
-                a, b = _norm(row["player_a"]), _norm(row["player_b"])
-                by_pair[(a, b)] = row
-                by_pair[(b, a)] = row
+                mid = str(row["match_id"] or "").strip()
+                if mid:
+                    by_match_id[mid] = row
+                pair = _pair_key(str(row["player_a"]), str(row["player_b"]))
+                if pair is not None:
+                    by_pair[pair].append(row)
+
+            def _resolve_score(
+                *,
+                match_id: str,
+                player_a: str,
+                player_b: str,
+                created_at: Optional[str] = None,
+            ) -> Optional[Mapping[str, Any]]:
+                mid = (match_id or "").strip()
+                if mid and mid in by_match_id:
+                    return by_match_id[mid]
+                pair = _pair_key(player_a, player_b)
+                if pair is None:
+                    return None
+                return _pick_scoreline_for_leg(
+                    by_pair.get(pair, []),
+                    created_at=created_at,
+                )
 
             unsettled = conn.execute(
                 """
-                SELECT id, player_a, player_b, selection
+                SELECT id, match_id, player_a, player_b, selection, created_at
                 FROM scan_legs
                 WHERE session_date = ?
                   AND (outcome IS NULL OR outcome = '')
@@ -1344,19 +1578,25 @@ class Ledger:
                 (session_date,),
             ).fetchall()
             for leg in unsettled:
-                key = (_norm(leg["player_a"]), _norm(leg["player_b"]))
-                score = by_pair.get(key)
+                score = _resolve_score(
+                    match_id=str(leg["match_id"] or ""),
+                    player_a=str(leg["player_a"] or ""),
+                    player_b=str(leg["player_b"] or ""),
+                    created_at=str(leg["created_at"] or ""),
+                )
                 if score is None:
                     continue
-                sel = _norm(leg["selection"])
-                winner = _norm(score["winner"])
-                if not sel or not winner:
+                outcome = _outcome_from_scoreline(
+                    selection=str(leg["selection"] or ""),
+                    winner=str(score["winner"] or ""),
+                )
+                if outcome is None:
                     continue
-                if sel == winner or sel in winner or winner in sel:
-                    outcome = "WON"
-                else:
-                    outcome = "LOST"
-                final = f"{score['score_a']}-{score['score_b']}"
+                final = _final_score_for_leg(
+                    leg_player_a=str(leg["player_a"] or ""),
+                    leg_player_b=str(leg["player_b"] or ""),
+                    score=score,
+                )
                 conn.execute(
                     """
                     UPDATE scan_legs
@@ -1369,7 +1609,7 @@ class Ledger:
 
             open_tickets = conn.execute(
                 """
-                SELECT ticket_id, legs_json, stake_ngn, total_odds
+                SELECT ticket_id, legs_json, stake_ngn, total_odds, placed_at
                 FROM tickets
                 WHERE session_date = ? AND status = 'open'
                 """,
@@ -1379,22 +1619,26 @@ class Ledger:
                 legs = json.loads(ticket["legs_json"] or "[]")
                 if not legs:
                     continue
+                ticket_created = str(ticket["placed_at"] or "")
                 outcomes: list[str] = []
                 for leg in legs:
-                    key = (
-                        _norm(str(leg.get("player_a") or "")),
-                        _norm(str(leg.get("player_b") or "")),
+                    score = _resolve_score(
+                        match_id=str(leg.get("match_id") or ""),
+                        player_a=str(leg.get("player_a") or ""),
+                        player_b=str(leg.get("player_b") or ""),
+                        created_at=ticket_created,
                     )
-                    score = by_pair.get(key)
                     if score is None:
                         outcomes = []
                         break
-                    sel = _norm(str(leg.get("selection") or ""))
-                    winner = _norm(score["winner"])
-                    if sel == winner or sel in winner or winner in sel:
-                        outcomes.append("WON")
-                    else:
-                        outcomes.append("LOST")
+                    outcome = _outcome_from_scoreline(
+                        selection=str(leg.get("selection") or ""),
+                        winner=str(score["winner"] or ""),
+                    )
+                    if outcome is None:
+                        outcomes = []
+                        break
+                    outcomes.append(outcome)
                 if not outcomes or len(outcomes) != len(legs):
                     continue
                 if all(o == "WON" for o in outcomes):
