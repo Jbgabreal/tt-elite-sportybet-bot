@@ -6,11 +6,14 @@ from tt_elite_bot.config import Settings
 from tt_elite_bot.guardrails import Guardrails
 from tt_elite_bot.ledger import Ledger
 from tt_elite_bot.strategy import (
+    CleanLeg,
     evaluate_window,
     filter_negative_drift,
     filter_odds,
     in_sweet_spot,
+    live_odds_rejection_reason,
 )
+from tt_elite_bot.web.service import DashboardService
 from tests.conftest import make_match
 from tests.test_guardrails import _ticket
 
@@ -147,6 +150,124 @@ class TestNegativeDriftVeto:
             )
             is None
         )
+
+
+class TestLiveOddsRevalidation:
+    """Booking/placement-time band + drift gate (Kotwica 1.66 → 1.69)."""
+
+    def test_dead_zone_tick_1_66_to_1_69_rejects(self, tmp_settings: Settings) -> None:
+        reason = live_odds_rejection_reason(
+            1.69, tmp_settings, scanned_odds=1.66
+        )
+        assert reason is not None
+        assert "excluded_odds_band" in reason
+        assert "1.69" in reason
+
+    def test_small_tick_inside_band_allowed(self, tmp_settings: Settings) -> None:
+        assert (
+            live_odds_rejection_reason(1.52, tmp_settings, scanned_odds=1.54)
+            is None
+        )
+        assert (
+            live_odds_rejection_reason(1.66, tmp_settings, scanned_odds=1.66)
+            is None
+        )
+
+    def test_drift_plus_0_08_rejects_even_inside_upper_band(
+        self, tmp_settings: Settings
+    ) -> None:
+        # 1.80 is allowed, but +0.08 vs scanned 1.72 must still abort.
+        reason = live_odds_rejection_reason(
+            1.80, tmp_settings, scanned_odds=1.72
+        )
+        assert reason is not None
+        assert "negative_drift" in reason
+
+    def test_outside_ceiling_2_00_rejects(self, tmp_settings: Settings) -> None:
+        reason = live_odds_rejection_reason(2.00, tmp_settings, scanned_odds=1.95)
+        assert reason is not None
+        assert "outside sweet spot" in reason
+        assert "1.99" in reason
+        assert "2.15" not in reason
+
+    def test_guardrails_abort_when_slip_enters_dead_zone(
+        self, tmp_settings: Settings, ledger: Ledger
+    ) -> None:
+        g = Guardrails(tmp_settings, ledger)
+        expected = [
+            CleanLeg(
+                match=make_match(
+                    "Przewlocki, Jacek",
+                    "Kotwica, Dawid",
+                    "Kotwica, Dawid",
+                    1.66,
+                    mid="k1",
+                    game_id="12715",
+                    side_index=1,
+                )
+            ),
+            CleanLeg(
+                match=make_match(
+                    "A1", "B1", "A1", 1.90, mid="p1", game_id="p1", side_index=0
+                )
+            ),
+        ]
+        slip = [
+            {
+                "match_id": "k1",
+                "selection": "Kotwica, Dawid",
+                "odds": 1.69,
+            },
+            {"match_id": "p1", "selection": "A1", "odds": 1.90},
+        ]
+        result = g.check_odds_drift(
+            expected,
+            slip_legs=slip,
+            slip_total_odds=3.21,
+            slip_stake=1000,
+            planned_stake=1000,
+        )
+        assert not result.ok
+        assert any(
+            "Live odds re-validation" in r and "1.69" in r for r in result.reasons
+        )
+
+
+class TestLegacyMaxLegOddsMigration:
+    def test_persisted_2_15_clamped_to_1_99(self, tmp_settings: Settings) -> None:
+        data, changed = DashboardService._migrate_persisted_strategy(
+            {
+                "max_leg_odds": 2.15,
+                "min_leg_odds": 1.45,
+                "stake_pct": 0.10,
+            }
+        )
+        assert changed
+        assert data["max_leg_odds"] == 1.99
+        assert data["h2h_extended_min_win_rate"] == 0.55
+        assert data["excluded_odds_min"] == 1.67
+
+    def test_rejection_message_never_advertises_2_15(
+        self, tmp_settings: Settings
+    ) -> None:
+        kept, rejected = filter_odds(
+            [make_match("A", "B", "A", 3.90)], tmp_settings
+        )
+        assert not kept
+        assert len(rejected) == 1
+        reason = rejected[0][1]
+        assert "1.99" in reason
+        assert "2.15" not in reason
+        # Simulate legacy persisted ceiling — migration must prevent this shape.
+        migrated, _ = DashboardService._migrate_persisted_strategy(
+            {"max_leg_odds": 2.15}
+        )
+        fixed = tmp_settings.model_copy(update=migrated)
+        _, rejected2 = filter_odds(
+            [make_match("A", "B", "A", 3.90)], fixed
+        )
+        assert "2.15" not in rejected2[0][1]
+        assert "1.99" in rejected2[0][1]
 
 
 class TestFiveRLiveOnly:

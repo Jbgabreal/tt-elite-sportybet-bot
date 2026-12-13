@@ -16,6 +16,8 @@ Bukola 2026-12-13 trading-rule tightenings:
   max_leg_odds 1.99 drops 2.00+ underdogs).
 - Negative-drift veto: reject if current odds lengthened by ≥ +0.08 vs the
   earliest pre-match price observed for (game_id, side/player).
+- Live-odds re-validation at booking/placement: same bands + drift gate.
+- Same-day H2H loss veto + extended last-15 floor (≥55% when ≥15 meetings).
 """
 
 from __future__ import annotations
@@ -27,9 +29,11 @@ from typing import Optional, Sequence
 from tt_elite_bot.config import Settings
 from tt_elite_bot.h2h import (
     H2HClient,
+    H2HMatch,
     H2HReport,
     names_match,
     recent_set_dominance,
+    same_day_h2h_loss,
     selection_in_name,
 )
 from tt_elite_bot.ledger import Ledger
@@ -372,6 +376,120 @@ def stale_recent_h2h_reason(
     )
 
 
+def _h2h_history_rows(report: H2HReport) -> list[H2HMatch]:
+    """Prefer the wider lookback slice; fall back to the primary recent window."""
+    if report.lookback_matches:
+        return list(report.lookback_matches)
+    return list(report.matches)
+
+
+def same_day_h2h_loss_reason(
+    report: H2HReport,
+    selection: str,
+    *,
+    today=None,
+) -> Optional[str]:
+    """
+    Reject when the selection already lost to this opponent earlier today.
+
+    Example: ``same-day H2H loss to Przewlocki, Jacek (Dec 13, 2026)``.
+    """
+    loss = same_day_h2h_loss(
+        _h2h_history_rows(report), selection, today=today
+    )
+    if loss is None:
+        return None
+    opponent = loss.winner
+    when = loss.date or "today"
+    return f"same-day H2H loss to {opponent} ({when})"
+
+
+def extended_h2h_floor_reason(
+    report: H2HReport,
+    selection: str,
+    *,
+    window: int,
+    min_win_rate: float,
+) -> Optional[str]:
+    """
+    Reject a cherry-picked last-10 hot streak when the wider recent sample is weak.
+
+    When ≥ ``window`` dated/individual meetings exist in lookback history,
+    require win rate ≥ ``min_win_rate`` over that extended window
+    (default last 15 ≥ 55%).
+    """
+    history = _h2h_history_rows(report)
+    if len(history) < window:
+        return None
+    sample = history[:window]
+    wins = sum(
+        1
+        for m in sample
+        if selection_in_name(selection, m.winner) or names_match(selection, m.winner)
+    )
+    losses = sum(
+        1
+        for m in sample
+        if selection_in_name(selection, m.loser) or names_match(selection, m.loser)
+    )
+    meetings = wins + losses
+    if meetings < window:
+        return None
+    wr = wins / meetings
+    if wr >= min_win_rate:
+        return None
+    return (
+        f"extended H2H below floor ({wins}W-{losses}L, {wr:.0%} in last "
+        f"{meetings}; < {min_win_rate:.0%} required)"
+    )
+
+
+def live_odds_rejection_reason(
+    odds: float,
+    settings: Settings,
+    *,
+    scanned_odds: Optional[float] = None,
+) -> Optional[str]:
+    """
+    Booking/placement-time live-odds gate.
+
+    Reject when live price leaves the allowed bands (1.45–1.66 / 1.80–1.99),
+    enters the 1.67–1.79 dead zone, or drifts upward by ≥ max_negative_drift
+    vs the scanned/qualified price.
+    """
+    excl_min = settings.excluded_odds_min
+    excl_max = settings.excluded_odds_max
+    if is_banned_short(odds, settings.banned_short_odds):
+        return f"banned short-priced favorite trap odds={odds:.2f}"
+    if in_excluded_odds_band(odds, excl_min, excl_max):
+        return (
+            f"excluded_odds_band {excl_min:.2f}-{excl_max:.2f} trap band "
+            f"odds={odds:.2f}"
+        )
+    if not in_sweet_spot(
+        odds,
+        settings.min_leg_odds,
+        settings.max_leg_odds,
+        excluded_min=excl_min,
+        excluded_max=excl_max,
+    ):
+        return (
+            f"outside sweet spot [{settings.min_leg_odds}, {settings.max_leg_odds}] "
+            f"(allowed {settings.min_leg_odds:.2f}-{excl_min - 0.01:.2f} / "
+            f"{excl_max + 0.01:.2f}-{settings.max_leg_odds:.2f}) "
+            f"odds={odds:.2f}"
+        )
+    if scanned_odds is not None:
+        drift = round(float(odds) - float(scanned_odds), 4)
+        max_drift = float(settings.max_negative_drift)
+        if drift >= max_drift:
+            return (
+                f"negative_drift {scanned_odds:.2f} -> {odds:.2f} "
+                f"(+{drift:.2f} >= {max_drift:.2f})"
+            )
+    return None
+
+
 def filter_odds(
     candidates: Sequence[MatchCandidate], settings: Settings
 ) -> tuple[list[MatchCandidate], list[tuple[MatchCandidate, str]]]:
@@ -629,6 +747,8 @@ def verify_legs_h2h(
     CLEAN legs (acca-eligible) require ALL of:
     - Odds already in sweet spot (caller filtered)
     - Verified H2H with ≥ ``h2h_min_meetings`` and win rate ≥ ``h2h_strong_win_rate``
+    - No same-day H2H loss to this exact opponent
+    - Extended recent floor (last ``h2h_lookback`` ≥ ``h2h_extended_min_win_rate``)
     - All-time H2H floor (when meetings ≥ ``all_time_h2h_min_meetings``)
     - Recent set-dominance / 3-2 decider guard when scorelines exist
     - Not a stale recent run vs soft all-time WR
@@ -664,6 +784,10 @@ def verify_legs_h2h(
     max_stale_days = settings.max_stale_h2h_days if settings else 21
     stale_min_all_time_wr = (
         settings.stale_h2h_min_all_time_win_rate if settings else 0.55
+    )
+    extended_window = settings.h2h_lookback if settings else 15
+    extended_min_wr = (
+        settings.h2h_extended_min_win_rate if settings else 0.55
     )
 
     for c in candidates:
@@ -784,6 +908,13 @@ def verify_legs_h2h(
             )
             continue
 
+        # Same-day H2H reversal: lost to this opponent earlier today → hard veto
+        # (fires before other quality gates so Kotwica-style rematches never clean).
+        same_day_reason = same_day_h2h_loss_reason(report, c.selection)
+        if same_day_reason:
+            rejected.append((c, same_day_reason))
+            continue
+
         # Quality gates on top of a strong recent window (Dec 12 live false
         # positives: Wiza career parity; Sikon thin 3-2 deciders).
         floor_reason = all_time_h2h_floor_reason(
@@ -794,6 +925,16 @@ def verify_legs_h2h(
         )
         if floor_reason:
             rejected.append((c, floor_reason))
+            continue
+
+        extended_reason = extended_h2h_floor_reason(
+            report,
+            c.selection,
+            window=extended_window,
+            min_win_rate=extended_min_wr,
+        )
+        if extended_reason:
+            rejected.append((c, extended_reason))
             continue
 
         set_reason = recent_set_dominance_reason(

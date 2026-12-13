@@ -200,7 +200,7 @@ pip install -r requirements.txt
 pytest
 ```
 
-Coverage includes odds bans, allowed bands (1.45–1.66 / 1.80–1.99) with 1.67–1.79 trap exclusion, negative-drift veto, acca builder edge cases (4.00+, 3.00–3.99, PASS &lt; 3.00, multi-acca zero shared legs), H2H auto-PASS / strong separation / coin-flip watch list, prefer-2-fold policy, 5R kill switch (live-only enforcement), duplicate lock, stake ceiling/floor, odds-drift abort, 0-3 sweep learning, and FastAPI dashboard routes (dry-run default, live-mode dual confirmation, kill-switch placement block, no Telegram token leakage).
+Coverage includes odds bans, allowed bands (1.45–1.66 / 1.80–1.99) with 1.67–1.79 trap exclusion, negative-drift veto, live-odds band re-validation at booking/placement, same-day H2H loss + extended last-15 floor, acca builder edge cases (4.00+, 3.00–3.99, PASS &lt; 3.00, multi-acca zero shared legs), H2H auto-PASS / strong separation / coin-flip watch list, prefer-2-fold policy, 5R kill switch (live-only enforcement), duplicate lock, stake ceiling/floor, odds-drift abort, 0-3 sweep learning, and FastAPI dashboard routes (dry-run default, live-mode dual confirmation, kill-switch placement block, no Telegram token leakage).
 
 ---
 

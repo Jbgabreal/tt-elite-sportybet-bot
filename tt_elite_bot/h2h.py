@@ -87,6 +87,9 @@ class H2HReport:
     uses_recent: bool = False
     # Days since the newest dated H2H meeting (None when dates unavailable).
     last_h2h_days_ago: Optional[int] = None
+    # Wider recent history (up to ``h2h_lookback``, newest-first) used for
+    # same-day H2H loss + extended-window floors. Empty when aggregate-only.
+    lookback_matches: list[H2HMatch] = field(default_factory=list)
 
     @property
     def match_count(self) -> int:
@@ -314,6 +317,60 @@ def compute_last_h2h_days_ago(
     return max(0, (as_of - newest).days)
 
 
+def sort_matches_newest_first(matches: Sequence[H2HMatch]) -> list[H2HMatch]:
+    """
+    Stable newest-first ordering by parsed meeting date.
+
+    Undated rows keep their relative order after all dated rows (treated as
+    older than any dated meeting). PongData pages are already newest-first;
+    this guard protects against reversed / mixed table order.
+    """
+    indexed = list(enumerate(matches))
+    if not indexed:
+        return []
+
+    def _key(item: tuple[int, H2HMatch]) -> tuple[int, int, int]:
+        idx, match = item
+        parsed = parse_h2h_match_date(match.date)
+        if parsed is None:
+            # Push undated after dated; preserve input order among undated.
+            return (1, 0, idx)
+        # Negate ordinal so newer dates sort first.
+        return (0, -parsed.toordinal(), idx)
+
+    indexed.sort(key=_key)
+    return [m for _, m in indexed]
+
+
+def same_day_h2h_loss(
+    matches: Sequence[H2HMatch],
+    selection: str,
+    *,
+    today: Optional[date] = None,
+) -> Optional[H2HMatch]:
+    """
+    Return the newest same-day H2H meeting where ``selection`` lost, if any.
+
+    Bukola hard veto: never clean-qualify a player who already lost to this
+    exact opponent earlier today (e.g. Kotwica lost to Przewlocki on Dec 13
+    before the evening rematch).
+    """
+    as_of = today or date.today()
+    losses = [
+        m
+        for m in matches
+        if parse_h2h_match_date(m.date) == as_of
+        and (
+            selection_in_name(selection, m.loser)
+            or names_match(selection, m.loser)
+        )
+    ]
+    if not losses:
+        return None
+    # Prefer the first row when already newest-first; fall back to max date.
+    return losses[0]
+
+
 def sets_for_selection(
     match: H2HMatch, selection: str
 ) -> Optional[tuple[int, int]]:
@@ -481,23 +538,28 @@ def report_from_recent_and_all_time(
     source: str,
     url: str = "",
     recent_window: int = 10,
+    lookback: int = 15,
     min_recent_for_window: int = 4,
 ) -> H2HReport:
     """
     Build an H2HReport that prefers a recent meeting window when available.
 
     When ``recent_matches`` has ≥ ``min_recent_for_window`` individual results,
-    those (capped to ``recent_window``, newest-first) become the primary
-    ``matches`` used by strategy scoring. All-time series totals are retained
-    for notes / diagnostics. Aggregate-only fallbacks should use
-    :func:`report_from_win_counts` instead.
+    those (sorted newest-first, capped to ``recent_window``) become the primary
+    ``matches`` used by strategy scoring. A wider ``lookback_matches`` slice
+    (up to ``lookback``) is retained for same-day H2H loss + extended-window
+    floors. All-time series totals are retained for notes / diagnostics.
+    Aggregate-only fallbacks should use :func:`report_from_win_counts` instead.
     """
     wins_a = max(0, int(wins_a))
     wins_b = max(0, int(wins_b))
     all_time = int(meetings) if meetings is not None else (wins_a + wins_b)
     all_time = max(all_time, wins_a + wins_b)
     window = max(1, int(recent_window))
-    recent = list(recent_matches)[:window]
+    lookback_n = max(window, int(lookback))
+    ordered = sort_matches_newest_first(list(recent_matches))
+    lookback_rows = ordered[:lookback_n]
+    recent = ordered[:window]
     recent_wins_a = sum(
         1 for m in recent if selection_in_name(player_a, m.winner)
     )
@@ -530,6 +592,7 @@ def report_from_recent_and_all_time(
             recent_window=window,
         )
         fallback.meetings = all_time
+        fallback.lookback_matches = lookback_rows
         return fallback
 
     return H2HReport(
@@ -550,6 +613,7 @@ def report_from_recent_and_all_time(
         recent_window=window,
         uses_recent=True,
         last_h2h_days_ago=compute_last_h2h_days_ago(primary),
+        lookback_matches=lookback_rows,
     )
 
 
@@ -1063,6 +1127,7 @@ def parse_pongdata_h2h_meetings(
             )
         if out:
             break
+    out = sort_matches_newest_first(out)
     if limit is not None and limit > 0:
         return out[:limit]
     return out
@@ -1271,6 +1336,7 @@ def _copy_h2h_report(
         recent_window=cached.recent_window,
         uses_recent=cached.uses_recent,
         last_h2h_days_ago=cached.last_h2h_days_ago,
+        lookback_matches=list(cached.lookback_matches),
     )
 
 
@@ -1676,11 +1742,14 @@ class H2HClient:
         wins_a, wins_b, meetings = parsed
         if meetings < 2 or wins_a + wins_b < 2:
             return None, f"thin sample ({meetings} meetings)"
+        # Pull the wider lookback (typically 15) so same-day + extended-window
+        # gates can see beyond a cherry-picked last-10 slice.
+        fetch_limit = max(self.recent_window, self.lookback)
         recent_matches = parse_pongdata_h2h_meetings(
             html,
             player_a,
             player_b,
-            limit=self.recent_window,
+            limit=fetch_limit,
         )
         if len(recent_matches) >= 4:
             report = report_from_recent_and_all_time(
@@ -1693,6 +1762,7 @@ class H2HClient:
                 source="pongdata",
                 url=url,
                 recent_window=self.recent_window,
+                lookback=self.lookback,
             )
         else:
             report = report_from_win_counts(
@@ -1705,6 +1775,7 @@ class H2HClient:
                 lookback=self.lookback,
                 recent_window=self.recent_window,
             )
+            report.lookback_matches = list(recent_matches)
         return report, ""
 
     def _fetch_pongdata_h2h_hrefs(
@@ -2137,6 +2208,7 @@ class H2HClient:
             recent_window=chosen.recent_window or self.recent_window,
             uses_recent=chosen.uses_recent,
             last_h2h_days_ago=last_days,
+            lookback_matches=list(chosen.lookback_matches or matches),
         )
         if report.wins_a == 0 and report.wins_b == 0 and matches:
             report.wins_a = sum(

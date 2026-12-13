@@ -48,6 +48,7 @@ class StrategySettingsOut(BaseModel):
     h2h_min_meetings: int = 4
     h2h_strong_win_rate: float = 0.65
     h2h_recent_window: int = 10
+    h2h_extended_min_win_rate: float = 0.55
     all_time_h2h_min_meetings: int = 20
     min_all_time_h2h_win_rate: float = 0.52
     max_recent_decider_win_share: float = 0.5

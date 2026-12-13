@@ -119,6 +119,7 @@ class DashboardService:
             h2h_min_meetings=s.h2h_min_meetings,
             h2h_strong_win_rate=s.h2h_strong_win_rate,
             h2h_recent_window=s.h2h_recent_window,
+            h2h_extended_min_win_rate=s.h2h_extended_min_win_rate,
             all_time_h2h_min_meetings=s.all_time_h2h_min_meetings,
             min_all_time_h2h_win_rate=s.min_all_time_h2h_win_rate,
             max_recent_decider_win_share=s.max_recent_decider_win_share,
@@ -146,6 +147,7 @@ class DashboardService:
             "h2h_min_meetings": strat.h2h_min_meetings,
             "h2h_strong_win_rate": strat.h2h_strong_win_rate,
             "h2h_recent_window": strat.h2h_recent_window,
+            "h2h_extended_min_win_rate": strat.h2h_extended_min_win_rate,
             "all_time_h2h_min_meetings": strat.all_time_h2h_min_meetings,
             "min_all_time_h2h_win_rate": strat.min_all_time_h2h_win_rate,
             "max_recent_decider_win_share": strat.max_recent_decider_win_share,
@@ -187,6 +189,40 @@ class DashboardService:
                 }
             )
 
+    @staticmethod
+    def _migrate_persisted_strategy(data: dict) -> tuple[dict, bool]:
+        """
+        Normalize legacy dashboard strategy_json.
+
+        Older builds persisted ``max_leg_odds=2.15`` (pre Bukola 1.99 cap). After
+        pulling trading-rule tightenings, that SQLite value kept producing
+        rejection text like ``allowed 1.45-1.66 / 1.80-2.15``. Clamp any ceiling
+        above 1.99 back to 1.99 and fill new knobs with defaults.
+        """
+        out = dict(data)
+        changed = False
+        try:
+            max_leg = float(out.get("max_leg_odds", 1.99))
+        except (TypeError, ValueError):
+            max_leg = 1.99
+            out["max_leg_odds"] = 1.99
+            changed = True
+        if max_leg > 1.99 + 1e-9:
+            out["max_leg_odds"] = 1.99
+            changed = True
+        defaults = {
+            "excluded_odds_min": 1.67,
+            "excluded_odds_max": 1.79,
+            "max_negative_drift": 0.08,
+            "h2h_extended_min_win_rate": 0.55,
+            "h2h_recent_window": 10,
+        }
+        for key, value in defaults.items():
+            if key not in out:
+                out[key] = value
+                changed = True
+        return out, changed
+
     def _load_persisted_settings(self) -> None:
         raw = self.ledger.get_all_dashboard_settings()
         self._auto_scan_enabled = raw.get("auto_scan_enabled", "0") == "1"
@@ -200,8 +236,19 @@ class DashboardService:
         if "strategy_json" in raw:
             try:
                 data = json.loads(raw["strategy_json"])
+                if not isinstance(data, dict):
+                    raise TypeError("strategy_json must be an object")
+                data, migrated = self._migrate_persisted_strategy(data)
                 # Merge into base_settings for defaults continuity
                 self.base_settings = self.base_settings.model_copy(update=data)
+                if migrated:
+                    self.ledger.set_dashboard_setting(
+                        "strategy_json", json.dumps(data)
+                    )
+                    logger.info(
+                        "Migrated persisted strategy_json (clamped legacy "
+                        "max_leg_odds / filled new Bukola knobs)"
+                    )
             except (json.JSONDecodeError, TypeError, ValueError):
                 logger.warning("Invalid persisted strategy_json; using defaults")
 
