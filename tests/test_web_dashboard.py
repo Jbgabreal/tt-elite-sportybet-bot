@@ -374,3 +374,64 @@ def test_dashboard_js_refreshes_on_finished_at_not_every_status_tick() -> None:
         r"api\(\"/api/status\"\)\.then\(renderStatus\)",
         text,
     )
+
+
+def test_dashboard_js_renders_clean_outside_sweet_spot_badge() -> None:
+    """Rejected cards show Clean (outside sweet spot) badge + forensic H2H/form hint."""
+    text = DASHBOARD_JS.read_text(encoding="utf-8")
+    assert "function cleanOutsideSweetSpotBadge" in text
+    assert "function rejectedForensicHint" in text
+    assert "Clean (outside sweet spot)" in text
+    assert "clean_outside_sweet_spot" in text
+    assert "rejectedForensicHint(r)" in text
+    assert "cleanOutsideSweetSpotBadge(r)" in text
+    # renderRejected must still show the odds-band reason as the primary hint.
+    assert re.search(
+        r"function renderRejected\(items\).*?r\.reason",
+        text,
+        re.DOTALL,
+    )
+
+
+def test_scan_result_rejected_includes_clean_outside_fields(web_env) -> None:
+    """inject_scan_result serializes forensic enrichment onto rejected API dicts."""
+    from tests.test_clean_outside_sweet_spot import FakeH2HWithForm
+    from tests.test_strategy_bukola_rules import _strong_report
+
+    _, service, settings = web_env
+    outside = make_match(
+        "Kwodawski, Bartosz",
+        "Sulkowski, Karol",
+        "Sulkowski, Karol",
+        1.41,
+        mid="m-out",
+        game_id="g-out",
+    )
+    peer1 = make_match("A1", "B1", "A1", 1.80, mid="m1", game_id="g1")
+    peer2 = make_match("A2", "B2", "A2", 1.90, mid="m2", game_id="g2")
+    client = FakeH2HWithForm(
+        {
+            ("Kwodawski, Bartosz", "Sulkowski, Karol"): _strong_report(
+                "Kwodawski, Bartosz",
+                "Sulkowski, Karol",
+                "Sulkowski, Karol",
+                wins=6,
+                losses=1,
+            ),
+            ("A1", "B1"): _strong_report("A1", "B1", "A1", wins=5, losses=1),
+            ("A2", "B2"): _strong_report("A2", "B2", "A2", wins=4, losses=1),
+        }
+    )
+    result = evaluate_window(
+        [outside, peer1, peer2],
+        settings,
+        ledger=service.ledger,
+        h2h_client=client,
+    )
+    out = service.inject_scan_result_for_tests(result, balance_ngn=10_000)
+    sulk = [r for r in out.rejected if r.get("selection") == "Sulkowski, Karol"]
+    assert len(sulk) == 1
+    assert sulk[0]["clean_outside_sweet_spot"] is True
+    assert "outside sweet spot" in sulk[0]["reason"]
+    assert sulk[0]["h2h_meetings"] >= 4
+    assert all(leg.selection != "Sulkowski, Karol" for leg in out.clean_legs)

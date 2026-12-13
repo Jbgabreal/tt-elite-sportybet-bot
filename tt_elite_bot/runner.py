@@ -173,14 +173,11 @@ class Runner:
             }
             for leg in result.clean_legs
         ]
+        from tt_elite_bot.strategy import serialize_rejected_dict
+
         rejected = [
-            {
-                "match": f"{m.player_a} vs {m.player_b}",
-                "selection": m.selection,
-                "odds": round(float(m.odds), 2),
-                "reason": reason,
-            }
-            for m, reason in result.rejected
+            serialize_rejected_dict(item, odds_as_string=False)
+            for item in result.rejected
         ]
         watch = [
             {

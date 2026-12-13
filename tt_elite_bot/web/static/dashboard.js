@@ -134,6 +134,34 @@
     return `<span class="badge warn" title="Fade cold opponent">Fade Cold Opp${escapeHtml(detail)}</span>`;
   }
 
+  function cleanOutsideSweetSpotBadge(item) {
+    if (!item || !item.clean_outside_sweet_spot) return "";
+    return `<span class="badge ok" title="Passes H2H, same-day form, and drift — still rejected for odds band (not bettable)">Clean (outside sweet spot)</span>`;
+  }
+
+  function rejectedForensicHint(item) {
+    if (!item) return "";
+    const parts = [];
+    if (item.clean_outside_sweet_spot) {
+      const summary = h2hSummary(item);
+      if (summary && summary !== "H2H n/a") parts.push(summary);
+      if (item.form_note) parts.push(item.form_note);
+    } else if (item.non_odds_reason) {
+      parts.push(item.non_odds_reason);
+      if (item.form_note && item.form_note !== item.non_odds_reason) {
+        parts.push(item.form_note);
+      }
+    } else {
+      const summary = h2hSummary(item);
+      if (item.h2h_note || (item.h2h_meetings && Number(item.h2h_meetings) > 0)) {
+        if (summary && summary !== "H2H n/a") parts.push(summary);
+      }
+      if (item.form_note) parts.push(item.form_note);
+    }
+    if (!parts.length) return "";
+    return `<div class="hint">${escapeHtml(parts.join(" · "))}</div>`;
+  }
+
   function renderCleanLegs(legs) {
     const root = $("clean-legs");
     if (!root) return;
@@ -178,9 +206,10 @@
     }
     root.innerHTML = items.map((r) => `
       <div class="watch-card">
-        <strong>${escapeHtml(r.selection || "")}</strong>
-        <div class="meta">${escapeHtml(r.match || "")}</div>
+        <strong>${escapeHtml(r.selection || "")}</strong> ${cleanOutsideSweetSpotBadge(r)} ${fadeColdOppBadge(r)}
+        <div class="meta">${escapeHtml(r.match || "")}${r.odds ? ` · odds ${escapeHtml(String(r.odds))}` : ""}</div>
         <div class="hint">${escapeHtml(r.reason || "")}</div>
+        ${rejectedForensicHint(r)}
       </div>
     `).join("");
   }

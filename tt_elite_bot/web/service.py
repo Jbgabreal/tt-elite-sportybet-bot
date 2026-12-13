@@ -27,6 +27,7 @@ from tt_elite_bot.strategy import (
     StrategyResult,
     evaluate_window,
     serialize_evaluated_legs,
+    serialize_rejected_dict,
 )
 from tt_elite_bot.web.schemas import (
     LIVE_CONFIRM_PHRASE,
@@ -1110,13 +1111,8 @@ class DashboardService:
                 clean_legs = [self._serialize_leg(leg) for leg in result.clean_legs]
                 watch = self._serialize_watch(result)
                 rejected = [
-                    {
-                        "match": f"{m.player_a} vs {m.player_b}",
-                        "selection": m.selection,
-                        "odds": f"{m.odds:.2f}",
-                        "reason": reason,
-                    }
-                    for m, reason in result.rejected
+                    serialize_rejected_dict(item, odds_as_string=True)
+                    for item in result.rejected
                 ]
                 out = ScanResultOut(
                     status=result.status,
@@ -1586,12 +1582,8 @@ class DashboardService:
             self._pending_stakes = stakes
             self._balance_ngn = balance_ngn
             rejected = [
-                {
-                    "match": f"{m.player_a} vs {m.player_b}",
-                    "selection": m.selection,
-                    "reason": reason,
-                }
-                for m, reason in result.rejected
+                serialize_rejected_dict(item, odds_as_string=True)
+                for item in result.rejected
             ]
             out = ScanResultOut(
                 status=result.status,
