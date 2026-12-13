@@ -173,7 +173,7 @@ class TestH2HSeparationWeighting:
         assert not rejected
         assert any("Insufficient H2H sample" in w.reason for w in watch)
 
-    def test_lopsided_h2h_vs_cold_form_on_watchlist(
+    def test_lopsided_h2h_vs_cold_form_stays_clean_not_watchlist(
         self, tmp_settings: Settings, ledger: Ledger
     ) -> None:
         from datetime import date
@@ -195,7 +195,19 @@ class TestH2HSeparationWeighting:
         result = evaluate_window(
             cands, tmp_settings, ledger=ledger, h2h_client=client  # type: ignore[arg-type]
         )
-        assert any("Lopsided H2H" in w.reason for w in result.watch_list)
+        # Clean legs must not also appear on watch_list.
+        clean_sels = {(leg.selection or "").lower() for leg in result.clean_legs}
+        watch_sels = {
+            (w.match.selection or "").lower() for w in result.watch_list
+        }
+        assert clean_sels.isdisjoint(watch_sels)
+        # Advisory lives on CleanLeg.watch_reason only.
+        cold_clean = [
+            leg for leg in result.clean_legs if leg.selection == "A1"
+        ]
+        assert cold_clean
+        assert "Lopsided H2H" in (cold_clean[0].watch_reason or "")
+        assert not any("Lopsided H2H" in w.reason for w in result.watch_list)
 
 
 class TestNoSameDayStreakChase:

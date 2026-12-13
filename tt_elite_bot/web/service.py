@@ -443,11 +443,17 @@ class DashboardService:
             configured = telegram.configured
             telegram.close()
             note = (
-                "5R halt is enforced in live automated mode — scans and placement blocked."
+                "5R halt is active and enforced — scans and live placement blocked."
                 if live_enforced and ks_active
                 else (
-                    "5R halt is enforced in live automated mode only; "
-                    "dry-run still tracks the streak and shows this warning."
+                    "5R halt policy is enforced in Live Auto-Place "
+                    "(execution_mode=live + confirmed); "
+                    "dry-run still tracks the streak and shows warnings only."
+                    if live_enforced
+                    else (
+                        "5R halt is enforced in live automated mode only; "
+                        "dry-run still tracks the streak and shows this warning."
+                    )
                 )
             )
             return StatusOut(
@@ -457,7 +463,10 @@ class DashboardService:
                     streak=streak,
                     max_streak=settings.strategy.max_consecutive_losses,
                     reason=self.ledger.get_meta("kill_switch_reason") or "",
-                    enforced=live_enforced and ks_active,
+                    # ``enforced`` means the 5R policy applies in this mode
+                    # (live + confirmed), independent of whether it is currently
+                    # tripped. ``active`` reports the trip state.
+                    enforced=live_enforced,
                     note=note,
                 ),
                 telegram=TelegramStatusOut(configured=configured),
@@ -691,6 +700,10 @@ class DashboardService:
         acca_id: str,
         stake_ngn: float,
         booking_code: Optional[str] = None,
+        placed: bool = False,
+        ticket_id: Optional[str] = None,
+        place_mode: Optional[str] = None,
+        place_message: str = "",
     ) -> AccaOut:
         return AccaOut(
             id=acca_id,
@@ -700,23 +713,254 @@ class DashboardService:
             stake_ngn=stake_ngn,
             stake_share=ticket.stake_share,
             legs=[self._serialize_leg(leg) for leg in ticket.legs],
+            placed=placed,
+            ticket_id=ticket_id,
+            place_mode=place_mode,
+            place_message=place_message,
         )
 
     def _serialize_watch(self, result: StrategyResult) -> list[WatchOut]:
-        return [
-            WatchOut(
-                match_id=w.match.match_id,
-                player_a=w.match.player_a,
-                player_b=w.match.player_b,
-                selection=w.match.selection,
-                odds=w.match.odds,
-                reason=w.reason,
-                h2h_win_rate=w.h2h_win_rate,
-                h2h_meetings=w.h2h_meetings,
-                form_note=w.form_note,
+        # Safety net: a clean/acca-eligible selection must never also appear
+        # on watch_list (UI quirk: same player in both clean_legs + watch).
+        clean_keys = {
+            (
+                (leg.match_id or "").strip().lower(),
+                (leg.selection or "").strip().lower(),
             )
-            for w in result.watch_list
-        ]
+            for leg in result.clean_legs
+        }
+        clean_sels = {
+            (leg.selection or "").strip().lower()
+            for leg in result.clean_legs
+            if (leg.selection or "").strip()
+        }
+        out: list[WatchOut] = []
+        for w in result.watch_list:
+            key = (
+                (w.match.match_id or "").strip().lower(),
+                (w.match.selection or "").strip().lower(),
+            )
+            sel = (w.match.selection or "").strip().lower()
+            if key in clean_keys or (sel and sel in clean_sels):
+                continue
+            out.append(
+                WatchOut(
+                    match_id=w.match.match_id,
+                    player_a=w.match.player_a,
+                    player_b=w.match.player_b,
+                    selection=w.match.selection,
+                    odds=w.match.odds,
+                    reason=w.reason,
+                    h2h_win_rate=w.h2h_win_rate,
+                    h2h_meetings=w.h2h_meetings,
+                    form_note=w.form_note,
+                )
+            )
+        return out
+
+    def _is_live_auto_place(self) -> bool:
+        settings = self.get_settings()
+        return (
+            settings.execution_mode == "live" and bool(settings.live_confirmed)
+        )
+
+    def _process_qualify_ticket(
+        self,
+        *,
+        driver: Any,
+        guards: Guardrails,
+        ticket: AccaTicket,
+        balance_ngn: float,
+        live_auto: bool,
+        booking_codes: list[str],
+    ) -> AccaOut:
+        """
+        Dry-run: generate Booking Code only and persist a paper ticket.
+
+        Live Auto-Place: preflight + duplicate lock → booking code → Place Bet
+        → Confirm (with live odds band/drift re-check) → persist LIVE ticket.
+        """
+        plan = guards.size_stake(balance_ngn, share=ticket.stake_share)
+        acca_id = str(uuid.uuid4())
+        code: Optional[str] = None
+        booking_odds: Optional[float] = None
+        book_legs: list[dict[str, Any]] = []
+        placed = False
+        ticket_id: Optional[str] = None
+        place_mode = "live" if live_auto else "paper"
+        place_message = ""
+
+        if live_auto:
+            ticket_id = str(uuid.uuid4())
+            pre = guards.preflight(
+                balance_ngn=balance_ngn,
+                ticket=ticket,
+                confirm_live=True,
+                ticket_id=ticket_id,
+                require_live=True,
+            )
+            if not pre.allowed or pre.stake is None:
+                place_message = "; ".join(pre.reasons) or "preflight denied"
+                self.ledger.log_activity(
+                    f"Live auto-place skipped for {ticket.label}: {place_message}",
+                    level="warning",
+                    category="place",
+                )
+                return self._serialize_ticket(
+                    ticket,
+                    acca_id=acca_id,
+                    stake_ngn=plan.stake_ngn,
+                    booking_code=None,
+                    placed=False,
+                    ticket_id=None,
+                    place_mode="live",
+                    place_message=place_message,
+                )
+            plan = pre.stake
+
+        try:
+            # Always re-assert TT Elite page before clicking —
+            # H2H / Bet History must never leave us stranded.
+            driver.ensure_on_tt_elite_page()
+            book = driver.generate_booking_code(ticket.legs, plan.stake_ngn)
+            code = book.booking_code
+            booking_odds = float(book.total_odds or ticket.total_odds)
+            book_legs = list(book.legs or [])
+            booking_codes.append(code)
+            legs_payload = self._legs_payload_with_booking(ticket, book_legs)
+
+            if not live_auto:
+                # Dry-Run / Booking Code Only: NEVER click Place Bet.
+                ticket_id = str(uuid.uuid4())
+                self.ledger.record_open_ticket(
+                    ticket_id,
+                    booking_code=code,
+                    total_odds=ticket.total_odds,
+                    stake_ngn=plan.stake_ngn,
+                    legs=legs_payload,
+                    scan_odds=ticket.total_odds,
+                    booking_odds=booking_odds,
+                    mode="paper",
+                )
+                place_message = f"Booking code {code} captured (dry-run)"
+                return self._serialize_ticket(
+                    ticket,
+                    acca_id=acca_id,
+                    stake_ngn=plan.stake_ngn,
+                    booking_code=code,
+                    placed=False,
+                    ticket_id=ticket_id,
+                    place_mode="paper",
+                    place_message=place_message,
+                )
+
+            def _drift(expected_legs, **kwargs):
+                return guards.check_odds_drift(expected_legs, **kwargs)
+
+            place = driver.place_bet(
+                ticket.legs,
+                plan.stake_ngn,
+                drift_checker=_drift,
+                expected_total_odds=ticket.total_odds,
+                navigate=False,
+            )
+            if place.aborted or not place.placed:
+                place_message = f"Live place aborted: {place.reason}"
+                if place.drift_reasons:
+                    place_message += f" ({'; '.join(place.drift_reasons)})"
+                self.ledger.log_activity(
+                    place_message, level="warning", category="place"
+                )
+                # Still keep the booking code row as paper so the scan audit
+                # retains evidence; do not mark as LIVE.
+                paper_id = str(uuid.uuid4())
+                self.ledger.record_open_ticket(
+                    paper_id,
+                    booking_code=code,
+                    total_odds=ticket.total_odds,
+                    stake_ngn=plan.stake_ngn,
+                    legs=legs_payload,
+                    scan_odds=ticket.total_odds,
+                    booking_odds=booking_odds,
+                    mode="paper",
+                )
+                return self._serialize_ticket(
+                    ticket,
+                    acca_id=acca_id,
+                    stake_ngn=plan.stake_ngn,
+                    booking_code=code,
+                    placed=False,
+                    ticket_id=paper_id,
+                    place_mode="live",
+                    place_message=place_message,
+                )
+
+            assert ticket_id is not None
+            self.ledger.record_open_ticket(
+                ticket_id,
+                booking_code=code,
+                total_odds=float(booking_odds or ticket.total_odds),
+                stake_ngn=plan.stake_ngn,
+                legs=legs_payload,
+                scan_odds=ticket.total_odds,
+                booking_odds=booking_odds,
+                mode="live",
+            )
+            self.ledger.increment_daily_bet(plan.stake_ngn)
+            placed = True
+            place_message = f"LIVE placed — code {code}"
+            try:
+                TelegramNotifier(self.effective_settings()).alert_booking(
+                    booking_code=code or "",
+                    stake_ngn=plan.stake_ngn,
+                    ticket=ticket,
+                    mode="live",
+                    dry_run=False,
+                )
+            except Exception as exc:
+                logger.warning("Telegram live alert failed: %s", exc)
+            self.ledger.log_activity(
+                f"LIVE auto-placed {code} stake=₦{plan.stake_ngn:.2f} "
+                f"for {ticket.label}",
+                level="warning",
+                category="place",
+            )
+            return self._serialize_ticket(
+                ticket,
+                acca_id=acca_id,
+                stake_ngn=plan.stake_ngn,
+                booking_code=code,
+                placed=placed,
+                ticket_id=ticket_id,
+                place_mode="live",
+                place_message=place_message,
+            )
+        except Exception as exc:
+            logger.warning(
+                "%s during scan failed for %s: %s",
+                "Live auto-place" if live_auto else "generate_booking_code",
+                ticket.label,
+                exc,
+            )
+            place_message = str(exc)
+            self.ledger.log_activity(
+                (
+                    f"{'Live auto-place' if live_auto else 'Booking code'} "
+                    f"failed for {ticket.label}: {exc}"
+                ),
+                level="warning",
+                category="scan",
+            )
+            return self._serialize_ticket(
+                ticket,
+                acca_id=acca_id,
+                stake_ngn=plan.stake_ngn,
+                booking_code=code,
+                placed=False,
+                ticket_id=ticket_id if live_auto else None,
+                place_mode=place_mode,
+                place_message=place_message,
+            )
 
     def _run_scan_pipeline(self) -> ScanResultOut:
         settings = self.effective_settings()
@@ -820,62 +1064,26 @@ class DashboardService:
                 pending: dict[str, AccaTicket] = {}
                 stakes: dict[str, float] = {}
 
+                live_auto = self._is_live_auto_place()
                 if result.status == "QUALIFY":
-                    self._set_scan(phase="book", message="Building booking codes…")
+                    phase_msg = (
+                        "Live Auto-Place: placing qualifying accas…"
+                        if live_auto
+                        else "Building booking codes…"
+                    )
+                    self._set_scan(phase="book", message=phase_msg)
                     for ticket in result.tickets:
-                        plan = guards.size_stake(
-                            bal.available_ngn, share=ticket.stake_share
+                        acca_out = self._process_qualify_ticket(
+                            driver=driver,
+                            guards=guards,
+                            ticket=ticket,
+                            balance_ngn=bal.available_ngn,
+                            live_auto=live_auto,
+                            booking_codes=booking_codes,
                         )
-                        acca_id = str(uuid.uuid4())
-                        code: Optional[str] = None
-                        booking_odds: Optional[float] = None
-                        book_legs: list[dict[str, Any]] = []
-                        try:
-                            # Always re-assert TT Elite page before clicking —
-                            # H2H / Bet History must never leave us stranded.
-                            driver.ensure_on_tt_elite_page()
-                            book = driver.generate_booking_code(
-                                ticket.legs, plan.stake_ngn
-                            )
-                            code = book.booking_code
-                            booking_odds = float(book.total_odds or ticket.total_odds)
-                            book_legs = list(book.legs or [])
-                            booking_codes.append(code)
-                            # Persist paper/booked ticket at Book-a-Bet time so
-                            # tickets table is never empty after a QUALIFY scan.
-                            ticket_id = str(uuid.uuid4())
-                            legs_payload = self._legs_payload_with_booking(
-                                ticket, book_legs
-                            )
-                            self.ledger.record_open_ticket(
-                                ticket_id,
-                                booking_code=code,
-                                total_odds=ticket.total_odds,
-                                stake_ngn=plan.stake_ngn,
-                                legs=legs_payload,
-                                scan_odds=ticket.total_odds,
-                                booking_odds=booking_odds,
-                                mode="paper",
-                            )
-                        except Exception as exc:
-                            logger.warning(
-                                "generate_booking_code during scan failed: %s", exc
-                            )
-                            self.ledger.log_activity(
-                                f"Booking code failed for {ticket.label}: {exc}",
-                                level="warning",
-                                category="scan",
-                            )
-                        pending[acca_id] = ticket
-                        stakes[acca_id] = plan.stake_ngn
-                        accas.append(
-                            self._serialize_ticket(
-                                ticket,
-                                acca_id=acca_id,
-                                stake_ngn=plan.stake_ngn,
-                                booking_code=code,
-                            )
-                        )
+                        pending[acca_out.id] = ticket
+                        stakes[acca_out.id] = acca_out.stake_ngn
+                        accas.append(acca_out)
 
                     with self._lock:
                         self._pending_accas = pending

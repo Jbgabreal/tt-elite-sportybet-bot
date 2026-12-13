@@ -181,7 +181,8 @@ def test_kill_switch_blocks_placement_in_live_only(web_env) -> None:
     assert status["kill_switch"]["enforced"] is False
     assert "live" in status["kill_switch"]["note"].lower()
 
-    # Enable live dual-confirm; 5R must block real placement (before browser).
+    # Enable live dual-confirm; 5R policy is enforced in live, and the active
+    # trip must block real placement (before browser).
     live = client.put(
         "/api/settings",
         json={
@@ -193,6 +194,7 @@ def test_kill_switch_blocks_placement_in_live_only(web_env) -> None:
     assert live.status_code == 200
     status_live = client.get("/api/status").json()
     assert status_live["kill_switch"]["enforced"] is True
+    assert status_live["kill_switch"]["active"] is True
 
     service.set_pending_ticket_for_tests("acca-live", ticket, 1000.0)
     blocked = client.post(

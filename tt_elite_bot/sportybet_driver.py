@@ -709,25 +709,220 @@ class SportyBetDriver:
 
     # --- betslip hygiene ---
 
-    def clear_betslip(self) -> None:
+    def _click_first_visible(self, loc, *, timeout: float = 2500) -> bool:
+        """Click the first visible match of ``loc``. Returns True on success."""
         try:
-            loc = self.selectors.locate_remove_all(self.page)
-            if loc.count() > 0 and loc.first.is_visible():
-                loc.first.click(timeout=3000)
-                time.sleep(0.5)
+            count = loc.count()
+        except Exception:
+            return False
+        for i in range(min(count, 12)):
+            btn = loc.nth(i)
+            try:
+                if not btn.is_visible():
+                    continue
+                btn.click(timeout=timeout)
+                return True
+            except Exception:
+                try:
+                    btn.click(timeout=timeout, force=True)
+                    return True
+                except Exception:
+                    continue
+        return False
+
+    def _ensure_betslip_panel_ready(self) -> None:
+        """
+        Expand the betslip drawer and switch to the Betslip tab when needed.
+
+        SportyBet Nigeria often collapses the slip or leaves Cashout / My Bets
+        selected, which hides Remove All / Book a Bet / Place Bet.
+        """
+        # Prefer an explicit Betslip tab (vs Cashout / My Bets).
+        try:
+            tab = self.selectors.locate_betslip_tab(self.page)
+            if tab.count() > 0:
+                self._click_first_visible(tab, timeout=2000)
+                time.sleep(0.2)
         except Exception as exc:
-            logger.debug("Remove All click skipped: %s", exc)
+            logger.debug("Betslip tab focus skipped: %s", exc)
+
+        # If Remove All / Book a Bet still hidden, try opening the drawer.
+        try:
+            remove = self.selectors.locate_remove_all(self.page)
+            book = self.page.locator(self.selectors.book_a_bet)
+            place = self.page.locator(self.selectors.place_bet)
+            need_open = True
+            for loc in (remove, book, place):
+                try:
+                    if loc.count() > 0 and loc.first.is_visible():
+                        need_open = False
+                        break
+                except Exception:
+                    continue
+            if need_open:
+                trigger = self.selectors.locate_betslip_trigger(self.page)
+                if trigger.count() > 0:
+                    self._click_first_visible(trigger, timeout=2000)
+                    time.sleep(0.35)
+                else:
+                    # Fallback: click the count badge / panel chrome.
+                    badge = self.selectors.locate_betslip_count(self.page)
+                    if badge.count() > 0:
+                        self._click_first_visible(badge, timeout=2000)
+                        time.sleep(0.35)
+                    else:
+                        panel = self.page.locator(self.selectors.betslip_panel)
+                        if panel.count() > 0:
+                            self._click_first_visible(panel, timeout=2000)
+                            time.sleep(0.35)
+        except Exception as exc:
+            logger.debug("Betslip panel expand skipped: %s", exc)
+
+    def _confirm_remove_all_dialog(self) -> bool:
+        """Click Yes/OK/Confirm if a Remove All confirmation modal/popover appears."""
+        try:
+            loc = self.selectors.locate_remove_confirm(self.page)
+            if loc.count() == 0:
+                return False
+            clicked = self._click_first_visible(loc, timeout=2000)
+            if clicked:
+                time.sleep(0.35)
+            return clicked
+        except Exception as exc:
+            logger.debug("Remove-all confirm skipped: %s", exc)
+            return False
+
+    def _remove_betslip_legs_individually(self, *, max_rounds: int = 12) -> int:
+        """
+        Click per-leg × / trash buttons until the slip is empty or stuck.
+
+        Returns the remaining selection count.
+        """
+        for _ in range(max_rounds):
+            count = self._betslip_selection_count()
+            if count <= 0:
+                return 0
+            removed = False
+            try:
+                removers = self.selectors.locate_betslip_leg_remove(self.page)
+                if removers.count() > 0 and self._click_first_visible(
+                    removers, timeout=2000
+                ):
+                    removed = True
+                    time.sleep(0.25)
+            except Exception as exc:
+                logger.debug("Per-leg remove via CSS skipped: %s", exc)
+
+            if not removed:
+                # Fallback: × text buttons nested under betslip legs.
+                try:
+                    legs = self.page.locator(self.selectors.betslip_leg)
+                    if legs.count() > 0:
+                        close = legs.first.get_by_text(
+                            re.compile(r"^×$|^x$|^✕$", re.I)
+                        )
+                        if close.count() > 0 and self._click_first_visible(
+                            close, timeout=1500
+                        ):
+                            removed = True
+                            time.sleep(0.25)
+                except Exception as exc:
+                    logger.debug("Per-leg × remove skipped: %s", exc)
+
+            if not removed:
+                break
+        return self._betslip_selection_count()
+
+    def clear_betslip(self, *, require_empty: bool = True) -> int:
+        """
+        Clear every selection from the SportyBet betslip and verify count == 0.
+
+        Handles collapsed drawers, Betslip-tab focus, Remove All confirmation
+        modals/popovers, and falls back to per-item × / trash clicks.
+
+        Returns the final selection count (0 on success).
+        Raises RuntimeError when ``require_empty`` and the slip cannot be cleared.
+        """
+        self._close_booking_modal()
+        self._ensure_betslip_panel_ready()
+
+        before = self._betslip_selection_count()
+        if before <= 0:
+            return 0
+
+        last_error = ""
+        for attempt in range(3):
+            try:
+                self._ensure_betslip_panel_ready()
+                loc = self.selectors.locate_remove_all(self.page)
+                if loc.count() > 0:
+                    if not self._click_first_visible(loc, timeout=3000):
+                        last_error = "Remove All present but not clickable"
+                    else:
+                        time.sleep(0.35)
+                        self._confirm_remove_all_dialog()
+                        time.sleep(0.35)
+                else:
+                    last_error = "Remove All control not found"
+            except Exception as exc:
+                last_error = f"Remove All click failed: {exc}"
+                logger.info("clear_betslip Remove All attempt %s: %s", attempt + 1, exc)
+
+            count = self._betslip_selection_count()
+            if count <= 0:
+                logger.info(
+                    "Betslip cleared to 0 (was %s) after Remove All attempt %s",
+                    before,
+                    attempt + 1,
+                )
+                return 0
+
+            # Per-item fallback when Remove All leaves stale legs.
+            count = self._remove_betslip_legs_individually()
+            if count <= 0:
+                logger.info(
+                    "Betslip cleared to 0 via per-leg remove (was %s)", before
+                )
+                return 0
+            last_error = (
+                f"after attempt {attempt + 1} betslip still has {count} "
+                f"selection(s) (started with {before})"
+            )
+            logger.warning("clear_betslip incomplete: %s", last_error)
+
+        final = self._betslip_selection_count()
+        if final <= 0:
+            return 0
+        msg = (
+            f"Could not clear SportyBet betslip to 0 "
+            f"(remaining={final}, started={before}); {last_error}; "
+            f"page.url={self._page_url()!r}"
+        )
+        logger.error(msg)
+        self.screenshot("clear_betslip_failed")
+        if require_empty:
+            raise RuntimeError(msg)
+        return final
 
     def _close_booking_modal(self) -> None:
         """Dismiss the Booking Code modal if it is still open."""
         try:
             loc = self.selectors.locate_booking_modal_close(self.page)
-            if loc.count() > 0 and loc.first.is_visible():
-                loc.first.click(timeout=2000)
+            if self._click_first_visible(loc, timeout=2000):
                 time.sleep(0.3)
                 return
         except Exception as exc:
             logger.debug("Booking modal close via selector skipped: %s", exc)
+        # Text fallback — avoid bare × which collides with betslip leg removes.
+        try:
+            close_txt = self.page.get_by_text(
+                re.compile(r"^Close$|^OK$|^Done$", re.I)
+            )
+            if self._click_first_visible(close_txt, timeout=1500):
+                time.sleep(0.3)
+                return
+        except Exception as exc:
+            logger.debug("Booking modal text close skipped: %s", exc)
         # Escape is a safe no-op when no modal is focused.
         try:
             self.page.keyboard.press("Escape")
@@ -754,6 +949,19 @@ class SportyBetDriver:
         except Exception:
             pass
         return 0
+
+    def _locate_book_a_bet(self):
+        """Resolve Book a Bet after ensuring the betslip panel is visible."""
+        self._ensure_betslip_panel_ready()
+        return self.page.locator(self.selectors.book_a_bet)
+
+    def _locate_place_bet(self):
+        """Resolve Place Bet / Confirm after ensuring the betslip panel is visible."""
+        self._ensure_betslip_panel_ready()
+        place = self.page.locator(self.selectors.place_bet)
+        if place.count() == 0:
+            place = self.page.locator(self.selectors.confirm_bet)
+        return place
 
     def _row_matches_leg(self, row_text: str, leg: CleanLeg) -> bool:
         text = (row_text or "").lower()
@@ -940,13 +1148,22 @@ class SportyBetDriver:
                     )
                     continue
 
-            # Verify betslip grew OR the odds cell gained selected/active state.
+            # Prefer betslip-count growth. Selected/active alone is insufficient when
+            # stale legs already occupy the slip (count can stay flat).
             verified = False
             after_count = before_count
-            for _ in range(6):
+            looked_selected = False
+            for _ in range(8):
                 time.sleep(0.25)
                 after_count = self._betslip_selection_count()
-                if after_count > before_count or self._button_looks_selected(btn):
+                looked_selected = self._button_looks_selected(btn)
+                if after_count > before_count:
+                    verified = True
+                    break
+                # Only accept selected-state when the slip was empty before click
+                # (count locator can lag on the first leg). Never accept selected
+                # alone when stale legs already occupy the slip.
+                if looked_selected and before_count == 0:
                     verified = True
                     break
             if verified:
@@ -965,7 +1182,7 @@ class SportyBetDriver:
             last_click_error = (
                 f"clicked side_index={side} live_odds={live_odds} but betslip "
                 f"count stayed {after_count} (was {before_count}) and button "
-                "not marked selected"
+                f"{'marked' if looked_selected else 'not marked'} selected"
             )
 
         page_url = self._page_url() or "<unknown>"
@@ -1060,23 +1277,38 @@ class SportyBetDriver:
         else:
             self.ensure_on_tt_elite_page(force=False)
         self.assert_session_ok()
-        self.clear_betslip()
+        self.clear_betslip(require_empty=True)
         for leg in legs:
             self._click_selection(leg)
             time.sleep(0.3)
+
+        slip_count = self._betslip_selection_count()
+        if slip_count < len(legs):
+            raise RuntimeError(
+                f"Betslip has {slip_count} selection(s) after clicking "
+                f"{len(legs)} leg(s); page.url={self._page_url()!r}"
+            )
 
         if require_stake:
             self.set_stake(stake_ngn)
             time.sleep(0.3)
 
         # Click Book a Bet (do NOT require stake input for dry-run / booking codes)
-        book_btn = self.page.locator(self.selectors.book_a_bet)
+        book_btn = self._locate_book_a_bet()
         if book_btn.count() == 0:
             self.screenshot("book_bet_missing")
             raise RuntimeError(
-                f"Book a Bet button not found; page.url={self._page_url()!r}"
+                f"Book a Bet button not found; page.url={self._page_url()!r}; "
+                f"betslip_count={self._betslip_selection_count()}"
             )
-        book_btn.first.click(timeout=5000)
+        try:
+            book_btn.first.scroll_into_view_if_needed(timeout=2000)
+        except Exception:
+            pass
+        try:
+            book_btn.first.click(timeout=5000)
+        except Exception:
+            book_btn.first.click(timeout=5000, force=True)
         # Wait for the 6-char Booking Code to render in the modal.
         code = ""
         deadline = time.time() + 8.0
@@ -1095,7 +1327,10 @@ class SportyBetDriver:
 
         shot = self.screenshot(f"booking_{code or 'unknown'}")
         self._close_booking_modal()
-        self.clear_betslip()
+        try:
+            self.clear_betslip(require_empty=False)
+        except Exception as exc:
+            logger.warning("Post-booking clear_betslip skipped: %s", exc)
 
         if not code or len(code) != 6:
             raise RuntimeError(f"Failed to capture 6-char booking code (got {code!r})")
@@ -1332,7 +1567,7 @@ class SportyBetDriver:
         else:
             self.ensure_on_tt_elite_page(force=False)
         self.assert_session_ok()
-        self.clear_betslip()
+        self.clear_betslip(require_empty=True)
         for leg in legs:
             self._click_selection(leg)
             time.sleep(0.3)
@@ -1356,6 +1591,19 @@ class SportyBetDriver:
                 if not matched.get("odds"):
                     matched["odds"] = leg.odds
 
+        if len(slip_legs) != len(legs):
+            shot = self.screenshot("place_bet_leg_count_mismatch")
+            self.clear_betslip(require_empty=False)
+            return PlaceResult(
+                placed=False,
+                aborted=True,
+                reason=(
+                    f"Betslip leg count mismatch: slip={len(slip_legs)} "
+                    f"expected={len(legs)}"
+                ),
+                screenshot_path=shot,
+            )
+
         drift = drift_checker(
             legs,
             slip_legs=slip_legs,
@@ -1365,7 +1613,7 @@ class SportyBetDriver:
         )
         if not drift.ok:
             shot = self.screenshot("odds_drift_abort")
-            self.clear_betslip()
+            self.clear_betslip(require_empty=False)
             return PlaceResult(
                 placed=False,
                 aborted=True,
@@ -1375,20 +1623,29 @@ class SportyBetDriver:
             )
 
         # Confirm / Place Bet
-        place = self.page.locator(self.selectors.place_bet)
-        if place.count() == 0:
-            place = self.page.locator(self.selectors.confirm_bet)
+        place = self._locate_place_bet()
         if place.count() == 0:
             shot = self.screenshot("place_bet_missing")
-            self.clear_betslip()
+            self.clear_betslip(require_empty=False)
             return PlaceResult(
                 placed=False,
                 aborted=True,
-                reason="Place/Confirm button not found",
+                reason=(
+                    f"Place/Confirm button not found; "
+                    f"page.url={self._page_url()!r}; "
+                    f"betslip_count={self._betslip_selection_count()}"
+                ),
                 screenshot_path=shot,
             )
 
-        place.first.click(timeout=5000)
+        try:
+            place.first.scroll_into_view_if_needed(timeout=2000)
+        except Exception:
+            pass
+        try:
+            place.first.click(timeout=5000)
+        except Exception:
+            place.first.click(timeout=5000, force=True)
         time.sleep(0.8)
         # Optional second confirm
         try:
@@ -1409,7 +1666,7 @@ class SportyBetDriver:
                 )
                 if not drift2.ok:
                     shot = self.screenshot("odds_drift_abort_preconfirm")
-                    self.clear_betslip()
+                    self.clear_betslip(require_empty=False)
                     return PlaceResult(
                         placed=False,
                         aborted=True,
@@ -1417,11 +1674,18 @@ class SportyBetDriver:
                         screenshot_path=shot,
                         drift_reasons=list(drift2.reasons),
                     )
-                confirm.first.click(timeout=5000)
+                try:
+                    confirm.first.click(timeout=5000)
+                except Exception:
+                    confirm.first.click(timeout=5000, force=True)
         except Exception as exc:
             logger.debug("Second confirm skipped: %s", exc)
 
         shot = self.screenshot("place_bet_done")
+        try:
+            self.clear_betslip(require_empty=False)
+        except Exception as exc:
+            logger.debug("Post-place clear_betslip skipped: %s", exc)
         return PlaceResult(
             placed=True,
             aborted=False,

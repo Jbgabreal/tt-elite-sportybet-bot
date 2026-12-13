@@ -20,7 +20,8 @@ class KillSwitchOut(BaseModel):
     streak: int
     max_streak: int
     reason: str = ""
-    # True when 5R halt will block scans/placement (live automated mode only).
+    # True when Live Auto-Place is on (execution_mode=live + confirmed), so the
+    # 5R policy will block scans/placement if/when the streak trips.
     enforced: bool = False
     note: str = (
         "5R halt is enforced in live automated mode only; "
@@ -112,6 +113,11 @@ class AccaOut(BaseModel):
     stake_ngn: float
     stake_share: float
     legs: list[LegOut]
+    # Populated when Live Auto-Place submits during a scan.
+    placed: bool = False
+    ticket_id: Optional[str] = None
+    place_mode: Optional[str] = None  # paper | dry_run | live
+    place_message: str = ""
 
 
 class WatchOut(BaseModel):
