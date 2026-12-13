@@ -4,6 +4,27 @@
   let pendingPlaceId = null;
   let pollTimer = null;
   let statusTimer = null;
+  /** Last scan.finished_at seen from /api/status — used to refresh data only on change. */
+  let lastScanFinishedAt = null;
+  let lastScanRunning = false;
+  /** True when the user has edited settings inputs since the last apply/save. */
+  let settingsDirty = false;
+  /** Defer scan-result re-render while Place Bet modal is open. */
+  let deferredScanRefresh = false;
+  let dataRefreshInFlight = false;
+
+  const SETTINGS_FIELD_IDS = [
+    "auto-scan",
+    "auto-interval",
+    "execution-mode",
+    "stake-pct",
+    "prefer-two-folds",
+    "chase-streaks",
+    "loss-streak-override",
+    "sync-loss-streak",
+    "live-phrase",
+    "live-checkbox",
+  ];
 
   function toast(msg) {
     const el = $("toast");
@@ -189,6 +210,27 @@
   function closePlaceModal() {
     pendingPlaceId = null;
     $("place-modal").classList.remove("on");
+    if (deferredScanRefresh) {
+      deferredScanRefresh = false;
+      refreshScanResult().catch((err) => toast(err.message));
+    }
+  }
+
+  function isPlaceModalOpen() {
+    return $("place-modal").classList.contains("on");
+  }
+
+  function markSettingsDirty() {
+    settingsDirty = true;
+  }
+
+  function wireSettingsDirtyTracking() {
+    SETTINGS_FIELD_IDS.forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      const evt = el.tagName === "SELECT" || el.type === "checkbox" ? "change" : "input";
+      el.addEventListener(evt, markSettingsDirty);
+    });
   }
 
   function escapeHtml(s) {
@@ -200,6 +242,7 @@
   }
 
   function applySettings(settings) {
+    if (settingsDirty) return;
     $("auto-scan").checked = !!settings.auto_scan_enabled;
     $("auto-interval").value = settings.auto_scan_interval_minutes;
     $("execution-mode").value = settings.execution_mode;
@@ -209,7 +252,11 @@
     $("chase-streaks").checked = !!settings.strategy.chase_same_day_streaks;
   }
 
-  function renderStatus(status) {
+  /**
+   * Update status chrome (session, kill switch, scan badge, countdown).
+   * Settings form sync is opt-in so the 5s poll does not clobber unsaved edits.
+   */
+  function renderStatus(status, { syncSettings = false } = {}) {
     const sess = status.session;
     $("session-status").innerHTML = `<span class="badge ${badgeForSession(sess.status)}">${escapeHtml(sess.status)}</span>`;
     $("session-balance").textContent = naira(sess.balance_ngn ?? status.balance_ngn);
@@ -235,7 +282,9 @@
       ? "Telegram: configured (token never shown)"
       : "Telegram: not configured — set TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID in .env";
 
-    applySettings(status.settings);
+    if (syncSettings) {
+      applySettings(status.settings);
+    }
 
     const scan = status.scan;
     $("scan-badge").textContent = scan.phase || "idle";
@@ -257,6 +306,43 @@
     if (scan.pass_reason) {
       $("pass-box").textContent = `PASS window: ${scan.pass_reason}`;
     }
+  }
+
+  /**
+   * Lightweight data refresh after a background (or other-tab) scan finishes.
+   * Skips /api/status settings form overwrite; defers scan lists if Place Bet is open.
+   */
+  async function refreshDataAfterScan() {
+    if (dataRefreshInFlight) return;
+    dataRefreshInFlight = true;
+    try {
+      const history = await api("/api/history");
+      renderHistory(history);
+      if (isPlaceModalOpen()) {
+        deferredScanRefresh = true;
+      } else {
+        await refreshScanResult();
+      }
+    } finally {
+      dataRefreshInFlight = false;
+    }
+  }
+
+  /**
+   * Detect scan completion via finished_at / running edge without fetching
+   * /api/scan/result or /api/history on every status tick.
+   */
+  function noteScanStateFromStatus(status) {
+    const scan = status.scan || {};
+    const finishedAt = scan.finished_at || null;
+    const running = !!scan.running;
+    const finishedChanged = Boolean(finishedAt && finishedAt !== lastScanFinishedAt);
+    const justFinished = lastScanRunning && !running;
+    lastScanFinishedAt = finishedAt;
+    lastScanRunning = running;
+    // Manual Scan Now uses pollScanWhileRunning → refreshAll; avoid a duplicate fetch.
+    if (pollTimer) return false;
+    return finishedChanged || justFinished;
   }
 
   function renderHistory(hist) {
@@ -372,10 +458,17 @@
       api("/api/history"),
       api("/api/activity"),
     ]);
-    renderStatus(status);
+    lastScanFinishedAt = (status.scan && status.scan.finished_at) || null;
+    lastScanRunning = !!(status.scan && status.scan.running);
+    // Respect in-progress settings edits (e.g. scan finished while typing).
+    renderStatus(status, { syncSettings: !settingsDirty });
     renderHistory(history);
     renderActivity(activity.items || []);
-    await refreshScanResult();
+    if (isPlaceModalOpen()) {
+      deferredScanRefresh = true;
+    } else {
+      await refreshScanResult();
+    }
   }
 
   async function pollScanWhileRunning() {
@@ -499,6 +592,7 @@
       $("live-phrase").value = "";
       $("live-checkbox").checked = false;
       $("sync-loss-streak").checked = false;
+      settingsDirty = false;
       await refreshAll();
       toast("Settings saved");
     } catch (err) {
@@ -541,9 +635,23 @@
     }
   });
 
+  wireSettingsDirtyTracking();
   refreshAll().catch((err) => toast(err.message));
   statusTimer = setInterval(() => {
-    api("/api/status").then(renderStatus).catch(() => {});
+    api("/api/status")
+      .then(async (status) => {
+        const needsDataRefresh = noteScanStateFromStatus(status);
+        // Never overwrite unsaved settings edits from the lightweight poll.
+        renderStatus(status, { syncSettings: false });
+        if (needsDataRefresh) {
+          try {
+            await refreshDataAfterScan();
+          } catch (err) {
+            toast(err.message || "Failed to refresh after scan");
+          }
+        }
+      })
+      .catch(() => {});
     api("/api/activity").then((a) => renderActivity(a.items || [])).catch(() => {});
   }, 5000);
 })();

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,14 @@ from tt_elite_bot.web.app import create_app
 from tt_elite_bot.web.schemas import LIVE_CONFIRM_PHRASE
 from tt_elite_bot.web.service import DashboardService
 from tests.conftest import make_match
+
+DASHBOARD_JS = (
+    Path(__file__).resolve().parents[1]
+    / "tt_elite_bot"
+    / "web"
+    / "static"
+    / "dashboard.js"
+)
 
 
 @pytest.fixture
@@ -290,3 +299,78 @@ def test_scan_result_injection_roundtrip(web_env) -> None:
     assert out.clean_legs
     assert len(out.clean_legs) >= 2
     assert {leg.selection for leg in out.clean_legs} >= {"A1", "A2"}
+
+
+def test_status_exposes_scan_finished_at_after_result(web_env) -> None:
+    """Dashboard poll uses scan.finished_at to refresh lists without hammering result APIs."""
+    client, service, settings = web_env
+    before = client.get("/api/status").json()
+    assert "finished_at" in before["scan"]
+    assert before["scan"]["finished_at"] is None
+
+    cands = [
+        make_match("A1", "B1", "A1", 1.80, mid="m1"),
+        make_match("A2", "B2", "A2", 1.90, mid="m2"),
+    ]
+    result = evaluate_window(cands, settings)
+    service.inject_scan_result_for_tests(result, balance_ngn=10_000)
+
+    after = client.get("/api/status").json()
+    assert after["scan"]["running"] is False
+    assert after["scan"]["finished_at"]
+    assert after["scan"]["last_status"] == result.status
+    # Result endpoint still serves the injected payload for the follow-up refresh.
+    scan_result = client.get("/api/scan/result").json()
+    assert scan_result["status"] == result.status
+    assert scan_result["clean_legs"]
+
+
+def test_status_finished_at_changes_across_scans(web_env) -> None:
+    import time
+
+    client, service, settings = web_env
+    cands = [
+        make_match("A1", "B1", "A1", 1.80, mid="m1"),
+        make_match("A2", "B2", "A2", 1.90, mid="m2"),
+    ]
+    result = evaluate_window(cands, settings)
+    service.inject_scan_result_for_tests(result, balance_ngn=10_000)
+    first = client.get("/api/status").json()["scan"]["finished_at"]
+    assert first
+    time.sleep(0.002)
+    service.inject_scan_result_for_tests(result, balance_ngn=11_000)
+    second = client.get("/api/status").json()["scan"]["finished_at"]
+    assert second
+    assert second != first
+
+
+def test_dashboard_js_refreshes_on_finished_at_not_every_status_tick() -> None:
+    """Static contract: background poll refreshes data only when scan.finished_at changes."""
+    text = DASHBOARD_JS.read_text(encoding="utf-8")
+    assert "lastScanFinishedAt" in text
+    assert "noteScanStateFromStatus" in text
+    assert "refreshDataAfterScan" in text
+    assert "settingsDirty" in text
+    assert "deferredScanRefresh" in text
+    assert "wireSettingsDirtyTracking" in text
+    # statusTimer must detect completion and sync chrome without applying settings.
+    assert "statusTimer = setInterval" in text
+    assert "noteScanStateFromStatus(status)" in text
+    assert "renderStatus(status, { syncSettings: false })" in text
+    assert "needsDataRefresh" in text
+    # refreshDataAfterScan pulls history + scan result only on change.
+    assert re.search(
+        r"async function refreshDataAfterScan\(\)\s*\{.*?api\(\"/api/history\"\)",
+        text,
+        re.DOTALL,
+    )
+    assert "finishedAt !== lastScanFinishedAt" in text
+    # Guard: unsaved settings edits and open Place Bet modal must be respected.
+    assert "if (settingsDirty) return;" in text
+    assert "isPlaceModalOpen()" in text
+    assert "syncSettings: !settingsDirty" in text
+    # Old bug: status poll must not call renderStatus(status) alone (which applied settings).
+    assert not re.search(
+        r"api\(\"/api/status\"\)\.then\(renderStatus\)",
+        text,
+    )
