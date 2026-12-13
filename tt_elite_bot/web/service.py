@@ -1602,6 +1602,16 @@ class DashboardService:
                 rejected=rejected,
             )
             self._last_result = out
+            self._scan = self._scan.model_copy(
+                update={
+                    "running": False,
+                    "phase": "done",
+                    "message": result.reason or result.status,
+                    "finished_at": _iso(_utc_now()),
+                    "last_status": result.status,
+                    "pass_reason": result.reason if result.status == "PASS" else None,
+                }
+            )
         return out
 
     def set_pending_ticket_for_tests(
