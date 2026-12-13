@@ -34,7 +34,7 @@
             <span class="value" id="session-balance">—</span>
           </div>
           <div class="stat">
-            <span class="label">Next 10% stake</span>
+            <span class="label">Next stake</span>
             <span class="value" id="session-stake">—</span>
           </div>
         </div>
@@ -103,7 +103,7 @@
         <div class="field-grid" style="margin-top:0.5rem">
           <div class="field">
             <label for="stake-pct">Stake % of available NGN</label>
-            <input id="stake-pct" type="number" step="0.01" min="0.01" max="1" value="0.10" />
+            <input id="stake-pct" type="number" step="0.005" min="0.01" max="1" value="0.025" />
           </div>
           <div class="toggle-row">
             <div>
@@ -120,10 +120,11 @@
           </div>
           <label class="hint"><input type="checkbox" id="sync-loss-streak" /> Sync streak from Bet History on next Refresh</label>
           <div class="hint">
-            Ban ≤ 1.35 · allowed bands 1.45–1.66 &amp; 1.80–1.99 · exclude 1.67–1.79 trap ·
-            max 1.99 · negative-drift veto +0.08 · min acca 3.00+ · prefer clean 2-folds ·
+            Ban ≤ 1.35 · continuous allowed band 1.45–1.99 (hard 2.00+ cap) ·
+            negative-drift veto +0.08 · min acca 3.00+ · prefer clean 2-folds ·
+            veto first-match-of-day (0-0) + same-day net ≤ -2 · soft prefer net ≥ +2 ·
             recent H2H ~65%+ across ≥4 · all-time floor ≥52% when ≥20 meetings ·
-            reject thin 3-2 set margins · stale &gt;21d soft all-time · no streak chase
+            reject thin 3-2 set margins · stale &gt;21d soft all-time · default stake 2.5%
           </div>
           <label class="hint"><input type="checkbox" id="prefer-two-folds" checked /> Prefer clean 2-folds over stretched 3-folds</label>
           <label class="hint"><input type="checkbox" id="chase-streaks" /> Chase same-day 1–2 match streaks (off by default)</label>
@@ -139,7 +140,8 @@
 
       <section class="panel history" aria-labelledby="history-title">
         <h2 id="history-title">Bet History, Ledger &amp; Activity</h2>
-        <p class="sub">Recent scans, booking codes, settled tickets, scorelines, and live log.</p>
+        <p class="sub">Recent scans, booking codes, settled tickets, logged-leg stats, scorelines, and live log.</p>
+        <div class="pnl" id="leg-stats-row"></div>
         <div class="pnl" id="pnl-row"></div>
         <div id="ticket-list" class="ticket-list"></div>
         <h2 style="margin-top:1rem;font-size:1.05rem">Activity Log</h2>

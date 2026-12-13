@@ -35,10 +35,11 @@ class Settings(BaseSettings):
     min_leg_odds: float = 1.45
     max_leg_odds: float = 1.99
     banned_short_odds: float = 1.35
-    # Mid-band trap between the two allowed sweet-spot windows
-    # (1.45–1.66 and 1.80–1.99). Inclusive on both ends.
-    excluded_odds_min: float = 1.67
-    excluded_odds_max: float = 1.79
+    # Mid-band exclusion (legacy 1.67–1.79 trap). Disabled when min > max.
+    # Forensic audit v2: reopen continuous 1.45–1.99; keep fields for
+    # backward-compatible settings JSON / env overrides.
+    excluded_odds_min: float = 0.0
+    excluded_odds_max: float = -1.0
     # Sharp-money warning: reject if current odds drifted upward by this
     # much vs the earliest pre-match price observed for (game_id, side).
     max_negative_drift: float = 0.08
@@ -46,7 +47,8 @@ class Settings(BaseSettings):
     preferred_acca_odds: float = 4.00
 
     # Prefer clean 2-folds (3.00+) over stretching to a 3rd coin-flip leg
-    # just to chase 4.00–5.00+.
+    # just to chase 4.00–5.00+. When True, 3-folds are only used if no
+    # 2-leg combo clears min_acca_odds.
     prefer_two_folds: bool = True
     max_acca_legs: int = 3
 
@@ -84,10 +86,18 @@ class Settings(BaseSettings):
     max_stale_h2h_days: int = 21
     stale_h2h_min_all_time_win_rate: float = 0.55
 
-    # Same-day form is a veto (0–3 sweeps / collapses), not a chase signal.
+    # Same-day form: hard vetoes (first match / cold net) + soft hot ranking.
+    # chase_same_day_streaks remains off — hot form is a ranking preference only.
     chase_same_day_streaks: bool = False
+    # Reject when (today_wins - today_losses) <= this threshold (default -2).
+    same_day_net_veto_max: int = -2
+    # Soft ranking boost when same-day net >= this threshold (default +2).
+    same_day_hot_net_min: int = 2
+    # Fail closed on unverifiable same-day form when H2H/PongData is wired.
+    same_day_form_fail_closed: bool = True
 
-    stake_pct: float = 0.10
+    # Forensic audit v2: lower default bankroll risk while logging 100+ legs.
+    stake_pct: float = 0.025
     min_stake_ngn: float = 100.0
     max_stake_ngn: float = 50_000.0
 

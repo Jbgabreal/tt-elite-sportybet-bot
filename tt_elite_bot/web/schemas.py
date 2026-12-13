@@ -34,12 +34,13 @@ class TelegramStatusOut(BaseModel):
 
 
 class StrategySettingsOut(BaseModel):
-    stake_pct: float = 0.10
+    stake_pct: float = 0.025
     banned_short_odds: float = 1.35
     min_leg_odds: float = 1.45
     max_leg_odds: float = 1.99
-    excluded_odds_min: float = 1.67
-    excluded_odds_max: float = 1.79
+    # Disabled mid-band exclusion (min > max). Legacy 1.67–1.79 retired.
+    excluded_odds_min: float = 0.0
+    excluded_odds_max: float = -1.0
     max_negative_drift: float = 0.08
     min_acca_odds: float = 3.00
     preferred_acca_odds: float = 4.00
@@ -57,6 +58,9 @@ class StrategySettingsOut(BaseModel):
     max_stale_h2h_days: int = 21
     stale_h2h_min_all_time_win_rate: float = 0.55
     chase_same_day_streaks: bool = False
+    same_day_net_veto_max: int = -2
+    same_day_hot_net_min: int = 2
+    same_day_form_fail_closed: bool = True
     max_consecutive_losses: int = 5
 
 
@@ -173,6 +177,21 @@ class HistoryOut(BaseModel):
     scorelines: list[dict[str, Any]]
     scans: list[dict[str, Any]]
     pnl: dict[str, Any]
+    leg_stats: dict[str, Any] = Field(default_factory=dict)
+
+
+class LegStatsOut(BaseModel):
+    logged_legs: int = 0
+    qualified_legs: int = 0
+    rejected_legs: int = 0
+    settled_legs: int = 0
+    wins: int = 0
+    losses: int = 0
+    win_rate: Optional[float] = None
+    implied_rate: Optional[float] = None
+    roi: Optional[float] = None
+    target_legs: int = 100
+    progress_pct: float = 0.0
 
 
 class ActivityOut(BaseModel):

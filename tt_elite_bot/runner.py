@@ -151,6 +151,8 @@ class Runner:
 
     def _record_scan_audit(self, result: StrategyResult) -> None:
         """Persist PASS/QUALIFY window summary for later odds-band audits."""
+        from tt_elite_bot.strategy import serialize_evaluated_legs
+
         clean_legs = [
             {
                 "match": f"{leg.match.player_a} vs {leg.match.player_b}",
@@ -160,6 +162,9 @@ class Runner:
                 "h2h_win_rate": leg.h2h_win_rate,
                 "h2h_meetings": leg.h2h_meetings,
                 "h2h_strong": leg.h2h_strong,
+                "same_day_wins": leg.same_day_wins,
+                "same_day_losses": leg.same_day_losses,
+                "same_day_net": leg.same_day_net,
             }
             for leg in result.clean_legs
         ]
@@ -206,8 +211,10 @@ class Runner:
                 watch=watch,
                 clean_legs=clean_legs,
                 rejected=rejected,
+                evaluated_legs=serialize_evaluated_legs(result),
                 source="cli",
             )
+            self.ledger.settle_outcomes_from_scorelines()
         except Exception as exc:
             logger.warning("scan audit persistence failed: %s", exc)
 
@@ -238,27 +245,49 @@ class Runner:
             return RunReport(status="SKIP", messages=messages)
 
         stake = decision.stake.stake_ngn
-        legs_payload = [
-            {
-                "match_id": leg.match_id,
-                "player_a": leg.match.player_a,
-                "player_b": leg.match.player_b,
-                "selection": leg.selection,
-                "odds": leg.odds,
-            }
-            for leg in ticket.legs
-        ]
+
+        def _legs_payload(book_legs: list) -> list[dict]:
+            payload: list[dict] = []
+            for i, leg in enumerate(ticket.legs):
+                booked = book_legs[i] if i < len(book_legs) else {}
+                scan_odds = float(leg.odds)
+                try:
+                    booking_odds = float(booked.get("odds") or scan_odds)
+                except (TypeError, ValueError):
+                    booking_odds = scan_odds
+                payload.append(
+                    {
+                        "match_id": leg.match_id,
+                        "game_id": leg.match.game_id,
+                        "player_a": leg.match.player_a,
+                        "player_b": leg.match.player_b,
+                        "selection": leg.selection,
+                        "odds": scan_odds,
+                        "scan_odds": scan_odds,
+                        "booking_odds": booking_odds,
+                        "odds_drift": round(booking_odds - scan_odds, 4),
+                        "start_time": leg.match.start_time,
+                        "same_day_wins": leg.same_day_wins,
+                        "same_day_losses": leg.same_day_losses,
+                        "same_day_net": leg.same_day_net,
+                    }
+                )
+            return payload
 
         try:
             if dry_run:
                 book = driver.generate_booking_code(ticket.legs, stake)
                 codes.append(book.booking_code)
+                booking_odds = float(book.total_odds or ticket.total_odds)
                 self.ledger.record_open_ticket(
                     ticket_id,
                     booking_code=book.booking_code,
                     total_odds=ticket.total_odds,
                     stake_ngn=stake,
-                    legs=legs_payload,
+                    legs=_legs_payload(list(book.legs or [])),
+                    scan_odds=ticket.total_odds,
+                    booking_odds=booking_odds,
+                    mode="dry_run",
                 )
                 self.ledger.increment_daily_bet(stake)
                 self.notifier.alert_booking(
@@ -275,6 +304,7 @@ class Runner:
                 # Live: still generate booking code first for the alert, then place
                 book = driver.generate_booking_code(ticket.legs, stake)
                 codes.append(book.booking_code)
+                booking_odds = float(book.total_odds or ticket.total_odds)
 
                 def _drift(expected_legs, **kwargs):
                     return self.guardrails.check_odds_drift(expected_legs, **kwargs)
@@ -298,7 +328,10 @@ class Runner:
                     booking_code=book.booking_code,
                     total_odds=ticket.total_odds,
                     stake_ngn=stake,
-                    legs=legs_payload,
+                    legs=_legs_payload(list(book.legs or [])),
+                    scan_odds=ticket.total_odds,
+                    booking_odds=booking_odds,
+                    mode="live",
                 )
                 self.ledger.increment_daily_bet(stake)
                 self.notifier.alert_booking(

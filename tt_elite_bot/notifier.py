@@ -80,10 +80,10 @@ class TelegramNotifier:
         mode: str,
         dry_run: bool,
     ) -> bool:
-        """Booking Code + exact 10% NGN stake at the top of qualifying alerts."""
+        """Booking Code + exact NGN stake at the top of qualifying alerts."""
         lines = [
             f"<b>BOOKING CODE: {booking_code}</b>",
-            f"<b>STAKE: ₦{stake_ngn:,.2f}</b> (10% risk share={ticket.stake_share:.0%})",
+            f"<b>STAKE: ₦{stake_ngn:,.2f}</b> (risk share={ticket.stake_share:.0%})",
             "",
             f"Mode: <code>{mode}</code>{' (DRY-RUN — zero money placed)' if dry_run else ''}",
             f"Total odds: <b>{ticket.total_odds:.2f}</b>",

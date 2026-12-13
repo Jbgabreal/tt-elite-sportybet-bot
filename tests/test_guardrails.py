@@ -40,28 +40,30 @@ class TestModeGate:
 
 
 class TestStakeSizing:
-    def test_ten_percent_of_balance(self, tmp_settings: Settings, ledger: Ledger) -> None:
+    def test_two_point_five_percent_of_balance(
+        self, tmp_settings: Settings, ledger: Ledger
+    ) -> None:
         g = Guardrails(tmp_settings, ledger)
         plan = g.size_stake(100_000)
-        assert plan.stake_ngn == 10_000
+        assert plan.stake_ngn == 2_500  # 2.5% default
         assert not plan.capped
 
     def test_hard_ceiling(self, tmp_settings: Settings, ledger: Ledger) -> None:
         g = Guardrails(tmp_settings, ledger)
-        plan = g.size_stake(2_000_000)  # 10% = 200k → capped at 50k
+        plan = g.size_stake(3_000_000)  # 2.5% = 75k → capped at 50k
         assert plan.stake_ngn == 50_000
         assert plan.capped
 
     def test_floor(self, tmp_settings: Settings, ledger: Ledger) -> None:
         g = Guardrails(tmp_settings, ledger)
-        plan = g.size_stake(500)  # 10% = 50 → floor 100
+        plan = g.size_stake(500)  # 2.5% = 12.5 → floor 100
         assert plan.stake_ngn == 100
         assert plan.floored
 
     def test_share_split(self, tmp_settings: Settings, ledger: Ledger) -> None:
         g = Guardrails(tmp_settings, ledger)
         plan = g.size_stake(100_000, share=0.5)
-        assert plan.stake_ngn == 5_000
+        assert plan.stake_ngn == 1_250
 
 
 class TestKillSwitch:

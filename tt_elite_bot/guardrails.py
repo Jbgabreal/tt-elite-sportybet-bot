@@ -99,8 +99,8 @@ class Guardrails:
 
     def size_stake(self, balance_ngn: float, share: float = 1.0) -> StakePlan:
         """
-        10% of current live available NGN balance, split by share across tickets,
-        capped by MAX_STAKE_NGN and floored by MIN_STAKE_NGN.
+        stake_pct of current live available NGN balance, split by share across
+        tickets, capped by MAX_STAKE_NGN and floored by MIN_STAKE_NGN.
         """
         if balance_ngn < 0:
             balance_ngn = 0.0
@@ -200,8 +200,8 @@ class Guardrails:
     ) -> DriftCheckResult:
         """
         Abort without placing if:
-        - any leg live odds leave allowed bands (1.45–1.66 / 1.80–1.99)
-          or enter the 1.67–1.79 dead zone / banned short / ≥2.00
+        - any leg live odds leave the allowed band (1.45–1.99 by default)
+          or hit a configured mid-band exclusion / banned short / ≥2.00
         - any leg drifted ≥ max_negative_drift vs the scanned qualified price
         - any leg odds <= banned_short_odds (1.35)
         - total odds < min_acca_odds (3.00)
