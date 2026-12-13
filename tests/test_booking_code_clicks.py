@@ -245,13 +245,12 @@ class TestClickSelectionByGameId:
         assert page.locator(".bs-item").count() == 1
         assert "1.52" in page.locator(".bs-item").first.inner_text()
 
-    def test_dead_zone_tick_1_66_to_1_69_aborts_click(
+    def test_former_dead_zone_tick_1_66_to_1_69_allowed(
         self, sporty_page, tmp_settings: Settings
     ) -> None:
-        """Kotwica regression: scanned 1.66 drifted to 1.69 in the banned band."""
+        """Forensic v2: 1.69 is inside continuous 1.45–1.99 (trap retired)."""
         page, context = sporty_page
         driver = _driver_on_page(tmp_settings, page, context)
-        # Reuse home button on 13905 — tick into the 1.67–1.79 dead zone.
         _tick_odds_on_page(page, "13905", 0, "1.69")
         leg = CleanLeg(
             match=make_match(
@@ -264,12 +263,32 @@ class TestClickSelectionByGameId:
                 side_index=0,
             )
         )
+        driver._click_selection(leg)
+        assert page.locator(".bs-item").count() == 1
+
+    def test_ceiling_tick_to_2_00_aborts_click(
+        self, sporty_page, tmp_settings: Settings
+    ) -> None:
+        """Hard 2.00+ cap still aborts Winner click at booking time."""
+        page, context = sporty_page
+        driver = _driver_on_page(tmp_settings, page, context)
+        _tick_odds_on_page(page, "13905", 0, "2.05")
+        leg = CleanLeg(
+            match=make_match(
+                "Mucha, Grzegorz",
+                "Panczyk, Adrian",
+                "Mucha, Grzegorz",
+                1.90,
+                mid="id:13905|a",
+                game_id="13905",
+                side_index=0,
+            )
+        )
         with pytest.raises(RuntimeError) as excinfo:
             driver._click_selection(leg)
         msg = str(excinfo.value)
         assert "Live odds re-validation failed" in msg
-        assert "1.69" in msg
-        assert "excluded_odds_band" in msg
+        assert "2.05" in msg
         assert page.locator(".bs-item").count() == 0
 
     def test_rich_diagnostics_when_game_missing(

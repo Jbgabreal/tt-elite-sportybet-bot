@@ -827,6 +827,54 @@ class PongdataScoreline:
     player_id: str = ""
 
 
+@dataclass(frozen=True)
+class SameDayForm:
+    """
+    Player-level same-day W–L across all opponents (not just this H2H).
+
+    ``status``:
+    - ``verified`` — PongData player matches were fetched successfully
+      (including a genuine empty / 0-0 first-match-of-day result)
+    - ``unknown`` — player id / matches page could not be resolved cleanly
+    """
+
+    player: str
+    wins: int = 0
+    losses: int = 0
+    status: str = "unknown"  # verified | unknown
+
+    @property
+    def meetings(self) -> int:
+        return self.wins + self.losses
+
+    @property
+    def net(self) -> int:
+        return self.wins - self.losses
+
+    @property
+    def verified(self) -> bool:
+        return self.status == "verified"
+
+
+def same_day_form_from_scorelines(
+    rows: Sequence[PongdataScoreline],
+    player: str,
+    *,
+    status: str = "verified",
+) -> SameDayForm:
+    """Aggregate W–L from today's finished PongData scorelines for ``player``."""
+    wins = 0
+    losses = 0
+    for row in rows:
+        if row.score_player > row.score_opponent:
+            wins += 1
+        elif row.score_player < row.score_opponent:
+            losses += 1
+    return SameDayForm(
+        player=player, wins=wins, losses=losses, status=status
+    )
+
+
 def _assign_pongdata_ids(
     name_a: str, name_b: str, id1: str, id2: str
 ) -> tuple[Optional[str], Optional[str]]:
@@ -1908,13 +1956,15 @@ class H2HClient:
         candidates: Sequence[object],
     ) -> int:
         """
-        Record today's 0–3 / 3–0 set scorelines from pongdata into the ledger.
+        Record today's finished PongData scorelines + same-day W–L into ledger.
 
-        Uses SportyBet display names from ``candidates`` so session-learning
-        vetoes match ``selection`` strings exactly. Returns number of sweeps
-        recorded.
+        Persists every completed match (not only 0–3 sweeps) so forensic
+        backtests and same-day first-match / cold-net vetoes have clean data.
+        Uses SportyBet display names from ``candidates`` so vetoes match
+        ``selection`` strings exactly. Returns number of scorelines recorded.
         """
         record = getattr(ledger, "record_leg_scoreline", None)
+        record_form = getattr(ledger, "record_same_day_form", None)
         if not callable(record):
             return 0
         fixtures = self._pongdata_boards()
@@ -1936,22 +1986,52 @@ class H2HClient:
         for sporty in sporty_names:
             pid = self._resolve_pongdata_slug(sporty, fixtures)
             if not pid:
+                # Unverifiable — do NOT invent a "has played today" record.
+                if callable(record_form):
+                    try:
+                        record_form(
+                            player=sporty,
+                            wins=0,
+                            losses=0,
+                            status="unknown",
+                        )
+                    except Exception as exc:
+                        logger.info(
+                            "same-day form unknown mark failed for %s: %s",
+                            sporty,
+                            exc,
+                        )
                 continue
             rows = self._fetch_pongdata_player_matches(pid, sporty)
+            # Verified empty list = genuine first match of the day (0-0).
+            form = same_day_form_from_scorelines(
+                rows, sporty, status="verified"
+            )
+            if callable(record_form):
+                try:
+                    record_form(
+                        player=sporty,
+                        wins=form.wins,
+                        losses=form.losses,
+                        status="verified",
+                    )
+                except Exception as exc:
+                    logger.info(
+                        "same-day form record failed for %s: %s", sporty, exc
+                    )
             for row in rows:
-                if {row.score_player, row.score_opponent} != {0, 3}:
-                    continue
-                if row.score_player == 0 and row.score_opponent == 3:
-                    winner = row.opponent
-                    score_a, score_b = 0, 3
-                elif row.score_player == 3 and row.score_opponent == 0:
+                if row.score_player > row.score_opponent:
                     winner = sporty
-                    score_a, score_b = 3, 0
+                    score_a, score_b = row.score_player, row.score_opponent
+                elif row.score_player < row.score_opponent:
+                    winner = row.opponent
+                    score_a, score_b = row.score_player, row.score_opponent
                 else:
                     continue
                 match_id = (
                     f"pongdata:{pid}:{row.match_date.isoformat()}:"
-                    f"{slugify_name(row.opponent)}"
+                    f"{slugify_name(row.opponent)}:"
+                    f"{row.score_player}-{row.score_opponent}"
                 )
                 try:
                     record(
@@ -1965,11 +2045,38 @@ class H2HClient:
                     recorded += 1
                 except Exception as exc:
                     logger.info(
-                        "pongdata sweep record failed for %s: %s", sporty, exc
+                        "pongdata scoreline record failed for %s: %s",
+                        sporty,
+                        exc,
                     )
         if recorded:
-            logger.info("pongdata session sweeps recorded: %s", recorded)
+            logger.info("pongdata same-day scorelines recorded: %s", recorded)
         return recorded
+
+    def same_day_form_for(
+        self,
+        player: str,
+        *,
+        ledger: Optional[object] = None,
+    ) -> SameDayForm:
+        """
+        Return verified/unknown same-day form for ``player``.
+
+        Prefers a ledger-cached record (from ``apply_pongdata_session_sweeps``);
+        otherwise fetches PongData player matches directly.
+        """
+        if ledger is not None:
+            getter = getattr(ledger, "get_same_day_form", None)
+            if callable(getter):
+                cached = getter(player)
+                if cached is not None:
+                    return cached
+        fixtures = self._pongdata_boards()
+        pid = self._resolve_pongdata_slug(player, fixtures)
+        if not pid:
+            return SameDayForm(player=player, status="unknown")
+        rows = self._fetch_pongdata_player_matches(pid, player)
+        return same_day_form_from_scorelines(rows, player, status="verified")
 
     def _fetch_source(
         self,

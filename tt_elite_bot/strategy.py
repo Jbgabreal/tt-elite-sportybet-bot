@@ -12,12 +12,18 @@ Bukola 2026-12-12 strategy notes (tightened):
 - Prefer clean 2-folds (3.00+) over stretching tickets.
 
 Bukola 2026-12-13 trading-rule tightenings:
-- Allowed odds bands only: 1.45–1.66 and 1.80–1.99 (exclude 1.67–1.79 trap;
-  max_leg_odds 1.99 drops 2.00+ underdogs).
+- Continuous allowed odds band 1.45–1.99 (hard 2.00+ cap). The former
+  1.67–1.79 mid-band trap is retired (forensic audit v2).
 - Negative-drift veto: reject if current odds lengthened by ≥ +0.08 vs the
   earliest pre-match price observed for (game_id, side/player).
-- Live-odds re-validation at booking/placement: same bands + drift gate.
+- Live-odds re-validation at booking/placement: same band + drift gate.
 - Same-day H2H loss veto + extended last-15 floor (≥55% when ≥15 meetings).
+
+Bukola 2026-12-13 forensic audit v2:
+- Hard veto first-match-of-day (0 completed matches / 0-0 today).
+- Hard veto same-day net ≤ -2 (configurable).
+- Soft ranking preference for same-day net ≥ +2.
+- Prefer clean 2-folds; 3-folds only when 2 cannot clear min_acca_odds.
 """
 
 from __future__ import annotations
@@ -31,6 +37,7 @@ from tt_elite_bot.h2h import (
     H2HClient,
     H2HMatch,
     H2HReport,
+    SameDayForm,
     names_match,
     recent_set_dominance,
     same_day_h2h_loss,
@@ -80,6 +87,10 @@ class CleanLeg:
     h2h_coin_flip: bool = False
     form_note: str = ""
     watch_reason: str = ""
+    same_day_wins: Optional[int] = None
+    same_day_losses: Optional[int] = None
+    same_day_net: Optional[int] = None
+    same_day_status: str = ""
 
     @property
     def odds(self) -> float:
@@ -102,7 +113,7 @@ class CleanLeg:
 class AccaTicket:
     legs: list[CleanLeg]
     total_odds: float
-    stake_share: float  # fraction of the 10% risk budget, e.g. 0.5 for 5%/5%
+    stake_share: float  # fraction of the stake_pct risk budget, e.g. 0.5 / 0.5
     label: str = ""
 
     @property
@@ -140,10 +151,21 @@ def is_banned_short(odds: float, banned: float) -> bool:
     return odds <= banned
 
 
+def excluded_odds_band_enabled(
+    excluded_min: Optional[float], excluded_max: Optional[float]
+) -> bool:
+    """True when a mid-band exclusion is configured (min <= max)."""
+    if excluded_min is None or excluded_max is None:
+        return False
+    return float(excluded_min) <= float(excluded_max)
+
+
 def in_excluded_odds_band(
     odds: float, excluded_min: float, excluded_max: float
 ) -> bool:
     """True when odds fall in the configurable mid-band trap (inclusive)."""
+    if not excluded_odds_band_enabled(excluded_min, excluded_max):
+        return False
     return excluded_min <= odds <= excluded_max
 
 
@@ -156,19 +178,33 @@ def in_sweet_spot(
     excluded_max: Optional[float] = None,
 ) -> bool:
     """
-    Allowed odds bands: [min_odds, max_odds] minus the excluded mid-band.
+    Allowed odds band: [min_odds, max_odds], optionally minus a mid-band.
 
-    Default policy: 1.45–1.66 and 1.80–1.99 (exclude 1.67–1.79).
+    Default forensic-v2 policy: continuous 1.45–1.99 (exclusion disabled).
     """
     if not (min_odds <= odds <= max_odds):
         return False
     if (
-        excluded_min is not None
-        and excluded_max is not None
-        and in_excluded_odds_band(odds, excluded_min, excluded_max)
+        excluded_odds_band_enabled(excluded_min, excluded_max)
+        and in_excluded_odds_band(odds, float(excluded_min), float(excluded_max))
     ):
         return False
     return True
+
+
+def _odds_band_label(
+    min_odds: float,
+    max_odds: float,
+    *,
+    excluded_min: Optional[float] = None,
+    excluded_max: Optional[float] = None,
+) -> str:
+    if excluded_odds_band_enabled(excluded_min, excluded_max):
+        return (
+            f"allowed {min_odds:.2f}-{float(excluded_min) - 0.01:.2f} / "
+            f"{float(excluded_max) + 0.01:.2f}-{max_odds:.2f}"
+        )
+    return f"allowed {min_odds:.2f}-{max_odds:.2f}"
 
 
 def h2h_selection_record(
@@ -453,9 +489,9 @@ def live_odds_rejection_reason(
     """
     Booking/placement-time live-odds gate.
 
-    Reject when live price leaves the allowed bands (1.45–1.66 / 1.80–1.99),
-    enters the 1.67–1.79 dead zone, or drifts upward by ≥ max_negative_drift
-    vs the scanned/qualified price.
+    Reject when live price leaves the allowed band (1.45–1.99 by default),
+    hits a configured mid-band exclusion, or drifts upward by
+    ≥ max_negative_drift vs the scanned/qualified price.
     """
     excl_min = settings.excluded_odds_min
     excl_max = settings.excluded_odds_max
@@ -473,11 +509,15 @@ def live_odds_rejection_reason(
         excluded_min=excl_min,
         excluded_max=excl_max,
     ):
+        band = _odds_band_label(
+            settings.min_leg_odds,
+            settings.max_leg_odds,
+            excluded_min=excl_min,
+            excluded_max=excl_max,
+        )
         return (
             f"outside sweet spot [{settings.min_leg_odds}, {settings.max_leg_odds}] "
-            f"(allowed {settings.min_leg_odds:.2f}-{excl_min - 0.01:.2f} / "
-            f"{excl_max + 0.01:.2f}-{settings.max_leg_odds:.2f}) "
-            f"odds={odds:.2f}"
+            f"({band}) odds={odds:.2f}"
         )
     if scanned_odds is not None:
         drift = round(float(odds) - float(scanned_odds), 4)
@@ -519,18 +559,83 @@ def filter_odds(
             excluded_min=excl_min,
             excluded_max=excl_max,
         ):
+            band = _odds_band_label(
+                settings.min_leg_odds,
+                settings.max_leg_odds,
+                excluded_min=excl_min,
+                excluded_max=excl_max,
+            )
             rejected.append(
                 (
                     c,
                     f"outside sweet spot [{settings.min_leg_odds}, {settings.max_leg_odds}] "
-                    f"(allowed {settings.min_leg_odds:.2f}-{excl_min - 0.01:.2f} / "
-                    f"{excl_max + 0.01:.2f}-{settings.max_leg_odds:.2f}) "
-                    f"odds={c.odds:.2f}",
+                    f"({band}) odds={c.odds:.2f}",
                 )
             )
             continue
         kept.append(c)
     return kept, rejected
+
+
+def same_day_form_veto_reason(
+    form: Optional[SameDayForm],
+    *,
+    net_veto_max: int = -2,
+    fail_closed: bool = True,
+) -> Optional[str]:
+    """
+    Hard same-day form vetoes (forensic audit v2).
+
+    - First match of the day (verified 0-0) → reject
+    - Same-day net <= net_veto_max (default -2) → reject
+    - Explicit unknown / unverifiable → reject when fail_closed (do not
+      invent a "has played today" record)
+    - ``form is None`` (no provider / test FakeH2H) → no veto here; caller
+      skips when no form record was loaded
+    """
+    if form is None:
+        return None
+    if not form.verified:
+        if fail_closed:
+            return "same-day form unverifiable (cannot confirm player has played today)"
+        return None
+    if form.meetings <= 0:
+        return (
+            "first match of the day (same-day record 0-0; "
+            "0 completed matches today)"
+        )
+    if form.net <= net_veto_max:
+        return (
+            f"same-day cold form ({form.wins}W-{form.losses}L, "
+            f"net {form.net:+d} <= {net_veto_max:+d})"
+        )
+    return None
+
+
+def resolve_same_day_form(
+    selection: str,
+    *,
+    ledger: Optional[Ledger] = None,
+    h2h_client: Optional[H2HClient] = None,
+) -> Optional[SameDayForm]:
+    """Load cached same-day form from ledger, else ask H2H/PongData client."""
+    if ledger is not None:
+        cached = ledger.get_same_day_form(selection)
+        if cached is not None:
+            return SameDayForm(
+                player=cached.player,
+                wins=cached.wins,
+                losses=cached.losses,
+                status=cached.status,
+            )
+    if h2h_client is not None:
+        getter = getattr(h2h_client, "same_day_form_for", None)
+        if callable(getter):
+            try:
+                return getter(selection, ledger=ledger)
+            except Exception:
+                return SameDayForm(player=selection, status="unknown")
+    return None
 
 
 def filter_negative_drift(
@@ -616,24 +721,36 @@ def pick_best_side_per_match(
     return list(best.values()), discarded
 
 
-def _side_rank(leg: CleanLeg) -> tuple:
-    """Higher is better: H2H win rate, then lower odds inside the sweet spot."""
+def _side_rank(leg: CleanLeg, *, hot_net_min: int = 2) -> tuple:
+    """
+    Higher is better: same-day hot form, strong H2H, win rate, then lower odds.
+
+    Same-day net >= hot_net_min is a soft ranking preference only — never a
+    hard requirement that kills otherwise valid legs.
+    """
     wr = leg.h2h_win_rate if leg.h2h_win_rate is not None else -1.0
     meetings = leg.h2h_meetings
     strong = 1 if leg.h2h_strong else 0
-    # Prefer higher win rate; tie-break by lower odds; then more meetings.
-    return (strong, wr, meetings, -leg.odds)
+    hot = (
+        1
+        if leg.same_day_net is not None and leg.same_day_net >= hot_net_min
+        else 0
+    )
+    # Prefer hotter same-day form; then higher win rate; tie-break by lower odds.
+    return (hot, strong, wr, meetings, -leg.odds)
 
 
 def select_sides_after_h2h(
     clean: Sequence[CleanLeg],
+    *,
+    hot_net_min: int = 2,
 ) -> tuple[list[CleanLeg], list[tuple[MatchCandidate, str]]]:
     """
     Keep at most ONE qualifying side per fixture AFTER H2H evaluation.
 
-    When both Home and Away cleared sweet-spot + H2H checks, prefer the side
-    with higher H2H win rate; tie-break by lower odds. The non-selected side is
-    recorded in ``rejected`` with an explicit reason.
+    When both Home and Away cleared sweet-spot + H2H checks, prefer same-day
+    hot form then higher H2H win rate; tie-break by lower odds. The non-selected
+    side is recorded in ``rejected`` with an explicit reason.
     """
     best: dict[str, CleanLeg] = {}
     discarded: list[tuple[MatchCandidate, str]] = []
@@ -643,7 +760,9 @@ def select_sides_after_h2h(
         if prev is None:
             best[key] = leg
             continue
-        if _side_rank(leg) > _side_rank(prev):
+        if _side_rank(leg, hot_net_min=hot_net_min) > _side_rank(
+            prev, hot_net_min=hot_net_min
+        ):
             wr = leg.h2h_win_rate
             wr_txt = f"{wr:.0%}" if wr is not None else "n/a"
             discarded.append(
@@ -747,6 +866,8 @@ def verify_legs_h2h(
     CLEAN legs (acca-eligible) require ALL of:
     - Odds already in sweet spot (caller filtered)
     - Verified H2H with ≥ ``h2h_min_meetings`` and win rate ≥ ``h2h_strong_win_rate``
+    - Not first match of the day (verified same-day 0-0)
+    - Same-day net not ≤ ``same_day_net_veto_max`` (default -2)
     - No same-day H2H loss to this exact opponent
     - Extended recent floor (last ``h2h_lookback`` ≥ ``h2h_extended_min_win_rate``)
     - All-time H2H floor (when meetings ≥ ``all_time_h2h_min_meetings``)
@@ -759,6 +880,7 @@ def verify_legs_h2h(
     combined clean-legs odds product.
     Adverse verified H2H + cold session form → hard reject.
     Strong H2H vs cold form → clean + watch advisory.
+    Same-day net ≥ +2 is a soft ranking preference only.
     """
     clean: list[CleanLeg] = []
     rejected: list[tuple[MatchCandidate, str]] = []
@@ -789,6 +911,15 @@ def verify_legs_h2h(
     extended_min_wr = (
         settings.h2h_extended_min_win_rate if settings else 0.55
     )
+    same_day_net_veto = (
+        settings.same_day_net_veto_max if settings else -2
+    )
+    same_day_fail_closed = (
+        settings.same_day_form_fail_closed if settings else True
+    )
+    # Apply same-day form hard vetoes only when an H2H/PongData client is wired
+    # (unit tests with h2h_client=None skip, matching H2H fail-closed policy).
+    apply_same_day_form = h2h_client is not None
 
     for c in candidates:
         report: Optional[H2HReport] = None
@@ -797,6 +928,11 @@ def verify_legs_h2h(
 
         penalty = 0.0
         form_note = ""
+        same_day: Optional[SameDayForm] = None
+        if apply_same_day_form:
+            same_day = resolve_same_day_form(
+                c.selection, ledger=ledger, h2h_client=h2h_client
+            )
         if ledger is not None:
             penalty = ledger.session_penalty_weight(c.selection)
             flags = ledger.get_player_flags(c.selection)
@@ -804,8 +940,27 @@ def verify_legs_h2h(
                 form_note = "swept 0-3 earlier today"
             elif any(f.flag == "cold" for f in flags):
                 form_note = "cold/collapsing same-day form"
+            elif same_day is not None and same_day.verified and same_day.net >= 2:
+                form_note = (
+                    f"same-day hot {same_day.wins}W-{same_day.losses}L "
+                    f"(soft ranking preference)"
+                )
             elif any(f.flag == "hot" for f in flags):
-                form_note = "same-day hot (not chased — veto-only form policy)"
+                form_note = "same-day hot (ranking preference only)"
+            elif same_day is not None and same_day.verified:
+                form_note = (
+                    f"same-day form {same_day.wins}W-{same_day.losses}L "
+                    f"(net {same_day.net:+d})"
+                )
+
+        same_day_wins = same_day.wins if same_day and same_day.verified else None
+        same_day_losses = (
+            same_day.losses if same_day and same_day.verified else None
+        )
+        same_day_net = same_day.net if same_day and same_day.verified else None
+        same_day_status = (
+            same_day.status if same_day is not None else ("skipped" if not apply_same_day_form else "unknown")
+        )
 
         # No H2H client → skip verification (tests / explicit disable).
         if h2h_client is None:
@@ -816,6 +971,10 @@ def verify_legs_h2h(
                     reason="H2H skipped (no client)",
                     session_penalty=penalty,
                     form_note=form_note,
+                    same_day_wins=same_day_wins,
+                    same_day_losses=same_day_losses,
+                    same_day_net=same_day_net,
+                    same_day_status=same_day_status,
                 )
             )
             continue
@@ -836,6 +995,19 @@ def verify_legs_h2h(
             )
             rejected.append((c, f"H2H fail-closed: {detail}"))
             continue
+
+        # Hard same-day form vetoes (first match / cold net / unverifiable).
+        # Only when a form record exists (ledger cache or PongData fetch).
+        # Missing provider (unit-test FakeH2H) skips these gates.
+        if same_day is not None:
+            form_veto = same_day_form_veto_reason(
+                same_day,
+                net_veto_max=same_day_net_veto,
+                fail_closed=same_day_fail_closed,
+            )
+            if form_veto:
+                rejected.append((c, form_veto))
+                continue
 
         wins, losses, meetings, win_rate = h2h_selection_record(report, c.selection)
         strong = is_strong_h2h_separation(
@@ -999,6 +1171,10 @@ def verify_legs_h2h(
                 h2h_coin_flip=False,
                 form_note=form_note,
                 watch_reason=watch_reason,
+                same_day_wins=same_day_wins,
+                same_day_losses=same_day_losses,
+                same_day_net=same_day_net,
+                same_day_status=same_day_status,
             )
         )
     return clean, rejected, watch
@@ -1011,6 +1187,49 @@ def _combo_has_stretch_coin_flip(combo: Sequence[CleanLeg]) -> bool:
     return any(leg.h2h_coin_flip for leg in combo)
 
 
+def _score_subset(
+    combo: Sequence[CleanLeg],
+    *,
+    min_odds: float,
+    preferred_odds: float,
+    prefer_two_folds: bool,
+    hot_net_min: int = 2,
+) -> Optional[tuple]:
+    """Return ranking score for a combo, or None if it does not clear min_odds."""
+    total = product_odds([leg.odds for leg in combo])
+    size = len(combo)
+    if total < min_odds:
+        return None
+    stretch_coin = _combo_has_stretch_coin_flip(combo)
+    if prefer_two_folds and stretch_coin:
+        return None
+    if total >= preferred_odds:
+        tier = 2
+        distance = total - preferred_odds
+    else:
+        tier = 1
+        distance = total - min_odds
+    penalty = sum(leg.session_penalty for leg in combo)
+    strong_count = sum(1 for leg in combo if leg.h2h_strong)
+    hot_count = sum(
+        1
+        for leg in combo
+        if leg.same_day_net is not None and leg.same_day_net >= hot_net_min
+    )
+    two_fold_ok = 1 if (prefer_two_folds and size == 2) else 0
+    avoid_stretch = 0 if stretch_coin else 1
+    return (
+        avoid_stretch,
+        two_fold_ok,
+        tier if not (prefer_two_folds and size == 2) else max(tier, 2),
+        -size,
+        hot_count,
+        -distance,
+        strong_count,
+        -penalty,
+    )
+
+
 def _best_subset(
     legs: Sequence[CleanLeg],
     *,
@@ -1019,68 +1238,47 @@ def _best_subset(
     min_legs: int = 2,
     max_legs: int = 3,
     prefer_two_folds: bool = True,
+    hot_net_min: int = 2,
 ) -> Optional[list[CleanLeg]]:
     """
     Find a subset of distinct legs with product odds in target band.
 
-    Bukola 2026-12-12: prefer clean 2-folds that clear min_odds (3.00+) over
-    stretching to a 3rd coin-flip leg just to chase preferred_odds (4.00+).
+    When ``prefer_two_folds`` is True, try clean 2-folds that clear
+    ``min_odds`` first; only fall back to 3-folds when no 2-leg combo works.
+    Never pad with a coin-flip 3rd leg under that policy.
     """
     n = len(legs)
     if n < min_legs:
         return None
 
-    # score tuple (higher is better):
-    #   avoid_stretch: 1 if not padding with coin-flip, else 0
-    #   two_fold_ok: 1 if size==2 and total>=min_odds (when prefer_two_folds)
-    #   tier: 2 = preferred band, 1 = acceptable band
-    #   -size: fewer legs better
-    #   -distance_above_target
-    #   strong_h2h_count
-    #   -penalty
-    best: Optional[list[CleanLeg]] = None
-    best_score: tuple | None = None
+    def _search(size_cap: int) -> Optional[list[CleanLeg]]:
+        best: Optional[list[CleanLeg]] = None
+        best_score: tuple | None = None
+        for size in range(min_legs, min(size_cap, n) + 1):
+            for combo in combinations(legs, size):
+                if _combo_has_duplicate_matches(combo):
+                    continue
+                score = _score_subset(
+                    combo,
+                    min_odds=min_odds,
+                    preferred_odds=preferred_odds,
+                    prefer_two_folds=prefer_two_folds,
+                    hot_net_min=hot_net_min,
+                )
+                if score is None:
+                    continue
+                if best_score is None or score > best_score:
+                    best = list(combo)
+                    best_score = score
+        return best
 
-    for size in range(min_legs, min(max_legs, n) + 1):
-        for combo in combinations(legs, size):
-            if _combo_has_duplicate_matches(combo):
-                continue
-            total = product_odds([leg.odds for leg in combo])
-            penalty = sum(leg.session_penalty for leg in combo)
-            strong_count = sum(1 for leg in combo if leg.h2h_strong)
-
-            if total >= preferred_odds:
-                tier = 2
-                distance = total - preferred_odds
-            elif total >= min_odds:
-                tier = 1
-                distance = total - min_odds
-            else:
-                continue
-
-            stretch_coin = _combo_has_stretch_coin_flip(combo)
-            # Hard skip: never stretch a ticket with a coin-flip leg when a
-            # prefer_two_folds policy is active.
-            if prefer_two_folds and stretch_coin:
-                continue
-
-            two_fold_ok = 1 if (prefer_two_folds and size == 2 and total >= min_odds) else 0
-            avoid_stretch = 0 if stretch_coin else 1
-
-            score = (
-                avoid_stretch,
-                two_fold_ok,
-                tier if not (prefer_two_folds and size == 2) else max(tier, 2),
-                -size,
-                -distance,
-                strong_count,
-                -penalty,
-            )
-            if best_score is None or score > best_score:
-                best = list(combo)
-                best_score = score
-
-    return best
+    if prefer_two_folds:
+        two = _search(2)
+        if two is not None:
+            return two
+        # Only stretch to 3+ when no clean 2-fold clears min_odds.
+        return _search(max_legs)
+    return _search(max_legs)
 
 
 def _combo_has_duplicate_matches(combo: Sequence[CleanLeg]) -> bool:
@@ -1097,11 +1295,12 @@ def build_independent_accas(
 
     Tracks ``used_match_keys`` (game_id or sorted player pair) so two accas can
     never share a fixture — even if side ``match_id`` suffixes differ.
-    Split the 10% risk evenly across tickets when multiple are built.
+    Split the stake_pct risk evenly across tickets when multiple are built.
     """
     remaining = sorted(clean_legs, key=lambda leg: leg.odds)
     tickets: list[AccaTicket] = []
     max_legs = max(2, int(settings.max_acca_legs))
+    hot_net_min = int(getattr(settings, "same_day_hot_net_min", 2))
     used_match_keys: set[str] = set()
 
     while len(remaining) >= 2:
@@ -1111,13 +1310,14 @@ def build_independent_accas(
             preferred_odds=settings.preferred_acca_odds,
             max_legs=max_legs,
             prefer_two_folds=settings.prefer_two_folds,
+            hot_net_min=hot_net_min,
         )
         if not subset:
             break
         # Belt-and-suspenders: never allow two sides of one match in a ticket.
         if _combo_has_duplicate_matches(subset):
             # Drop the extra side(s) and retry with remaining unique keys only.
-            remaining = _unique_match_legs(remaining)
+            remaining = _unique_match_legs(remaining, hot_net_min=hot_net_min)
             continue
         keys = {leg.match_key for leg in subset}
         used_match_keys.update(keys)
@@ -1138,6 +1338,7 @@ def build_independent_accas(
             preferred_odds=settings.preferred_acca_odds,
             max_legs=max_legs,
             prefer_two_folds=settings.prefer_two_folds,
+            hot_net_min=hot_net_min,
         )
         if not peek:
             break
@@ -1152,8 +1353,10 @@ def build_independent_accas(
     return tickets
 
 
-def _unique_match_legs(legs: Sequence[CleanLeg]) -> list[CleanLeg]:
-    """Keep one CleanLeg per match_key (prefer stronger H2H win rate, then lower odds)."""
+def _unique_match_legs(
+    legs: Sequence[CleanLeg], *, hot_net_min: int = 2
+) -> list[CleanLeg]:
+    """Keep one CleanLeg per match_key (prefer hot form / stronger H2H / lower odds)."""
     best: dict[str, CleanLeg] = {}
     for leg in legs:
         key = leg.match_key
@@ -1161,9 +1364,87 @@ def _unique_match_legs(legs: Sequence[CleanLeg]) -> list[CleanLeg]:
         if prev is None:
             best[key] = leg
             continue
-        if _side_rank(leg) > _side_rank(prev):
+        if _side_rank(leg, hot_net_min=hot_net_min) > _side_rank(
+            prev, hot_net_min=hot_net_min
+        ):
             best[key] = leg
     return list(best.values())
+
+
+def serialize_evaluated_legs(result: StrategyResult) -> list[dict]:
+    """
+    Flatten clean + rejected (+ watch) legs for forensic SQLite logging.
+
+    Includes SportyBet scan odds, same-day W–L/net, H2H summary, match ids,
+    and kickoff time so passed/vetoed legs can be backtested later.
+    """
+    rows: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def _add(
+        match: MatchCandidate,
+        *,
+        status: str,
+        rejection_reason: Optional[str] = None,
+        h2h_summary: str = "",
+        h2h_win_rate: Optional[float] = None,
+        h2h_meetings: Optional[int] = None,
+        same_day_wins: Optional[int] = None,
+        same_day_losses: Optional[int] = None,
+        same_day_net: Optional[int] = None,
+        same_day_status: str = "",
+    ) -> None:
+        key = (match_key_for(match), (match.selection or "").lower(), status)
+        if key in seen:
+            return
+        seen.add(key)
+        rows.append(
+            {
+                "match_id": match.match_id,
+                "game_id": match.game_id,
+                "player_a": match.player_a,
+                "player_b": match.player_b,
+                "selection": match.selection,
+                "side_index": match.side_index,
+                "start_time": match.start_time,
+                "scan_odds": round(float(match.odds), 4),
+                "odds": round(float(match.odds), 4),
+                "status": status,
+                "rejection_reason": rejection_reason,
+                "h2h_summary": h2h_summary,
+                "h2h_win_rate": h2h_win_rate,
+                "h2h_meetings": h2h_meetings,
+                "same_day_wins": same_day_wins,
+                "same_day_losses": same_day_losses,
+                "same_day_net": same_day_net,
+                "same_day_status": same_day_status,
+            }
+        )
+
+    for leg in result.clean_legs:
+        _add(
+            leg.match,
+            status="clean",
+            h2h_summary=leg.reason,
+            h2h_win_rate=leg.h2h_win_rate,
+            h2h_meetings=leg.h2h_meetings,
+            same_day_wins=leg.same_day_wins,
+            same_day_losses=leg.same_day_losses,
+            same_day_net=leg.same_day_net,
+            same_day_status=leg.same_day_status,
+        )
+    for match, reason in result.rejected:
+        _add(match, status="rejected", rejection_reason=reason)
+    for item in result.watch_list:
+        _add(
+            item.match,
+            status="watch",
+            rejection_reason=item.reason,
+            h2h_summary=item.reason,
+            h2h_win_rate=item.h2h_win_rate,
+            h2h_meetings=item.h2h_meetings,
+        )
+    return rows
 
 
 def evaluate_window(
@@ -1218,7 +1499,8 @@ def evaluate_window(
     rejected.extend(h2h_rej)
     watch_list.extend(h2h_watch)
 
-    clean, side_rej = select_sides_after_h2h(clean)
+    hot_net_min = int(getattr(settings, "same_day_hot_net_min", 2))
+    clean, side_rej = select_sides_after_h2h(clean, hot_net_min=hot_net_min)
     rejected.extend(side_rej)
     rejected = dedupe_rejected(rejected)
 

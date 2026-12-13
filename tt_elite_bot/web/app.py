@@ -17,6 +17,7 @@ from tt_elite_bot.web.schemas import (
     DashboardSettingsOut,
     DashboardSettingsUpdate,
     HistoryOut,
+    LegStatsOut,
     MessageOut,
     PlaceBetRequest,
     PlaceBetResponse,
@@ -139,6 +140,14 @@ def create_app(
     @app.get("/api/history", response_model=HistoryOut)
     def api_history() -> HistoryOut:
         return svc.get_history()
+
+    @app.get("/api/leg-stats", response_model=LegStatsOut)
+    def api_leg_stats() -> LegStatsOut:
+        return LegStatsOut(**svc.get_leg_stats())
+
+    @app.post("/api/outcomes/settle", response_model=MessageOut)
+    def api_settle_outcomes() -> MessageOut:
+        return svc.settle_outcomes()
 
     @app.get("/api/activity", response_model=ActivityOut)
     def api_activity() -> ActivityOut:

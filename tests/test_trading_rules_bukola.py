@@ -19,9 +19,10 @@ from tests.test_guardrails import _ticket
 
 
 class TestAllowedOddsBands:
-    def test_band_edges_pass_and_trap_rejects(
+    def test_band_edges_pass_and_ceiling_rejects(
         self, tmp_settings: Settings
     ) -> None:
+        # Forensic v2: continuous 1.45–1.99 (former 1.67–1.79 trap reopened).
         cands = [
             make_match("A", "B", "A", 1.66),
             make_match("C", "D", "C", 1.67),
@@ -32,20 +33,14 @@ class TestAllowedOddsBands:
             make_match("M", "N", "M", 2.00),
         ]
         kept, rejected = filter_odds(cands, tmp_settings)
-        assert sorted(c.odds for c in kept) == [1.66, 1.80, 1.99]
+        assert sorted(c.odds for c in kept) == [1.66, 1.67, 1.71, 1.79, 1.80, 1.99]
         rejected_odds = {c.odds: reason for c, reason in rejected}
-        assert 1.67 in rejected_odds
-        assert 1.71 in rejected_odds
-        assert 1.79 in rejected_odds
         assert 2.00 in rejected_odds
-        for odds in (1.67, 1.71, 1.79):
-            assert "excluded_odds_band" in rejected_odds[odds]
-            assert "1.67-1.79 trap band" in rejected_odds[odds] or (
-                "1.67" in rejected_odds[odds] and "1.79" in rejected_odds[odds]
-            )
         assert "outside sweet spot" in rejected_odds[2.00]
+        assert not any("excluded_odds_band" in r for r in rejected_odds.values())
 
     def test_in_sweet_spot_helper_respects_excluded_band(self) -> None:
+        # Legacy exclusion still works when explicitly enabled.
         assert in_sweet_spot(
             1.66, 1.45, 1.99, excluded_min=1.67, excluded_max=1.79
         )
@@ -60,6 +55,10 @@ class TestAllowedOddsBands:
         )
         assert not in_sweet_spot(
             2.00, 1.45, 1.99, excluded_min=1.67, excluded_max=1.79
+        )
+        # Disabled exclusion (min > max) allows the former trap.
+        assert in_sweet_spot(
+            1.71, 1.45, 1.99, excluded_min=0.0, excluded_max=-1.0
         )
 
 
@@ -153,15 +152,16 @@ class TestNegativeDriftVeto:
 
 
 class TestLiveOddsRevalidation:
-    """Booking/placement-time band + drift gate (Kotwica 1.66 → 1.69)."""
+    """Booking/placement-time band + drift gate."""
 
-    def test_dead_zone_tick_1_66_to_1_69_rejects(self, tmp_settings: Settings) -> None:
-        reason = live_odds_rejection_reason(
-            1.69, tmp_settings, scanned_odds=1.66
+    def test_former_dead_zone_tick_1_66_to_1_69_allowed(
+        self, tmp_settings: Settings
+    ) -> None:
+        # Forensic v2: 1.69 is inside continuous 1.45–1.99.
+        assert (
+            live_odds_rejection_reason(1.69, tmp_settings, scanned_odds=1.66)
+            is None
         )
-        assert reason is not None
-        assert "excluded_odds_band" in reason
-        assert "1.69" in reason
 
     def test_small_tick_inside_band_allowed(self, tmp_settings: Settings) -> None:
         assert (
@@ -172,8 +172,12 @@ class TestLiveOddsRevalidation:
             live_odds_rejection_reason(1.66, tmp_settings, scanned_odds=1.66)
             is None
         )
+        assert (
+            live_odds_rejection_reason(1.78, tmp_settings, scanned_odds=1.75)
+            is None
+        )
 
-    def test_drift_plus_0_08_rejects_even_inside_upper_band(
+    def test_drift_plus_0_08_rejects_even_inside_band(
         self, tmp_settings: Settings
     ) -> None:
         # 1.80 is allowed, but +0.08 vs scanned 1.72 must still abort.
@@ -190,7 +194,7 @@ class TestLiveOddsRevalidation:
         assert "1.99" in reason
         assert "2.15" not in reason
 
-    def test_guardrails_abort_when_slip_enters_dead_zone(
+    def test_guardrails_abort_when_slip_leaves_allowed_band(
         self, tmp_settings: Settings, ledger: Ledger
     ) -> None:
         g = Guardrails(tmp_settings, ledger)
@@ -200,7 +204,7 @@ class TestLiveOddsRevalidation:
                     "Przewlocki, Jacek",
                     "Kotwica, Dawid",
                     "Kotwica, Dawid",
-                    1.66,
+                    1.90,
                     mid="k1",
                     game_id="12715",
                     side_index=1,
@@ -216,36 +220,42 @@ class TestLiveOddsRevalidation:
             {
                 "match_id": "k1",
                 "selection": "Kotwica, Dawid",
-                "odds": 1.69,
+                "odds": 2.05,
             },
             {"match_id": "p1", "selection": "A1", "odds": 1.90},
         ]
         result = g.check_odds_drift(
             expected,
             slip_legs=slip,
-            slip_total_odds=3.21,
+            slip_total_odds=3.895,
             slip_stake=1000,
             planned_stake=1000,
         )
         assert not result.ok
         assert any(
-            "Live odds re-validation" in r and "1.69" in r for r in result.reasons
+            "Live odds re-validation" in r and "2.05" in r for r in result.reasons
         )
 
 
 class TestLegacyMaxLegOddsMigration:
-    def test_persisted_2_15_clamped_to_1_99(self, tmp_settings: Settings) -> None:
+    def test_persisted_2_15_clamped_and_trap_retired(
+        self, tmp_settings: Settings
+    ) -> None:
         data, changed = DashboardService._migrate_persisted_strategy(
             {
                 "max_leg_odds": 2.15,
                 "min_leg_odds": 1.45,
                 "stake_pct": 0.10,
+                "excluded_odds_min": 1.67,
+                "excluded_odds_max": 1.79,
             }
         )
         assert changed
         assert data["max_leg_odds"] == 1.99
         assert data["h2h_extended_min_win_rate"] == 0.55
-        assert data["excluded_odds_min"] == 1.67
+        assert data["excluded_odds_min"] == 0.0
+        assert data["excluded_odds_max"] == -1.0
+        assert abs(data["stake_pct"] - 0.025) < 1e-9
 
     def test_rejection_message_never_advertises_2_15(
         self, tmp_settings: Settings

@@ -26,6 +26,7 @@ from tt_elite_bot.strategy import (
     MatchCandidate,
     StrategyResult,
     evaluate_window,
+    serialize_evaluated_legs,
 )
 from tt_elite_bot.web.schemas import (
     LIVE_CONFIRM_PHRASE,
@@ -128,6 +129,9 @@ class DashboardService:
             max_stale_h2h_days=s.max_stale_h2h_days,
             stale_h2h_min_all_time_win_rate=s.stale_h2h_min_all_time_win_rate,
             chase_same_day_streaks=s.chase_same_day_streaks,
+            same_day_net_veto_max=s.same_day_net_veto_max,
+            same_day_hot_net_min=s.same_day_hot_net_min,
+            same_day_form_fail_closed=s.same_day_form_fail_closed,
             max_consecutive_losses=s.max_consecutive_losses,
         )
 
@@ -156,6 +160,9 @@ class DashboardService:
             "max_stale_h2h_days": strat.max_stale_h2h_days,
             "stale_h2h_min_all_time_win_rate": strat.stale_h2h_min_all_time_win_rate,
             "chase_same_day_streaks": strat.chase_same_day_streaks,
+            "same_day_net_veto_max": strat.same_day_net_veto_max,
+            "same_day_hot_net_min": strat.same_day_hot_net_min,
+            "same_day_form_fail_closed": strat.same_day_form_fail_closed,
             "max_consecutive_losses": strat.max_consecutive_losses,
         }
 
@@ -194,10 +201,10 @@ class DashboardService:
         """
         Normalize legacy dashboard strategy_json.
 
-        Older builds persisted ``max_leg_odds=2.15`` (pre Bukola 1.99 cap). After
-        pulling trading-rule tightenings, that SQLite value kept producing
-        rejection text like ``allowed 1.45-1.66 / 1.80-2.15``. Clamp any ceiling
-        above 1.99 back to 1.99 and fill new knobs with defaults.
+        - Clamp ``max_leg_odds`` above 1.99 back to 1.99
+        - Disable retired 1.67–1.79 mid-band exclusion (forensic audit v2)
+        - Migrate old default stake_pct 0.10 → 0.025 when still at that default
+        - Fill missing forensic-v2 knobs with current defaults
         """
         out = dict(data)
         changed = False
@@ -210,12 +217,46 @@ class DashboardService:
         if max_leg > 1.99 + 1e-9:
             out["max_leg_odds"] = 1.99
             changed = True
+
+        # Retire 1.67–1.79 trap band → continuous 1.45–1.99.
+        try:
+            excl_min = float(out.get("excluded_odds_min", 0.0))
+            excl_max = float(out.get("excluded_odds_max", -1.0))
+        except (TypeError, ValueError):
+            excl_min, excl_max = 0.0, -1.0
+            out["excluded_odds_min"] = 0.0
+            out["excluded_odds_max"] = -1.0
+            changed = True
+        legacy_trap = (
+            abs(excl_min - 1.67) < 1e-9 and abs(excl_max - 1.79) < 1e-9
+        )
+        if legacy_trap:
+            out["excluded_odds_min"] = 0.0
+            out["excluded_odds_max"] = -1.0
+            changed = True
+
+        # Only rewrite stake_pct when still exactly the old 10% default.
+        try:
+            stake = float(out.get("stake_pct", 0.025))
+        except (TypeError, ValueError):
+            stake = 0.025
+            out["stake_pct"] = 0.025
+            changed = True
+        if abs(stake - 0.10) < 1e-9:
+            out["stake_pct"] = 0.025
+            changed = True
+
         defaults = {
-            "excluded_odds_min": 1.67,
-            "excluded_odds_max": 1.79,
+            "excluded_odds_min": 0.0,
+            "excluded_odds_max": -1.0,
             "max_negative_drift": 0.08,
             "h2h_extended_min_win_rate": 0.55,
             "h2h_recent_window": 10,
+            "same_day_net_veto_max": -2,
+            "same_day_hot_net_min": 2,
+            "same_day_form_fail_closed": True,
+            "prefer_two_folds": True,
+            "stake_pct": 0.025,
         }
         for key, value in defaults.items():
             if key not in out:
@@ -610,6 +651,39 @@ class DashboardService:
             form_note=leg.form_note,
         )
 
+    @staticmethod
+    def _legs_payload_with_booking(
+        ticket: AccaTicket, book_legs: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Merge scan-time metadata with SportyBet booking odds per leg."""
+        payload: list[dict[str, Any]] = []
+        for i, leg in enumerate(ticket.legs):
+            booked = book_legs[i] if i < len(book_legs) else {}
+            scan_odds = float(leg.odds)
+            try:
+                booking_odds = float(booked.get("odds") or scan_odds)
+            except (TypeError, ValueError):
+                booking_odds = scan_odds
+            payload.append(
+                {
+                    "match_id": leg.match_id,
+                    "game_id": leg.match.game_id,
+                    "player_a": leg.match.player_a,
+                    "player_b": leg.match.player_b,
+                    "selection": leg.selection,
+                    "odds": scan_odds,
+                    "scan_odds": scan_odds,
+                    "booking_odds": booking_odds,
+                    "odds_drift": round(booking_odds - scan_odds, 4),
+                    "start_time": leg.match.start_time,
+                    "h2h_note": leg.reason,
+                    "same_day_wins": leg.same_day_wins,
+                    "same_day_losses": leg.same_day_losses,
+                    "same_day_net": leg.same_day_net,
+                }
+            )
+        return payload
+
     def _serialize_ticket(
         self,
         ticket: AccaTicket,
@@ -754,6 +828,8 @@ class DashboardService:
                         )
                         acca_id = str(uuid.uuid4())
                         code: Optional[str] = None
+                        booking_odds: Optional[float] = None
+                        book_legs: list[dict[str, Any]] = []
                         try:
                             # Always re-assert TT Elite page before clicking —
                             # H2H / Bet History must never leave us stranded.
@@ -762,7 +838,25 @@ class DashboardService:
                                 ticket.legs, plan.stake_ngn
                             )
                             code = book.booking_code
+                            booking_odds = float(book.total_odds or ticket.total_odds)
+                            book_legs = list(book.legs or [])
                             booking_codes.append(code)
+                            # Persist paper/booked ticket at Book-a-Bet time so
+                            # tickets table is never empty after a QUALIFY scan.
+                            ticket_id = str(uuid.uuid4())
+                            legs_payload = self._legs_payload_with_booking(
+                                ticket, book_legs
+                            )
+                            self.ledger.record_open_ticket(
+                                ticket_id,
+                                booking_code=code,
+                                total_odds=ticket.total_odds,
+                                stake_ngn=plan.stake_ngn,
+                                legs=legs_payload,
+                                scan_odds=ticket.total_odds,
+                                booking_odds=booking_odds,
+                                mode="paper",
+                            )
                         except Exception as exc:
                             logger.warning(
                                 "generate_booking_code during scan failed: %s", exc
@@ -807,6 +901,7 @@ class DashboardService:
                     rejected=rejected,
                     booking_codes=booking_codes,
                 )
+                evaluated = serialize_evaluated_legs(result)
                 self.ledger.record_scan(
                     status=out.status,
                     reason=out.reason,
@@ -815,12 +910,30 @@ class DashboardService:
                     watch=[w.model_dump() for w in watch],
                     clean_legs=[leg.model_dump() for leg in clean_legs],
                     rejected=rejected,
+                    evaluated_legs=evaluated,
                     source="web",
                 )
+                # Best-effort outcome backfill from today's PongData scorelines.
+                try:
+                    settled = self.ledger.settle_outcomes_from_scorelines()
+                    if settled.get("scan_legs") or settled.get("tickets"):
+                        self.ledger.log_activity(
+                            (
+                                "Outcome settlement: "
+                                f"legs={settled.get('scan_legs', 0)} "
+                                f"tickets={settled.get('tickets', 0)}"
+                            ),
+                            category="settle",
+                        )
+                except Exception as exc:
+                    logger.info("outcome settlement skipped: %s", exc)
                 self.ledger.log_activity(
                     f"Scan {out.status}: {out.reason}",
                     category="scan",
-                    payload={"booking_codes": booking_codes},
+                    payload={
+                        "booking_codes": booking_codes,
+                        "logged_legs": len(evaluated),
+                    },
                 )
                 return out
         finally:
@@ -985,16 +1098,6 @@ class DashboardService:
             return PlaceBetResponse(ok=False, dry_run=dry_run, message=msg)
 
         stake = pre.stake.stake_ngn
-        legs_payload = [
-            {
-                "match_id": leg.match_id,
-                "player_a": leg.match.player_a,
-                "player_b": leg.match.player_b,
-                "selection": leg.selection,
-                "odds": leg.odds,
-            }
-            for leg in ticket.legs
-        ]
 
         if not self._browser_lock.acquire(blocking=False):
             return PlaceBetResponse(
@@ -1006,6 +1109,10 @@ class DashboardService:
                 book = driver.generate_booking_code(
                     ticket.legs, stake, navigate=True
                 )
+                legs_payload = self._legs_payload_with_booking(
+                    ticket, list(book.legs or [])
+                )
+                booking_odds = float(book.total_odds or ticket.total_odds)
                 if dry_run:
                     self.ledger.record_open_ticket(
                         ticket_id,
@@ -1013,6 +1120,9 @@ class DashboardService:
                         total_odds=ticket.total_odds,
                         stake_ngn=stake,
                         legs=legs_payload,
+                        scan_odds=ticket.total_odds,
+                        booking_odds=booking_odds,
+                        mode="dry_run",
                     )
                     self.ledger.increment_daily_bet(stake)
                     TelegramNotifier(settings).alert_booking(
@@ -1063,6 +1173,9 @@ class DashboardService:
                     total_odds=ticket.total_odds,
                     stake_ngn=stake,
                     legs=legs_payload,
+                    scan_odds=ticket.total_odds,
+                    booking_odds=booking_odds,
+                    mode="live",
                 )
                 self.ledger.increment_daily_bet(stake)
                 TelegramNotifier(settings).alert_booking(
@@ -1152,7 +1265,21 @@ class DashboardService:
             scorelines=self.ledger.list_scorelines(),
             scans=self.ledger.list_scans(),
             pnl=self.ledger.pnl_summary(),
+            leg_stats=self.ledger.logged_leg_stats(),
         )
+
+    def get_leg_stats(self) -> dict[str, Any]:
+        return self.ledger.logged_leg_stats()
+
+    def settle_outcomes(self) -> MessageOut:
+        """Run PongData/scoreline outcome backfill for today's legs/tickets."""
+        result = self.ledger.settle_outcomes_from_scorelines()
+        msg = (
+            f"Settled scan_legs={result.get('scan_legs', 0)} "
+            f"tickets={result.get('tickets', 0)}"
+        )
+        self.ledger.log_activity(msg, category="settle")
+        return MessageOut(ok=True, message=msg)
 
     def get_activity(self, limit: int = 100) -> ActivityOut:
         return ActivityOut(items=self.ledger.list_activity(limit=limit))

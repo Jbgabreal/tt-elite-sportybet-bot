@@ -120,9 +120,10 @@ def test_settings_persistence_strategy_knobs(web_env) -> None:
                 "banned_short_odds": 1.35,
                 "min_leg_odds": 1.45,
                 "max_leg_odds": 1.99,
-                "excluded_odds_min": 1.67,
-                "excluded_odds_max": 1.79,
+                "excluded_odds_min": 0.0,
+                "excluded_odds_max": -1.0,
                 "max_negative_drift": 0.08,
+                "same_day_net_veto_max": -2,
                 "min_acca_odds": 3.0,
                 "preferred_acca_odds": 4.0,
                 "prefer_two_folds": True,
@@ -283,7 +284,7 @@ def test_scan_result_injection_roundtrip(web_env) -> None:
     assert result.status == "QUALIFY"
     out = service.inject_scan_result_for_tests(result, balance_ngn=10_000)
     assert out.accas
-    assert out.accas[0].stake_ngn == 1000.0  # 10% of 10k
+    assert out.accas[0].stake_ngn == 250.0  # 2.5% of 10k
     assert out.clean_legs
     assert len(out.clean_legs) >= 2
     assert {leg.selection for leg in out.clean_legs} >= {"A1", "A2"}

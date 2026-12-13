@@ -244,6 +244,20 @@
 
   function renderHistory(hist) {
     const pnl = hist.pnl || {};
+    const legs = hist.leg_stats || {};
+    const wr = legs.win_rate == null ? "—" : `${(Number(legs.win_rate) * 100).toFixed(1)}%`;
+    const implied = legs.implied_rate == null ? "—" : `${(Number(legs.implied_rate) * 100).toFixed(1)}%`;
+    const roi = legs.roi == null ? "—" : `${(Number(legs.roi) * 100).toFixed(1)}%`;
+    const legStatsRow = $("leg-stats-row");
+    if (legStatsRow) {
+      legStatsRow.innerHTML = `
+        <span class="badge muted">Logged legs ${legs.logged_legs ?? 0}/${legs.target_legs ?? 100}</span>
+        <span class="badge muted">Progress ${legs.progress_pct ?? 0}%</span>
+        <span class="badge ok">Leg WR ${wr}</span>
+        <span class="badge muted">Implied ${implied}</span>
+        <span class="badge ${(Number(legs.roi) || 0) >= 0 ? "ok" : "danger"}">Leg ROI ${roi}</span>
+      `;
+    }
     $("pnl-row").innerHTML = `
       <span class="badge muted">Open ${pnl.open_tickets ?? 0}</span>
       <span class="badge ok">W ${pnl.wins ?? 0}</span>
@@ -419,13 +433,16 @@
       execution_mode: mode,
       sync_loss_streak: !!$("sync-loss-streak").checked,
       strategy: {
-        stake_pct: Number($("stake-pct").value || 0.1),
+        stake_pct: Number($("stake-pct").value || 0.025),
         banned_short_odds: 1.35,
         min_leg_odds: 1.45,
         max_leg_odds: 1.99,
-        excluded_odds_min: 1.67,
-        excluded_odds_max: 1.79,
+        excluded_odds_min: 0.0,
+        excluded_odds_max: -1.0,
         max_negative_drift: 0.08,
+        same_day_net_veto_max: -2,
+        same_day_hot_net_min: 2,
+        same_day_form_fail_closed: true,
         min_acca_odds: 3.0,
         preferred_acca_odds: 4.0,
         prefer_two_folds: $("prefer-two-folds").checked,

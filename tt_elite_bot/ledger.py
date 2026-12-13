@@ -47,9 +47,28 @@ class LegScoreline:
 class PlayerSessionFlag:
     player: str
     session_date: str
-    flag: str  # swept_0_3 | hot | cold
+    flag: str  # swept_0_3 | hot | cold | same_day_form
     reason: str
     weight: float
+
+
+@dataclass(frozen=True)
+class SameDayFormRecord:
+    """Cached player-level same-day W–L (from PongData player matches)."""
+
+    player: str
+    wins: int
+    losses: int
+    status: str  # verified | unknown
+    session_date: str
+
+    @property
+    def net(self) -> int:
+        return self.wins - self.losses
+
+    @property
+    def meetings(self) -> int:
+        return self.wins + self.losses
 
 
 class Ledger:
@@ -173,11 +192,54 @@ class Ledger:
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (game_id, side_key, session_date)
                 );
+
+                CREATE TABLE IF NOT EXISTS scan_legs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scan_id INTEGER,
+                    created_at TEXT NOT NULL,
+                    session_date TEXT NOT NULL,
+                    match_id TEXT NOT NULL,
+                    game_id TEXT,
+                    player_a TEXT NOT NULL,
+                    player_b TEXT NOT NULL,
+                    selection TEXT NOT NULL,
+                    side_index INTEGER NOT NULL DEFAULT 0,
+                    start_time TEXT,
+                    scan_odds REAL NOT NULL,
+                    status TEXT NOT NULL,
+                    rejection_reason TEXT,
+                    h2h_summary TEXT,
+                    h2h_win_rate REAL,
+                    h2h_meetings INTEGER,
+                    same_day_wins INTEGER,
+                    same_day_losses INTEGER,
+                    same_day_net INTEGER,
+                    same_day_status TEXT,
+                    outcome TEXT,
+                    final_score TEXT,
+                    settled_at TEXT,
+                    UNIQUE(session_date, match_id, selection, scan_odds, status)
+                );
+
+                CREATE TABLE IF NOT EXISTS same_day_form (
+                    player TEXT NOT NULL,
+                    session_date TEXT NOT NULL,
+                    wins INTEGER NOT NULL DEFAULT 0,
+                    losses INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'unknown',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (player, session_date)
+                );
                 """
             )
             self._ensure_column(conn, "scan_history", "clean_json", "TEXT")
             self._ensure_column(conn, "scan_history", "rejected_json", "TEXT")
             self._ensure_column(conn, "scan_history", "source", "TEXT")
+            self._ensure_column(conn, "tickets", "scan_odds", "REAL")
+            self._ensure_column(conn, "tickets", "booking_odds", "REAL")
+            self._ensure_column(conn, "tickets", "odds_drift", "REAL")
+            self._ensure_column(conn, "tickets", "mode", "TEXT")
+            self._ensure_column(conn, "tickets", "outcome", "TEXT")
 
     @staticmethod
     def _ensure_column(
@@ -238,14 +300,27 @@ class Ledger:
         stake_ngn: float,
         legs: list[dict[str, Any]],
         session_date: Optional[str] = None,
+        scan_odds: Optional[float] = None,
+        booking_odds: Optional[float] = None,
+        mode: str = "dry_run",
     ) -> None:
+        """
+        Persist a booked / paper / live ticket.
+
+        ``scan_odds`` = strategy total at scan time; ``booking_odds`` = SportyBet
+        slip total at Book a Bet. Drift = booking - scan when both present.
+        """
+        book = float(booking_odds) if booking_odds is not None else float(total_odds)
+        scan = float(scan_odds) if scan_odds is not None else float(total_odds)
+        drift = round(book - scan, 4)
         with self._conn() as conn:
             conn.execute(
                 """
                 INSERT INTO tickets(
                     ticket_id, booking_code, total_odds, stake_ngn, result,
-                    status, placed_at, settled_at, legs_json, session_date
-                ) VALUES (?, ?, ?, ?, NULL, 'open', ?, NULL, ?, ?)
+                    status, placed_at, settled_at, legs_json, session_date,
+                    scan_odds, booking_odds, odds_drift, mode, outcome
+                ) VALUES (?, ?, ?, ?, NULL, 'open', ?, NULL, ?, ?, ?, ?, ?, ?, NULL)
                 """,
                 (
                     ticket_id,
@@ -255,6 +330,10 @@ class Ledger:
                     _utc_now(),
                     json.dumps(legs),
                     session_date or _today(),
+                    scan,
+                    book,
+                    drift,
+                    mode,
                 ),
             )
 
@@ -563,6 +642,87 @@ class Ledger:
             return 0.0
         return max(f.weight for f in flags)
 
+    # --- same-day form (player-level W–L across all opponents) ---
+
+    def record_same_day_form(
+        self,
+        *,
+        player: str,
+        wins: int,
+        losses: int,
+        status: str = "verified",
+        session_date: Optional[str] = None,
+    ) -> None:
+        """
+        Cache same-day W–L for ``player``.
+
+        ``status='verified'`` with wins=losses=0 means a genuine first match
+        of the day (0-0). ``status='unknown'`` means PongData could not be
+        resolved — callers must not invent a "has played today" record.
+        """
+        session_date = session_date or _today()
+        status = status if status in {"verified", "unknown"} else "unknown"
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO same_day_form(
+                    player, session_date, wins, losses, status, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(player, session_date) DO UPDATE SET
+                    wins = excluded.wins,
+                    losses = excluded.losses,
+                    status = excluded.status,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    player,
+                    session_date,
+                    int(wins),
+                    int(losses),
+                    status,
+                    _utc_now(),
+                ),
+            )
+            # Mirror into session flags for hot/cold soft signals.
+            if status == "verified":
+                net = int(wins) - int(losses)
+                reason = f"same-day form {wins}W-{losses}L (net {net:+d})"
+                conn.execute(
+                    """
+                    INSERT INTO player_session_flags(
+                        player, session_date, flag, reason, weight, created_at
+                    ) VALUES (?, ?, 'same_day_form', ?, ?, ?)
+                    ON CONFLICT(player, session_date, flag) DO UPDATE SET
+                        reason = excluded.reason,
+                        weight = excluded.weight,
+                        created_at = excluded.created_at
+                    """,
+                    (player, session_date, reason, float(net), _utc_now()),
+                )
+
+    def get_same_day_form(
+        self, player: str, session_date: Optional[str] = None
+    ) -> Optional[SameDayFormRecord]:
+        session_date = session_date or _today()
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT player, wins, losses, status, session_date
+                FROM same_day_form
+                WHERE lower(player) = lower(?) AND session_date = ?
+                """,
+                (player, session_date),
+            ).fetchone()
+            if not row:
+                return None
+            return SameDayFormRecord(
+                player=row["player"],
+                wins=int(row["wins"]),
+                losses=int(row["losses"]),
+                status=row["status"],
+                session_date=row["session_date"],
+            )
+
     # --- pre-match odds drift tracking ---
 
     def observe_prematch_odds(
@@ -783,6 +943,7 @@ class Ledger:
         watch: Optional[list[dict[str, Any]]] = None,
         clean_legs: Optional[list[dict[str, Any]]] = None,
         rejected: Optional[list[dict[str, Any]]] = None,
+        evaluated_legs: Optional[list[dict[str, Any]]] = None,
         source: str = "web",
     ) -> dict[str, Any]:
         """Persist a scan summary for PASS/QUALIFY audit (SQLite + JSONL)."""
@@ -792,6 +953,7 @@ class Ledger:
         watch = watch or []
         clean_legs = clean_legs or []
         rejected = rejected or []
+        evaluated_legs = evaluated_legs or []
         with self._conn() as conn:
             cur = conn.execute(
                 """
@@ -813,6 +975,13 @@ class Ledger:
                 ),
             )
             row_id = int(cur.lastrowid)
+            if evaluated_legs:
+                self._insert_scan_legs(
+                    conn,
+                    scan_id=row_id,
+                    created_at=created_at,
+                    legs=evaluated_legs,
+                )
         entry = {
             "id": row_id,
             "created_at": created_at,
@@ -824,6 +993,7 @@ class Ledger:
             "watch": watch,
             "clean_legs": clean_legs,
             "rejected": rejected,
+            "evaluated_legs": evaluated_legs,
             "source": source,
         }
         try:
@@ -834,6 +1004,119 @@ class Ledger:
             # SQLite row is the source of truth; JSONL is best-effort.
             pass
         return entry
+
+    def _insert_scan_legs(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        scan_id: int,
+        created_at: str,
+        legs: Sequence[dict[str, Any]],
+        session_date: Optional[str] = None,
+    ) -> int:
+        """Insert per-leg forensic rows for one scan (idempotent via UNIQUE)."""
+        session_date = session_date or _today()
+        inserted = 0
+        for leg in legs:
+            match_id = str(leg.get("match_id") or "").strip()
+            selection = str(leg.get("selection") or "").strip()
+            if not match_id or not selection:
+                continue
+            try:
+                odds = float(leg.get("scan_odds", leg.get("odds", 0.0)) or 0.0)
+            except (TypeError, ValueError):
+                odds = 0.0
+            status = str(leg.get("status") or "evaluated")
+            try:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO scan_legs(
+                        scan_id, created_at, session_date, match_id, game_id,
+                        player_a, player_b, selection, side_index, start_time,
+                        scan_odds, status, rejection_reason, h2h_summary,
+                        h2h_win_rate, h2h_meetings, same_day_wins,
+                        same_day_losses, same_day_net, same_day_status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        scan_id,
+                        created_at,
+                        session_date,
+                        match_id,
+                        leg.get("game_id"),
+                        str(leg.get("player_a") or ""),
+                        str(leg.get("player_b") or ""),
+                        selection,
+                        int(leg.get("side_index") or 0),
+                        leg.get("start_time"),
+                        odds,
+                        status,
+                        leg.get("rejection_reason"),
+                        leg.get("h2h_summary"),
+                        leg.get("h2h_win_rate"),
+                        leg.get("h2h_meetings"),
+                        leg.get("same_day_wins"),
+                        leg.get("same_day_losses"),
+                        leg.get("same_day_net"),
+                        leg.get("same_day_status"),
+                    ),
+                )
+                inserted += 1
+            except sqlite3.Error:
+                continue
+        return inserted
+
+    def record_evaluated_legs(
+        self,
+        legs: Sequence[dict[str, Any]],
+        *,
+        scan_id: Optional[int] = None,
+        session_date: Optional[str] = None,
+    ) -> int:
+        """Public helper to persist evaluated scan legs outside ``record_scan``."""
+        created_at = _utc_now()
+        with self._conn() as conn:
+            return self._insert_scan_legs(
+                conn,
+                scan_id=int(scan_id or 0),
+                created_at=created_at,
+                legs=legs,
+                session_date=session_date,
+            )
+
+    def list_scan_legs(
+        self,
+        *,
+        limit: int = 200,
+        session_date: Optional[str] = None,
+        unsettled_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        clauses = ["1=1"]
+        params: list[Any] = []
+        if session_date:
+            clauses.append("session_date = ?")
+            params.append(session_date)
+        if unsettled_only:
+            clauses.append("(outcome IS NULL OR outcome = '')")
+        where = " AND ".join(clauses)
+        params.append(limit)
+        with self._conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT id, scan_id, created_at, session_date, match_id, game_id,
+                       player_a, player_b, selection, side_index, start_time,
+                       scan_odds, status, rejection_reason, h2h_summary,
+                       h2h_win_rate, h2h_meetings, same_day_wins,
+                       same_day_losses, same_day_net, same_day_status,
+                       outcome, final_score, settled_at
+                FROM scan_legs
+                WHERE {where}
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def list_scans(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._conn() as conn:
@@ -878,7 +1161,8 @@ class Ledger:
             rows = conn.execute(
                 """
                 SELECT ticket_id, booking_code, total_odds, stake_ngn, result,
-                       status, placed_at, settled_at, legs_json, session_date
+                       status, placed_at, settled_at, legs_json, session_date,
+                       scan_odds, booking_odds, odds_drift, mode, outcome
                 FROM tickets
                 ORDER BY placed_at DESC
                 LIMIT ?
@@ -887,6 +1171,7 @@ class Ledger:
             ).fetchall()
             out: list[dict[str, Any]] = []
             for r in rows:
+                keys = r.keys()
                 out.append(
                     {
                         "ticket_id": r["ticket_id"],
@@ -899,6 +1184,15 @@ class Ledger:
                         "settled_at": r["settled_at"],
                         "legs": json.loads(r["legs_json"] or "[]"),
                         "session_date": r["session_date"],
+                        "scan_odds": r["scan_odds"] if "scan_odds" in keys else None,
+                        "booking_odds": (
+                            r["booking_odds"] if "booking_odds" in keys else None
+                        ),
+                        "odds_drift": (
+                            r["odds_drift"] if "odds_drift" in keys else None
+                        ),
+                        "mode": (r["mode"] if "mode" in keys else None) or "dry_run",
+                        "outcome": r["outcome"] if "outcome" in keys else None,
                     }
                 )
             return out
@@ -954,4 +1248,221 @@ class Ledger:
             "voids": voids,
             "staked_ngn": round(staked, 2),
             "pnl_ngn": round(pnl, 2),
+        }
+
+    def settle_scan_leg_outcome(
+        self,
+        *,
+        leg_id: int,
+        outcome: str,
+        final_score: Optional[str] = None,
+    ) -> None:
+        """Mark a logged scan leg WON / LOST / VOID from results backfill."""
+        outcome = outcome.upper().strip()
+        if outcome not in {"WON", "LOST", "VOID"}:
+            raise ValueError(f"Invalid scan-leg outcome: {outcome}")
+        with self._conn() as conn:
+            conn.execute(
+                """
+                UPDATE scan_legs
+                SET outcome = ?, final_score = ?, settled_at = ?
+                WHERE id = ?
+                """,
+                (outcome, final_score, _utc_now(), leg_id),
+            )
+
+    def settle_outcomes_from_scorelines(
+        self, *, session_date: Optional[str] = None
+    ) -> dict[str, int]:
+        """
+        Backfill WON/LOST/VOID onto scan_legs and open tickets using
+        ``leg_scorelines`` (PongData / manual results).
+
+        Matching is by player names (case-insensitive) on the same session_date.
+        Ticket settlement requires every leg to have a known outcome.
+        """
+        session_date = session_date or _today()
+        updated_legs = 0
+        updated_tickets = 0
+        with self._conn() as conn:
+            score_rows = conn.execute(
+                """
+                SELECT match_id, player_a, player_b, winner, score_a, score_b,
+                       session_date
+                FROM leg_scorelines
+                WHERE session_date = ?
+                """,
+                (session_date,),
+            ).fetchall()
+            if not score_rows:
+                return {"scan_legs": 0, "tickets": 0}
+
+            def _norm(name: str) -> str:
+                return (name or "").strip().lower()
+
+            # Index winners by unordered player-pair key.
+            by_pair: dict[tuple[str, str], sqlite3.Row] = {}
+            for row in score_rows:
+                a, b = _norm(row["player_a"]), _norm(row["player_b"])
+                by_pair[(a, b)] = row
+                by_pair[(b, a)] = row
+
+            unsettled = conn.execute(
+                """
+                SELECT id, player_a, player_b, selection
+                FROM scan_legs
+                WHERE session_date = ?
+                  AND (outcome IS NULL OR outcome = '')
+                """,
+                (session_date,),
+            ).fetchall()
+            for leg in unsettled:
+                key = (_norm(leg["player_a"]), _norm(leg["player_b"]))
+                score = by_pair.get(key)
+                if score is None:
+                    continue
+                sel = _norm(leg["selection"])
+                winner = _norm(score["winner"])
+                if not sel or not winner:
+                    continue
+                if sel == winner or sel in winner or winner in sel:
+                    outcome = "WON"
+                else:
+                    outcome = "LOST"
+                final = f"{score['score_a']}-{score['score_b']}"
+                conn.execute(
+                    """
+                    UPDATE scan_legs
+                    SET outcome = ?, final_score = ?, settled_at = ?
+                    WHERE id = ?
+                    """,
+                    (outcome, final, _utc_now(), leg["id"]),
+                )
+                updated_legs += 1
+
+            open_tickets = conn.execute(
+                """
+                SELECT ticket_id, legs_json, stake_ngn, total_odds
+                FROM tickets
+                WHERE session_date = ? AND status = 'open'
+                """,
+                (session_date,),
+            ).fetchall()
+            for ticket in open_tickets:
+                legs = json.loads(ticket["legs_json"] or "[]")
+                if not legs:
+                    continue
+                outcomes: list[str] = []
+                for leg in legs:
+                    key = (
+                        _norm(str(leg.get("player_a") or "")),
+                        _norm(str(leg.get("player_b") or "")),
+                    )
+                    score = by_pair.get(key)
+                    if score is None:
+                        outcomes = []
+                        break
+                    sel = _norm(str(leg.get("selection") or ""))
+                    winner = _norm(score["winner"])
+                    if sel == winner or sel in winner or winner in sel:
+                        outcomes.append("WON")
+                    else:
+                        outcomes.append("LOST")
+                if not outcomes or len(outcomes) != len(legs):
+                    continue
+                if all(o == "WON" for o in outcomes):
+                    result = "win"
+                elif any(o == "LOST" for o in outcomes):
+                    result = "loss"
+                else:
+                    result = "void"
+                settled_at = _utc_now()
+                conn.execute(
+                    """
+                    UPDATE tickets
+                    SET result = ?, status = 'settled', settled_at = ?,
+                        outcome = ?
+                    WHERE ticket_id = ?
+                    """,
+                    (
+                        result,
+                        settled_at,
+                        result.upper() if result != "void" else "VOID",
+                        ticket["ticket_id"],
+                    ),
+                )
+                updated_tickets += 1
+        return {"scan_legs": updated_legs, "tickets": updated_tickets}
+
+    def logged_leg_stats(
+        self, *, session_date: Optional[str] = None
+    ) -> dict[str, Any]:
+        """
+        Forensic summary of logged scan legs for progress toward 100+ legs.
+
+        Returns counted legs, settled win rate, average implied win rate from
+        scan odds (1/odds), and a simple flat-1u ROI on settled legs.
+        """
+        clauses = ["1=1"]
+        params: list[Any] = []
+        if session_date:
+            clauses.append("session_date = ?")
+            params.append(session_date)
+        where = " AND ".join(clauses)
+        with self._conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT scan_odds, status, outcome
+                FROM scan_legs
+                WHERE {where}
+                """,
+                params,
+            ).fetchall()
+        total = len(rows)
+        qualified = sum(1 for r in rows if r["status"] in {"clean", "qualified"})
+        rejected = sum(1 for r in rows if r["status"] == "rejected")
+        settled = [
+            r for r in rows if (r["outcome"] or "").upper() in {"WON", "LOST"}
+        ]
+        wins = sum(1 for r in settled if (r["outcome"] or "").upper() == "WON")
+        losses = sum(1 for r in settled if (r["outcome"] or "").upper() == "LOST")
+        settled_n = wins + losses
+        win_rate = (wins / settled_n) if settled_n else None
+        implied_rates = []
+        for r in settled:
+            try:
+                odds = float(r["scan_odds"] or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if odds > 1.0:
+                implied_rates.append(1.0 / odds)
+        implied_rate = (
+            sum(implied_rates) / len(implied_rates) if implied_rates else None
+        )
+        # Flat 1u ROI on settled legs: win pays (odds-1), loss loses 1.
+        pnl_u = 0.0
+        for r in settled:
+            try:
+                odds = float(r["scan_odds"] or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if (r["outcome"] or "").upper() == "WON":
+                pnl_u += odds - 1.0
+            elif (r["outcome"] or "").upper() == "LOST":
+                pnl_u -= 1.0
+        roi = (pnl_u / settled_n) if settled_n else None
+        return {
+            "logged_legs": total,
+            "qualified_legs": qualified,
+            "rejected_legs": rejected,
+            "settled_legs": settled_n,
+            "wins": wins,
+            "losses": losses,
+            "win_rate": round(win_rate, 4) if win_rate is not None else None,
+            "implied_rate": (
+                round(implied_rate, 4) if implied_rate is not None else None
+            ),
+            "roi": round(roi, 4) if roi is not None else None,
+            "target_legs": 100,
+            "progress_pct": round(min(100.0, total / 100.0 * 100.0), 1),
         }

@@ -866,8 +866,9 @@ class SportyBetDriver:
 
         Small live odds ticks that stay inside allowed bands (e.g. 1.54 → 1.52)
         must NOT fail the click — ``game_id`` + ``side_index`` uniquely identify
-        the Winner button. Ticks into the 1.67–1.79 dead zone, outside
-        1.45–1.66 / 1.80–1.99, or ≥ +0.08 vs the scanned price abort the click.
+        the Winner button. Ticks outside the allowed 1.45–1.99 band,
+        into a configured mid-band exclusion, or ≥ +0.08 vs the scanned
+        price abort the click.
         """
         self.ensure_on_tt_elite_page()
         side = self._leg_side_index(leg)

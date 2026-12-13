@@ -14,7 +14,7 @@ Tournament URL (default):
 2. Scrapes upcoming TT Elite matches, filters odds, verifies H2H/form, applies same-day session learning (SQLite).
 3. Builds one or more **independent accas** (zero shared legs) when clean legs reach **3.00+**, **preferring clean 2-folds** over stretching to a 3rd coin-flip leg just to chase **4.00–5.00+**.
 4. **Default `MODE=dry_run`:** clears slip → adds legs → **Book a Bet** → captures the free **6-char Booking Code** → clears slip → **places zero money**.
-5. Sends a Telegram alert with **Booking Code + exact 10% NGN stake** at the top (silent on PASS by default).
+5. Sends a Telegram alert with **Booking Code + exact NGN stake** at the top (silent on PASS by default).
 6. Live auto-place only when **`MODE=live` and `--confirm-live`** (CLI) or **explicit Live Auto-Place confirmation** in the web UI, with odds-drift abort and hard risk guardrails.
 7. Optional **local web dashboard** at `http://127.0.0.1:8000` (Python/FastAPI only — no Node build).
 
@@ -85,7 +85,7 @@ Or:
 
 - Opens **`http://127.0.0.1:8000`** (bound to localhost only by default).
 - Use **Open SportyBet Login** for headed Chromium sign-in (OTP/captcha OK). The dashboard never asks for or stores a SportyBet password.
-- **Scan Now** builds qualifying acca cards with booking codes, legs, H2H/form notes, and exact 10% NGN stakes.
+- **Scan Now** builds qualifying acca cards with booking codes, legs, H2H/form notes, and exact NGN stakes (default 2.5% of available balance).
 - **Place Bet** always shows a confirmation modal; Dry-Run / Booking Code Only is the default.
 - Switching to **Live Auto-Place** requires typing `ENABLE LIVE AUTO-PLACE` and checking the safety box.
 - Auto-scan interval, stake %, and strategy toggles persist in local SQLite.
@@ -135,14 +135,15 @@ Pre-confirm, the bot re-reads slip legs/odds/total/stake and **aborts** if any l
 | Guardrail | Default | Behavior |
 |-----------|---------|----------|
 | Execution mode | `dry_run` | Booking codes only unless `live` + `--confirm-live` |
-| Stake | 10% of **current** available NGN | Even if earlier tickets are still running |
+| Stake | 2.5% of **current** available NGN (configurable) | Even if earlier tickets are still running |
 | Ceiling / floor | `MAX_STAKE_NGN=50000` / `MIN_STAKE_NGN=100` | Hard cap & floor |
 | 5R kill switch | `MAX_CONSECUTIVE_LOSSES=5` | Halt + Telegram in **live** only; dry-run tracks streak/warning; resume with `--reset-kill-switch` |
 | Daily caps | `MAX_DAILY_BETS` / `MAX_DAILY_LOSS_NGN` | Circuit breakers |
 | Duplicate lock | SQLite by match IDs / player pairs + start | Never double-bet same window |
-| Odds filters | Ban ≤ 1.35; bands 1.45–1.66 & 1.80–1.99; exclude 1.67–1.79; max 1.99; negative-drift ≥ +0.08 | Configurable |
-| Accas only | Min total 3.00; prefer 4.00+ | PASS if &lt; 2 clean legs or combined &lt; 3.00 |
-| Multi-acca | Zero shared legs | Split 10% risk (e.g. 5%/5%) |
+| Odds filters | Ban ≤ 1.35; continuous 1.45–1.99 (hard 2.00+ cap); negative-drift ≥ +0.08 | Configurable |
+| Same-day form | Veto first-match 0-0 + net ≤ -2; soft prefer net ≥ +2; keep same-day H2H loss veto | Configurable |
+| Accas only | Min total 3.00; prefer clean 2-folds | PASS if &lt; 2 clean legs or combined &lt; 3.00 |
+| Multi-acca | Zero shared legs | Split stake risk across tickets |
 
 Settle results (updates 5R streak):
 
@@ -200,7 +201,7 @@ pip install -r requirements.txt
 pytest
 ```
 
-Coverage includes odds bans, allowed bands (1.45–1.66 / 1.80–1.99) with 1.67–1.79 trap exclusion, negative-drift veto, live-odds band re-validation at booking/placement, same-day H2H loss + extended last-15 floor, acca builder edge cases (4.00+, 3.00–3.99, PASS &lt; 3.00, multi-acca zero shared legs), H2H auto-PASS / strong separation / coin-flip watch list, prefer-2-fold policy, 5R kill switch (live-only enforcement), duplicate lock, stake ceiling/floor, odds-drift abort, 0-3 sweep learning, and FastAPI dashboard routes (dry-run default, live-mode dual confirmation, kill-switch placement block, no Telegram token leakage).
+Coverage includes odds bans, continuous 1.45–1.99 band (hard 2.00+ cap), negative-drift veto, live-odds re-validation at booking/placement, same-day first-match / cold-net vetoes + hot-net ranking, same-day H2H loss + extended last-15 floor, SQLite scan-leg / ticket / outcome logging, acca builder edge cases (prefer 2-folds, 3.00+, multi-acca zero shared legs), H2H auto-PASS / strong separation / coin-flip watch list, prefer-2-fold policy, 5R kill switch (live-only enforcement), duplicate lock, 2.5% stake default + ceiling/floor, odds-drift abort, 0-3 sweep learning, and FastAPI dashboard routes (dry-run default, live-mode dual confirmation, kill-switch placement block, leg-stats summary, no Telegram token leakage).
 
 ---
 
