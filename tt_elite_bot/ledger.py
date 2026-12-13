@@ -215,6 +215,11 @@ class Ledger:
                     same_day_losses INTEGER,
                     same_day_net INTEGER,
                     same_day_status TEXT,
+                    opp_same_day_wins INTEGER,
+                    opp_same_day_losses INTEGER,
+                    opp_same_day_net INTEGER,
+                    opp_same_day_status TEXT,
+                    fade_cold_opp INTEGER NOT NULL DEFAULT 0,
                     outcome TEXT,
                     final_score TEXT,
                     settled_at TEXT,
@@ -240,6 +245,14 @@ class Ledger:
             self._ensure_column(conn, "tickets", "odds_drift", "REAL")
             self._ensure_column(conn, "tickets", "mode", "TEXT")
             self._ensure_column(conn, "tickets", "outcome", "TEXT")
+            # Forensic fade-cold-opp columns (idempotent upgrade for older DBs).
+            self._ensure_column(conn, "scan_legs", "opp_same_day_wins", "INTEGER")
+            self._ensure_column(conn, "scan_legs", "opp_same_day_losses", "INTEGER")
+            self._ensure_column(conn, "scan_legs", "opp_same_day_net", "INTEGER")
+            self._ensure_column(conn, "scan_legs", "opp_same_day_status", "TEXT")
+            self._ensure_column(
+                conn, "scan_legs", "fade_cold_opp", "INTEGER NOT NULL DEFAULT 0"
+            )
 
     @staticmethod
     def _ensure_column(
@@ -1027,6 +1040,11 @@ class Ledger:
             except (TypeError, ValueError):
                 odds = 0.0
             status = str(leg.get("status") or "evaluated")
+            fade_raw = leg.get("fade_cold_opp", 0)
+            try:
+                fade_cold_opp = 1 if int(fade_raw or 0) else 0
+            except (TypeError, ValueError):
+                fade_cold_opp = 1 if fade_raw else 0
             try:
                 conn.execute(
                     """
@@ -1035,8 +1053,10 @@ class Ledger:
                         player_a, player_b, selection, side_index, start_time,
                         scan_odds, status, rejection_reason, h2h_summary,
                         h2h_win_rate, h2h_meetings, same_day_wins,
-                        same_day_losses, same_day_net, same_day_status
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        same_day_losses, same_day_net, same_day_status,
+                        opp_same_day_wins, opp_same_day_losses, opp_same_day_net,
+                        opp_same_day_status, fade_cold_opp
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         scan_id,
@@ -1059,6 +1079,11 @@ class Ledger:
                         leg.get("same_day_losses"),
                         leg.get("same_day_net"),
                         leg.get("same_day_status"),
+                        leg.get("opp_same_day_wins"),
+                        leg.get("opp_same_day_losses"),
+                        leg.get("opp_same_day_net"),
+                        leg.get("opp_same_day_status"),
+                        fade_cold_opp,
                     ),
                 )
                 inserted += 1
@@ -1108,6 +1133,8 @@ class Ledger:
                        scan_odds, status, rejection_reason, h2h_summary,
                        h2h_win_rate, h2h_meetings, same_day_wins,
                        same_day_losses, same_day_net, same_day_status,
+                       opp_same_day_wins, opp_same_day_losses, opp_same_day_net,
+                       opp_same_day_status, fade_cold_opp,
                        outcome, final_score, settled_at
                 FROM scan_legs
                 WHERE {where}
@@ -1394,6 +1421,37 @@ class Ledger:
                 updated_tickets += 1
         return {"scan_legs": updated_legs, "tickets": updated_tickets}
 
+    @staticmethod
+    def _slice_leg_stats(rows: Sequence[Any]) -> dict[str, Any]:
+        """Count / settled WR / flat-1u ROI for a subset of scan_legs rows."""
+        count = len(rows)
+        settled = [
+            r for r in rows if (r["outcome"] or "").upper() in {"WON", "LOST"}
+        ]
+        wins = sum(1 for r in settled if (r["outcome"] or "").upper() == "WON")
+        losses = sum(1 for r in settled if (r["outcome"] or "").upper() == "LOST")
+        settled_n = wins + losses
+        win_rate = (wins / settled_n) if settled_n else None
+        pnl_u = 0.0
+        for r in settled:
+            try:
+                odds = float(r["scan_odds"] or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if (r["outcome"] or "").upper() == "WON":
+                pnl_u += odds - 1.0
+            elif (r["outcome"] or "").upper() == "LOST":
+                pnl_u -= 1.0
+        roi = (pnl_u / settled_n) if settled_n else None
+        return {
+            "count": count,
+            "settled": settled_n,
+            "wins": wins,
+            "losses": losses,
+            "win_rate": round(win_rate, 4) if win_rate is not None else None,
+            "roi": round(roi, 4) if roi is not None else None,
+        }
+
     def logged_leg_stats(
         self, *, session_date: Optional[str] = None
     ) -> dict[str, Any]:
@@ -1401,7 +1459,8 @@ class Ledger:
         Forensic summary of logged scan legs for progress toward 100+ legs.
 
         Returns counted legs, settled win rate, average implied win rate from
-        scan odds (1/odds), and a simple flat-1u ROI on settled legs.
+        scan odds (1/odds), a simple flat-1u ROI on settled legs, plus
+        ``by_fade_cold_opp`` and ``double_signal`` breakdowns.
         """
         clauses = ["1=1"]
         params: list[Any] = []
@@ -1412,7 +1471,8 @@ class Ledger:
         with self._conn() as conn:
             rows = conn.execute(
                 f"""
-                SELECT scan_odds, status, outcome
+                SELECT scan_odds, status, outcome, fade_cold_opp,
+                       same_day_net, opp_same_day_net
                 FROM scan_legs
                 WHERE {where}
                 """,
@@ -1451,6 +1511,23 @@ class Ledger:
             elif (r["outcome"] or "").upper() == "LOST":
                 pnl_u -= 1.0
         roi = (pnl_u / settled_n) if settled_n else None
+
+        def _is_fade(row: Any) -> bool:
+            try:
+                return int(row["fade_cold_opp"] or 0) == 1
+            except (TypeError, ValueError, KeyError):
+                return False
+
+        fade_true = [r for r in rows if _is_fade(r)]
+        fade_false = [r for r in rows if not _is_fade(r)]
+        double_signal = [
+            r
+            for r in rows
+            if _is_fade(r)
+            and r["same_day_net"] is not None
+            and int(r["same_day_net"]) >= 2
+        ]
+
         return {
             "logged_legs": total,
             "qualified_legs": qualified,
@@ -1465,4 +1542,9 @@ class Ledger:
             "roi": round(roi, 4) if roi is not None else None,
             "target_legs": 100,
             "progress_pct": round(min(100.0, total / 100.0 * 100.0), 1),
+            "by_fade_cold_opp": {
+                "true": self._slice_leg_stats(fade_true),
+                "false": self._slice_leg_stats(fade_false),
+            },
+            "double_signal": self._slice_leg_stats(double_signal),
         }

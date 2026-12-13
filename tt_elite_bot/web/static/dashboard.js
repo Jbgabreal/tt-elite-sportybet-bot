@@ -49,7 +49,7 @@
       const legs = a.legs.map((leg) => `
         <li>
           <div>
-            <strong>${escapeHtml(leg.selection)}</strong>
+            <strong>${escapeHtml(leg.selection)}</strong> ${fadeColdOppBadge(leg)}
             <div class="meta">${escapeHtml(leg.player_a)} vs ${escapeHtml(leg.player_b)} · ${escapeHtml(leg.start_time || "TBD")}</div>
           </div>
           <div class="meta">@ ${Number(leg.odds).toFixed(2)}</div>
@@ -98,6 +98,21 @@
     return leg.h2h_note || "H2H n/a";
   }
 
+  function fadeColdOppBadge(leg) {
+    if (!leg || !leg.fade_cold_opp) return "";
+    const ow = leg.opp_same_day_wins;
+    const ol = leg.opp_same_day_losses;
+    const on = leg.opp_same_day_net;
+    let detail = "";
+    if (ow !== null && ow !== undefined && ol !== null && ol !== undefined) {
+      const netTxt = (on !== null && on !== undefined)
+        ? ` / net ${Number(on) >= 0 ? "+" : ""}${on}`
+        : "";
+      detail = ` ${ow}W-${ol}L${netTxt}`;
+    }
+    return `<span class="badge warn" title="Fade cold opponent">Fade Cold Opp${escapeHtml(detail)}</span>`;
+  }
+
   function renderCleanLegs(legs) {
     const root = $("clean-legs");
     if (!root) return;
@@ -110,7 +125,7 @@
       <div class="hint" style="margin-bottom:0.5rem">${escapeHtml(countLabel)}</div>
       ${legs.map((leg) => `
         <div class="watch-card">
-          <strong>${escapeHtml(leg.selection)}</strong>
+          <strong>${escapeHtml(leg.selection)}</strong> ${fadeColdOppBadge(leg)}
           <div class="meta">${escapeHtml(leg.player_a)} vs ${escapeHtml(leg.player_b)} @ ${Number(leg.odds).toFixed(2)}</div>
           <div class="hint">${escapeHtml(h2hSummary(leg))}${leg.form_note ? " · " + escapeHtml(leg.form_note) : ""}</div>
         </div>
@@ -258,6 +273,12 @@
         <span class="badge ok">Leg WR ${wr}</span>
         <span class="badge muted">Implied ${implied}</span>
         <span class="badge ${(Number(legs.roi) || 0) >= 0 ? "ok" : "danger"}">Leg ROI ${roi}</span>
+        ${(() => {
+          const fade = (legs.by_fade_cold_opp && legs.by_fade_cold_opp.true) || {};
+          const fadeWr = fade.win_rate == null ? "—" : `${(Number(fade.win_rate) * 100).toFixed(0)}%`;
+          const fadeRoi = fade.roi == null ? "—" : `${(Number(fade.roi) * 100).toFixed(1)}%`;
+          return `<span class="badge warn" title="Fade cold opp settled WR / ROI">Fade ${fade.count ?? 0} · WR ${fadeWr} · ROI ${fadeRoi}</span>`;
+        })()}
       `;
     }
     $("pnl-row").innerHTML = `
@@ -444,6 +465,7 @@
         max_negative_drift: 0.08,
         same_day_net_veto_max: -2,
         same_day_hot_net_min: 2,
+        fade_cold_opp_net_max: -2,
         same_day_form_fail_closed: true,
         min_acca_odds: 3.0,
         preferred_acca_odds: 4.0,

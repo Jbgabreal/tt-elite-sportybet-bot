@@ -31,6 +31,7 @@ def tmp_settings(tmp_path: Path) -> Settings:
         stake_pct=0.025,
         same_day_net_veto_max=-2,
         same_day_hot_net_min=2,
+        fade_cold_opp_net_max=-2,
         same_day_form_fail_closed=True,
         min_stake_ngn=100,
         max_stake_ngn=50_000,

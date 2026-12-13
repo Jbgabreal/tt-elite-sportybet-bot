@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import date
+from pathlib import Path
 
 from tt_elite_bot.config import Settings, load_settings
 from tt_elite_bot.h2h import H2HMatch, H2HReport, SameDayForm, same_day_form_from_scorelines
@@ -14,7 +16,9 @@ from tt_elite_bot.strategy import (
     _side_rank,
     build_independent_accas,
     evaluate_window,
+    fade_cold_opp_flag,
     filter_odds,
+    filter_negative_drift,
     in_excluded_odds_band,
     in_sweet_spot,
     live_odds_rejection_reason,
@@ -520,3 +524,398 @@ class TestSqliteScanLoggingAndSettlement:
         miss = ledger.get_same_day_form("Missing")
         assert miss is not None
         assert miss.status == "unknown"
+
+
+class TestFadeColdOppSignal:
+    def test_fade_flag_thresholds(self) -> None:
+        cold2 = SameDayForm(player="Opp", wins=0, losses=2, status="verified")
+        cold3 = SameDayForm(player="Opp", wins=1, losses=4, status="verified")
+        mild = SameDayForm(player="Opp", wins=0, losses=1, status="verified")
+        unknown = SameDayForm(player="Opp", status="unknown")
+        assert fade_cold_opp_flag(cold2, fade_net_max=-2) is True
+        assert fade_cold_opp_flag(cold3, fade_net_max=-2) is True
+        assert fade_cold_opp_flag(mild, fade_net_max=-2) is False
+        assert fade_cold_opp_flag(None, fade_net_max=-2) is False
+        assert fade_cold_opp_flag(unknown, fade_net_max=-2) is False
+
+    def test_verify_legs_sets_opp_form_and_fade(
+        self, tmp_settings: Settings, ledger: Ledger
+    ) -> None:
+        a, b = "Hot, A", "Cold, B"
+        c, d = "Neutral, C", "Mild, D"
+        reports = {
+            (a, b): _strong_report(a, b, a, 7, 3),
+            (c, d): _strong_report(c, d, c, 7, 3),
+        }
+        client = FakeH2H(reports)
+        forms = {
+            a.lower(): SameDayForm(player=a, wins=2, losses=0, status="verified"),
+            b.lower(): SameDayForm(player=b, wins=0, losses=3, status="verified"),
+            c.lower(): SameDayForm(player=c, wins=1, losses=0, status="verified"),
+            d.lower(): SameDayForm(player=d, wins=0, losses=1, status="verified"),
+        }
+
+        def _form(player, ledger=None):
+            return forms.get(
+                player.lower(), SameDayForm(player=player, status="unknown")
+            )
+
+        client.same_day_form_for = _form  # type: ignore[attr-defined]
+        clean, rejected, _ = verify_legs_h2h(
+            [make_match(a, b, a, 1.70), make_match(c, d, c, 1.80)],
+            client,
+            ledger,
+            settings=tmp_settings,
+        )
+        assert not rejected
+        by_sel = {leg.selection: leg for leg in clean}
+        fade_leg = by_sel[a]
+        assert fade_leg.fade_cold_opp is True
+        assert fade_leg.opp_same_day_wins == 0
+        assert fade_leg.opp_same_day_losses == 3
+        assert fade_leg.opp_same_day_net == -3
+        assert "FADE COLD OPP" in fade_leg.form_note
+        assert "opp 0W-3L" in fade_leg.form_note
+        assert "net -3" in fade_leg.form_note
+        neutral = by_sel[c]
+        assert neutral.fade_cold_opp is False
+        assert neutral.opp_same_day_net == -1
+
+    def test_fade_ranks_above_neutral_equal_h2h(self) -> None:
+        neutral = CleanLeg(
+            match=make_match("A", "B", "A", 1.70),
+            h2h_win_rate=0.70,
+            h2h_meetings=10,
+            h2h_strong=True,
+            same_day_net=0,
+            opp_same_day_net=-1,
+            fade_cold_opp=False,
+        )
+        fade = CleanLeg(
+            match=make_match("C", "D", "C", 1.72),
+            h2h_win_rate=0.70,
+            h2h_meetings=10,
+            h2h_strong=True,
+            same_day_net=0,
+            opp_same_day_net=-3,
+            fade_cold_opp=True,
+        )
+        assert _side_rank(fade) > _side_rank(neutral)
+
+    def test_double_signal_ranks_above_single(self) -> None:
+        hot_only = CleanLeg(
+            match=make_match("A", "B", "A", 1.70),
+            h2h_win_rate=0.70,
+            h2h_meetings=10,
+            h2h_strong=True,
+            same_day_net=3,
+            fade_cold_opp=False,
+        )
+        fade_only = CleanLeg(
+            match=make_match("C", "D", "C", 1.70),
+            h2h_win_rate=0.70,
+            h2h_meetings=10,
+            h2h_strong=True,
+            same_day_net=0,
+            fade_cold_opp=True,
+        )
+        double = CleanLeg(
+            match=make_match("E", "F", "E", 1.72),
+            h2h_win_rate=0.70,
+            h2h_meetings=10,
+            h2h_strong=True,
+            same_day_net=2,
+            opp_same_day_net=-2,
+            fade_cold_opp=True,
+        )
+        assert _side_rank(double) > _side_rank(hot_only)
+        assert _side_rank(double) > _side_rank(fade_only)
+        # Hot and fade alone are equal binary form-signal weight.
+        assert _side_rank(hot_only) == _side_rank(fade_only)
+
+    def test_acca_prefers_fade_over_neutral_when_equal_otherwise(
+        self, tmp_settings: Settings
+    ) -> None:
+        # Two candidate 2-folds both clear 3.00: prefer the one with fade signal.
+        fade_a = CleanLeg(
+            match=make_match("A", "B", "A", 1.80, mid="m1"),
+            h2h_strong=True,
+            same_day_net=0,
+            fade_cold_opp=True,
+            opp_same_day_net=-2,
+        )
+        fade_b = CleanLeg(
+            match=make_match("C", "D", "C", 1.80, mid="m2"),
+            h2h_strong=True,
+            same_day_net=0,
+            fade_cold_opp=False,
+        )
+        neut_c = CleanLeg(
+            match=make_match("E", "F", "E", 1.80, mid="m3"),
+            h2h_strong=True,
+            same_day_net=0,
+            fade_cold_opp=False,
+        )
+        neut_d = CleanLeg(
+            match=make_match("G", "H", "G", 1.80, mid="m4"),
+            h2h_strong=True,
+            same_day_net=0,
+            fade_cold_opp=False,
+        )
+        subset = _best_subset(
+            [fade_a, fade_b, neut_c, neut_d],
+            min_odds=3.00,
+            preferred_odds=4.00,
+            prefer_two_folds=True,
+        )
+        assert subset is not None
+        assert len(subset) == 2
+        assert any(leg.fade_cold_opp for leg in subset)
+
+    def test_hard_vetoes_still_block_even_with_cold_opp(
+        self, tmp_settings: Settings, ledger: Ledger
+    ) -> None:
+        """Own cold / 0-0 / drift / odds-cap vetoes still fire despite fade opp."""
+        # 1) Own net <= -2 still rejected even if opp is also cold.
+        a, b = "ColdOwn, A", "ColdOpp, B"
+        reports = {(a, b): _strong_report(a, b, a, 7, 3)}
+        client = FakeH2H(reports)
+        forms = {
+            a.lower(): SameDayForm(player=a, wins=0, losses=2, status="verified"),
+            b.lower(): SameDayForm(player=b, wins=0, losses=3, status="verified"),
+        }
+        client.same_day_form_for = (  # type: ignore[attr-defined]
+            lambda player, ledger=None: forms.get(
+                player.lower(), SameDayForm(player=player, status="unknown")
+            )
+        )
+        clean, rejected, _ = verify_legs_h2h(
+            [make_match(a, b, a, 1.70)],
+            client,
+            ledger,
+            settings=tmp_settings,
+        )
+        assert not clean
+        assert any("same-day cold form" in r for _, r in rejected)
+        # Rejected row still captures opp fade fields for forensics.
+        rej = rejected[0]
+        assert rej.fade_cold_opp is True
+        assert rej.opp_same_day_net == -3
+
+        # 2) First match of day (0-0) still rejected with cold opp.
+        e, f = "First, E", "ColdF, F"
+        client2 = FakeH2H({(e, f): _strong_report(e, f, e, 7, 3)})
+        forms2 = {
+            e.lower(): SameDayForm(player=e, wins=0, losses=0, status="verified"),
+            f.lower(): SameDayForm(player=f, wins=0, losses=2, status="verified"),
+        }
+        client2.same_day_form_for = (  # type: ignore[attr-defined]
+            lambda player, ledger=None: forms2.get(
+                player.lower(), SameDayForm(player=player, status="unknown")
+            )
+        )
+        clean2, rejected2, _ = verify_legs_h2h(
+            [make_match(e, f, e, 1.75)],
+            client2,
+            ledger,
+            settings=tmp_settings,
+        )
+        assert not clean2
+        assert any("first match of the day" in r for _, r in rejected2)
+
+        # 3) Odds 2.00+ hard cap still rejects.
+        kept, odds_rej = filter_odds(
+            [make_match("X", "Y", "X", 2.05)], tmp_settings
+        )
+        assert not kept
+        assert any("outside sweet spot" in r for _, r in odds_rej)
+
+        # 4) Negative drift >= +0.08 still rejects.
+        m = make_match("P", "Q", "P", 1.70, game_id="g-drift")
+        ledger.observe_prematch_odds(
+            game_id="g-drift", side_key="P", odds=1.60, selection="P"
+        )
+        drifted = make_match("P", "Q", "P", 1.70, game_id="g-drift")
+        # 1.70 - 1.60 = 0.10 >= 0.08
+        kept_d, drift_rej = filter_negative_drift(
+            [drifted], tmp_settings, ledger
+        )
+        assert not kept_d
+        assert any("negative_drift" in r for _, r in drift_rej)
+
+    def test_scan_legs_migration_adds_fade_columns(self, tmp_path: Path) -> None:
+        """Older scan_legs tables lacking opp/fade columns upgrade cleanly."""
+        db = tmp_path / "legacy.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute(
+            """
+            CREATE TABLE scan_legs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scan_id INTEGER,
+                created_at TEXT NOT NULL,
+                session_date TEXT NOT NULL,
+                match_id TEXT NOT NULL,
+                game_id TEXT,
+                player_a TEXT NOT NULL,
+                player_b TEXT NOT NULL,
+                selection TEXT NOT NULL,
+                side_index INTEGER NOT NULL DEFAULT 0,
+                start_time TEXT,
+                scan_odds REAL NOT NULL,
+                status TEXT NOT NULL,
+                rejection_reason TEXT,
+                h2h_summary TEXT,
+                h2h_win_rate REAL,
+                h2h_meetings INTEGER,
+                same_day_wins INTEGER,
+                same_day_losses INTEGER,
+                same_day_net INTEGER,
+                same_day_status TEXT,
+                outcome TEXT,
+                final_score TEXT,
+                settled_at TEXT,
+                UNIQUE(session_date, match_id, selection, scan_odds, status)
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO scan_legs(
+                scan_id, created_at, session_date, match_id, player_a, player_b,
+                selection, scan_odds, status, same_day_net
+            ) VALUES (1, '2026-01-01T00:00:00Z', '2026-01-01', 'm1', 'A', 'B',
+                      'A', 1.70, 'clean', 1)
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        ledger = Ledger(db)
+        with ledger._conn() as conn:
+            cols = {
+                str(row[1])
+                for row in conn.execute("PRAGMA table_info(scan_legs)").fetchall()
+            }
+        for col in (
+            "opp_same_day_wins",
+            "opp_same_day_losses",
+            "opp_same_day_net",
+            "opp_same_day_status",
+            "fade_cold_opp",
+        ):
+            assert col in cols
+        # Pre-existing row survives with null/default fade fields.
+        rows = ledger.list_scan_legs()
+        assert len(rows) == 1
+        assert rows[0]["selection"] == "A"
+        assert rows[0]["same_day_net"] == 1
+        assert rows[0]["fade_cold_opp"] in (0, None)
+
+    def test_persist_fade_fields_on_scan_legs(
+        self, ledger: Ledger, tmp_settings: Settings
+    ) -> None:
+        a, b = "Alpha", "Beta"
+        reports = {(a, b): _strong_report(a, b, a, 7, 3)}
+        client = FakeH2H(reports)
+        forms = {
+            a.lower(): SameDayForm(player=a, wins=1, losses=0, status="verified"),
+            b.lower(): SameDayForm(player=b, wins=0, losses=2, status="verified"),
+        }
+        client.same_day_form_for = (  # type: ignore[attr-defined]
+            lambda player, ledger=None: forms.get(
+                player.lower(), SameDayForm(player=player, status="unknown")
+            )
+        )
+        result = evaluate_window(
+            [
+                make_match(a, b, a, 1.70, mid="m1", game_id="g1"),
+                make_match("C", "D", "C", 1.80, mid="m2", game_id="g2"),
+            ],
+            tmp_settings,
+            ledger=ledger,
+            h2h_client=client,
+        )
+        # Second match fails H2H without a report — still logged.
+        evaluated = serialize_evaluated_legs(result)
+        fade_rows = [r for r in evaluated if r.get("fade_cold_opp")]
+        assert fade_rows
+        assert fade_rows[0]["opp_same_day_net"] == -2
+        ledger.record_scan(
+            status=result.status,
+            reason=result.reason,
+            evaluated_legs=evaluated,
+            source="test",
+        )
+        stored = ledger.list_scan_legs()
+        by_sel = {r["selection"]: r for r in stored}
+        assert by_sel["Alpha"]["fade_cold_opp"] == 1
+        assert by_sel["Alpha"]["opp_same_day_wins"] == 0
+        assert by_sel["Alpha"]["opp_same_day_losses"] == 2
+        assert by_sel["Alpha"]["opp_same_day_net"] == -2
+
+    def test_leg_stats_by_fade_cold_opp_breakdown(self, ledger: Ledger) -> None:
+        ledger.record_scan(
+            status="PASS",
+            reason="test",
+            evaluated_legs=[
+                {
+                    "match_id": "m1",
+                    "player_a": "A",
+                    "player_b": "B",
+                    "selection": "A",
+                    "scan_odds": 1.70,
+                    "status": "clean",
+                    "side_index": 0,
+                    "same_day_net": 2,
+                    "opp_same_day_net": -2,
+                    "fade_cold_opp": 1,
+                },
+                {
+                    "match_id": "m2",
+                    "player_a": "C",
+                    "player_b": "D",
+                    "selection": "C",
+                    "scan_odds": 1.80,
+                    "status": "clean",
+                    "side_index": 0,
+                    "same_day_net": 0,
+                    "opp_same_day_net": 0,
+                    "fade_cold_opp": 0,
+                },
+                {
+                    "match_id": "m3",
+                    "player_a": "E",
+                    "player_b": "F",
+                    "selection": "E",
+                    "scan_odds": 1.90,
+                    "status": "rejected",
+                    "side_index": 0,
+                    "same_day_net": 1,
+                    "fade_cold_opp": 1,
+                    "opp_same_day_net": -3,
+                },
+            ],
+            source="test",
+        )
+        # Settle two legs: fade win @1.70, neutral loss @1.80.
+        with ledger._conn() as conn:
+            conn.execute(
+                "UPDATE scan_legs SET outcome='WON' WHERE selection='A'"
+            )
+            conn.execute(
+                "UPDATE scan_legs SET outcome='LOST' WHERE selection='C'"
+            )
+        stats = ledger.logged_leg_stats()
+        assert "by_fade_cold_opp" in stats
+        assert stats["by_fade_cold_opp"]["true"]["count"] == 2
+        assert stats["by_fade_cold_opp"]["false"]["count"] == 1
+        assert stats["by_fade_cold_opp"]["true"]["settled"] == 1
+        assert stats["by_fade_cold_opp"]["true"]["wins"] == 1
+        assert stats["by_fade_cold_opp"]["true"]["win_rate"] == 1.0
+        assert stats["by_fade_cold_opp"]["true"]["roi"] == round(1.70 - 1.0, 4)
+        assert stats["by_fade_cold_opp"]["false"]["settled"] == 1
+        assert stats["by_fade_cold_opp"]["false"]["wins"] == 0
+        assert stats["by_fade_cold_opp"]["false"]["roi"] == -1.0
+        # Double signal: own net >= +2 and fade_cold_opp.
+        assert stats["double_signal"]["count"] == 1
+        assert stats["double_signal"]["wins"] == 1

@@ -61,6 +61,7 @@ class StrategySettingsOut(BaseModel):
     chase_same_day_streaks: bool = False
     same_day_net_veto_max: int = -2
     same_day_hot_net_min: int = 2
+    fade_cold_opp_net_max: int = -2
     same_day_form_fail_closed: bool = True
     max_consecutive_losses: int = 5
 
@@ -103,6 +104,13 @@ class LegOut(BaseModel):
     h2h_strong: bool = False
     h2h_coin_flip: bool = False
     form_note: str = ""
+    same_day_wins: Optional[int] = None
+    same_day_losses: Optional[int] = None
+    same_day_net: Optional[int] = None
+    opp_same_day_wins: Optional[int] = None
+    opp_same_day_losses: Optional[int] = None
+    opp_same_day_net: Optional[int] = None
+    fade_cold_opp: bool = False
 
 
 class AccaOut(BaseModel):
@@ -130,6 +138,10 @@ class WatchOut(BaseModel):
     h2h_win_rate: Optional[float] = None
     h2h_meetings: int = 0
     form_note: str = ""
+    opp_same_day_wins: Optional[int] = None
+    opp_same_day_losses: Optional[int] = None
+    opp_same_day_net: Optional[int] = None
+    fade_cold_opp: bool = False
 
 
 class ScanStatusOut(BaseModel):
@@ -186,6 +198,15 @@ class HistoryOut(BaseModel):
     leg_stats: dict[str, Any] = Field(default_factory=dict)
 
 
+class LegStatsSliceOut(BaseModel):
+    count: int = 0
+    settled: int = 0
+    wins: int = 0
+    losses: int = 0
+    win_rate: Optional[float] = None
+    roi: Optional[float] = None
+
+
 class LegStatsOut(BaseModel):
     logged_legs: int = 0
     qualified_legs: int = 0
@@ -198,6 +219,8 @@ class LegStatsOut(BaseModel):
     roi: Optional[float] = None
     target_legs: int = 100
     progress_pct: float = 0.0
+    by_fade_cold_opp: dict[str, Any] = Field(default_factory=dict)
+    double_signal: dict[str, Any] = Field(default_factory=dict)
 
 
 class ActivityOut(BaseModel):

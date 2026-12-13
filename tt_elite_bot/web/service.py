@@ -131,6 +131,7 @@ class DashboardService:
             chase_same_day_streaks=s.chase_same_day_streaks,
             same_day_net_veto_max=s.same_day_net_veto_max,
             same_day_hot_net_min=s.same_day_hot_net_min,
+            fade_cold_opp_net_max=s.fade_cold_opp_net_max,
             same_day_form_fail_closed=s.same_day_form_fail_closed,
             max_consecutive_losses=s.max_consecutive_losses,
         )
@@ -162,6 +163,7 @@ class DashboardService:
             "chase_same_day_streaks": strat.chase_same_day_streaks,
             "same_day_net_veto_max": strat.same_day_net_veto_max,
             "same_day_hot_net_min": strat.same_day_hot_net_min,
+            "fade_cold_opp_net_max": strat.fade_cold_opp_net_max,
             "same_day_form_fail_closed": strat.same_day_form_fail_closed,
             "max_consecutive_losses": strat.max_consecutive_losses,
         }
@@ -254,6 +256,7 @@ class DashboardService:
             "h2h_recent_window": 10,
             "same_day_net_veto_max": -2,
             "same_day_hot_net_min": 2,
+            "fade_cold_opp_net_max": -2,
             "same_day_form_fail_closed": True,
             "prefer_two_folds": True,
             "stake_pct": 0.025,
@@ -658,6 +661,13 @@ class DashboardService:
             h2h_strong=leg.h2h_strong,
             h2h_coin_flip=leg.h2h_coin_flip,
             form_note=leg.form_note,
+            same_day_wins=leg.same_day_wins,
+            same_day_losses=leg.same_day_losses,
+            same_day_net=leg.same_day_net,
+            opp_same_day_wins=leg.opp_same_day_wins,
+            opp_same_day_losses=leg.opp_same_day_losses,
+            opp_same_day_net=leg.opp_same_day_net,
+            fade_cold_opp=bool(leg.fade_cold_opp),
         )
 
     @staticmethod
@@ -689,6 +699,10 @@ class DashboardService:
                     "same_day_wins": leg.same_day_wins,
                     "same_day_losses": leg.same_day_losses,
                     "same_day_net": leg.same_day_net,
+                    "opp_same_day_wins": leg.opp_same_day_wins,
+                    "opp_same_day_losses": leg.opp_same_day_losses,
+                    "opp_same_day_net": leg.opp_same_day_net,
+                    "fade_cold_opp": bool(leg.fade_cold_opp),
                 }
             )
         return payload
@@ -754,6 +768,10 @@ class DashboardService:
                     h2h_win_rate=w.h2h_win_rate,
                     h2h_meetings=w.h2h_meetings,
                     form_note=w.form_note,
+                    opp_same_day_wins=w.opp_same_day_wins,
+                    opp_same_day_losses=w.opp_same_day_losses,
+                    opp_same_day_net=w.opp_same_day_net,
+                    fade_cold_opp=bool(w.fade_cold_opp),
                 )
             )
         return out

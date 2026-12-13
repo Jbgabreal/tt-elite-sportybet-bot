@@ -65,6 +65,7 @@ def test_default_mode_is_dry_run(tmp_path: Path, monkeypatch) -> None:
     assert s.max_negative_drift == 0.08
     assert abs(s.stake_pct - 0.025) < 1e-9
     assert s.same_day_net_veto_max == -2
+    assert s.fade_cold_opp_net_max == -2
 
 
 def test_parse_ngn_balance() -> None:
