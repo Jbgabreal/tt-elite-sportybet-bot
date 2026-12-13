@@ -670,15 +670,22 @@ class TestPongdataParsing:
         assert "all-time 88-91 / 179" in report.reason or "88-91" in report.reason
 
     def test_apply_pongdata_session_sweeps(self, ledger) -> None:
+        from datetime import date
+
         from tt_elite_bot.h2h import H2HClient
         from tests.conftest import make_match
+
+        # Player-match rows are filtered to date.today(); keep fixture current.
+        today = date.today()
+        today_label = f"{today:%b} {today.day}, {today.year}"
+        misiak_today = PONGDATA_MISIAK_MATCHES.replace("Dec 12, 2026", today_label)
 
         def handler(request: httpx.Request) -> httpx.Response:
             url = str(request.url)
             if url.endswith("/today"):
                 return httpx.Response(200, text=PONGDATA_TODAY_HTML)
             if "/players/misiak-m-3bpdqkfrkr/matches" in url:
-                return httpx.Response(200, text=PONGDATA_MISIAK_MATCHES)
+                return httpx.Response(200, text=misiak_today)
             return httpx.Response(404)
 
         transport = httpx.MockTransport(handler)
@@ -694,7 +701,7 @@ class TestPongdataParsing:
                 "Misiak, Mateusz",
                 "Maruszak, Piotr",
                 "Misiak, Mateusz",
-                1.70,
+                1.65,
                 mid="id:1|a",
                 game_id="1",
             )

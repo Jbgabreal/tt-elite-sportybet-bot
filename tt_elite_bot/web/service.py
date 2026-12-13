@@ -109,6 +109,9 @@ class DashboardService:
             banned_short_odds=s.banned_short_odds,
             min_leg_odds=s.min_leg_odds,
             max_leg_odds=s.max_leg_odds,
+            excluded_odds_min=s.excluded_odds_min,
+            excluded_odds_max=s.excluded_odds_max,
+            max_negative_drift=s.max_negative_drift,
             min_acca_odds=s.min_acca_odds,
             preferred_acca_odds=s.preferred_acca_odds,
             prefer_two_folds=s.prefer_two_folds,
@@ -133,6 +136,9 @@ class DashboardService:
             "banned_short_odds": strat.banned_short_odds,
             "min_leg_odds": strat.min_leg_odds,
             "max_leg_odds": strat.max_leg_odds,
+            "excluded_odds_min": strat.excluded_odds_min,
+            "excluded_odds_max": strat.excluded_odds_max,
+            "max_negative_drift": strat.max_negative_drift,
             "min_acca_odds": strat.min_acca_odds,
             "preferred_acca_odds": strat.preferred_acca_odds,
             "prefer_two_folds": strat.prefer_two_folds,
@@ -342,9 +348,20 @@ class DashboardService:
             settings = self.get_settings()
             ks_active = self.ledger.is_kill_switch_active()
             streak = self.ledger.get_consecutive_losses()
+            live_enforced = (
+                settings.execution_mode == "live" and settings.live_confirmed
+            )
             telegram = TelegramNotifier(self.effective_settings())
             configured = telegram.configured
             telegram.close()
+            note = (
+                "5R halt is enforced in live automated mode — scans and placement blocked."
+                if live_enforced and ks_active
+                else (
+                    "5R halt is enforced in live automated mode only; "
+                    "dry-run still tracks the streak and shows this warning."
+                )
+            )
             return StatusOut(
                 session=self._session,
                 kill_switch=KillSwitchOut(
@@ -352,6 +369,8 @@ class DashboardService:
                     streak=streak,
                     max_streak=settings.strategy.max_consecutive_losses,
                     reason=self.ledger.get_meta("kill_switch_reason") or "",
+                    enforced=live_enforced and ks_active,
+                    note=note,
                 ),
                 telegram=TelegramStatusOut(configured=configured),
                 settings=settings,
@@ -582,6 +601,7 @@ class DashboardService:
         settings = self.effective_settings()
         guards = Guardrails(settings, self.ledger)
 
+        # 5R halt blocks scans only in live automated mode.
         ks = guards.check_kill_switch()
         if not ks.allowed:
             msg = ks.reasons[0]
@@ -656,6 +676,7 @@ class DashboardService:
                     )
 
                 # Re-check kill switch after history sync (may have tripped).
+                # Still only enforced when execution_mode is live.
                 ks_after = guards.check_kill_switch()
                 if not ks_after.allowed:
                     msg = ks_after.reasons[0]
@@ -872,25 +893,28 @@ class DashboardService:
         settings = self.effective_settings()
         guards = Guardrails(settings, self.ledger)
 
-        ks = guards.check_kill_switch()
-        if not ks.allowed:
-            self.ledger.log_activity(
-                f"Place blocked by kill switch: {ks.reasons[0]}",
-                level="error",
-                category="place",
-            )
-            return PlaceBetResponse(
-                ok=False,
-                dry_run=True,
-                message=ks.reasons[0],
-                blocked_by_kill_switch=True,
-            )
-
         live_mode = (
             settings_view.execution_mode == "live" and settings_view.live_confirmed
         )
         dry_run = not live_mode
         confirm_live = live_mode
+
+        # 5R halt blocks automated live placement only; dry-run booking codes
+        # and recommendations still proceed (streak remains visible in status).
+        if live_mode:
+            ks = guards.check_kill_switch(enforce=True)
+            if not ks.allowed:
+                self.ledger.log_activity(
+                    f"Place blocked by kill switch: {ks.reasons[0]}",
+                    level="error",
+                    category="place",
+                )
+                return PlaceBetResponse(
+                    ok=False,
+                    dry_run=True,
+                    message=ks.reasons[0],
+                    blocked_by_kill_switch=True,
+                )
 
         if live_mode:
             decision = guards.assert_live_allowed(confirm_live=True)

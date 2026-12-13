@@ -33,8 +33,15 @@ class Settings(BaseSettings):
     )
 
     min_leg_odds: float = 1.45
-    max_leg_odds: float = 2.15
+    max_leg_odds: float = 1.99
     banned_short_odds: float = 1.35
+    # Mid-band trap between the two allowed sweet-spot windows
+    # (1.45–1.66 and 1.80–1.99). Inclusive on both ends.
+    excluded_odds_min: float = 1.67
+    excluded_odds_max: float = 1.79
+    # Sharp-money warning: reject if current odds drifted upward by this
+    # much vs the earliest pre-match price observed for (game_id, side).
+    max_negative_drift: float = 0.08
     min_acca_odds: float = 3.00
     preferred_acca_odds: float = 4.00
 

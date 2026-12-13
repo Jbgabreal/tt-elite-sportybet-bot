@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Iterator, Optional, Sequence
 
 
 def _utc_now() -> str:
@@ -159,6 +159,19 @@ class Ledger:
                     clean_json TEXT,
                     rejected_json TEXT,
                     source TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS prematch_odds (
+                    game_id TEXT NOT NULL,
+                    side_key TEXT NOT NULL,
+                    side_index INTEGER NOT NULL DEFAULT 0,
+                    selection TEXT NOT NULL DEFAULT '',
+                    earliest_odds REAL NOT NULL,
+                    latest_odds REAL NOT NULL,
+                    session_date TEXT NOT NULL,
+                    first_seen_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (game_id, side_key, session_date)
                 );
                 """
             )
@@ -549,6 +562,133 @@ class Ledger:
         if not flags:
             return 0.0
         return max(f.weight for f in flags)
+
+    # --- pre-match odds drift tracking ---
+
+    def observe_prematch_odds(
+        self,
+        *,
+        game_id: str,
+        side_key: str,
+        odds: float,
+        side_index: int = 0,
+        selection: str = "",
+        session_date: Optional[str] = None,
+    ) -> float:
+        """
+        Record / refresh pre-match odds for (game_id, side_key).
+
+        Returns the earliest odds observed for this side on ``session_date``
+        (creating the row on first sight). Latest odds are always updated.
+        """
+        session_date = session_date or _today()
+        now = _utc_now()
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT earliest_odds FROM prematch_odds
+                WHERE game_id = ? AND side_key = ? AND session_date = ?
+                """,
+                (game_id, side_key, session_date),
+            ).fetchone()
+            if row is None:
+                conn.execute(
+                    """
+                    INSERT INTO prematch_odds(
+                        game_id, side_key, side_index, selection,
+                        earliest_odds, latest_odds, session_date,
+                        first_seen_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        game_id,
+                        side_key,
+                        side_index,
+                        selection,
+                        float(odds),
+                        float(odds),
+                        session_date,
+                        now,
+                        now,
+                    ),
+                )
+                return float(odds)
+            earliest = float(row["earliest_odds"])
+            conn.execute(
+                """
+                UPDATE prematch_odds
+                SET latest_odds = ?, side_index = ?, selection = ?, updated_at = ?
+                WHERE game_id = ? AND side_key = ? AND session_date = ?
+                """,
+                (
+                    float(odds),
+                    side_index,
+                    selection,
+                    now,
+                    game_id,
+                    side_key,
+                    session_date,
+                ),
+            )
+            return earliest
+
+    def get_earliest_prematch_odds(
+        self,
+        *,
+        game_id: str,
+        side_key: str,
+        session_date: Optional[str] = None,
+    ) -> Optional[float]:
+        session_date = session_date or _today()
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT earliest_odds FROM prematch_odds
+                WHERE game_id = ? AND side_key = ? AND session_date = ?
+                """,
+                (game_id, side_key, session_date),
+            ).fetchone()
+            return float(row["earliest_odds"]) if row else None
+
+    def cleanup_prematch_odds(
+        self,
+        *,
+        keep_session_date: Optional[str] = None,
+        keep_game_ids: Optional[Sequence[str]] = None,
+    ) -> int:
+        """
+        Drop stale prematch_odds rows.
+
+        - Always drops rows whose session_date != keep_session_date (default today).
+        - If keep_game_ids is provided, also drops today's rows for other game_ids.
+        Returns number of deleted rows.
+        """
+        keep_session_date = keep_session_date or _today()
+        with self._conn() as conn:
+            cur = conn.execute(
+                "DELETE FROM prematch_odds WHERE session_date != ?",
+                (keep_session_date,),
+            )
+            deleted = int(cur.rowcount or 0)
+            if keep_game_ids is not None:
+                ids = [str(g).strip() for g in keep_game_ids if str(g).strip()]
+                if ids:
+                    placeholders = ",".join("?" for _ in ids)
+                    cur2 = conn.execute(
+                        f"""
+                        DELETE FROM prematch_odds
+                        WHERE session_date = ? AND game_id NOT IN ({placeholders})
+                        """,
+                        (keep_session_date, *ids),
+                    )
+                    deleted += int(cur2.rowcount or 0)
+                else:
+                    cur2 = conn.execute(
+                        "DELETE FROM prematch_odds WHERE session_date = ?",
+                        (keep_session_date,),
+                    )
+                    deleted += int(cur2.rowcount or 0)
+            return deleted
 
     # --- dashboard settings ---
 

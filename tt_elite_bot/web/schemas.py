@@ -20,6 +20,12 @@ class KillSwitchOut(BaseModel):
     streak: int
     max_streak: int
     reason: str = ""
+    # True when 5R halt will block scans/placement (live automated mode only).
+    enforced: bool = False
+    note: str = (
+        "5R halt is enforced in live automated mode only; "
+        "dry-run still tracks the streak and shows this warning."
+    )
 
 
 class TelegramStatusOut(BaseModel):
@@ -31,7 +37,10 @@ class StrategySettingsOut(BaseModel):
     stake_pct: float = 0.10
     banned_short_odds: float = 1.35
     min_leg_odds: float = 1.45
-    max_leg_odds: float = 2.15
+    max_leg_odds: float = 1.99
+    excluded_odds_min: float = 1.67
+    excluded_odds_max: float = 1.79
+    max_negative_drift: float = 0.08
     min_acca_odds: float = 3.00
     preferred_acca_odds: float = 4.00
     prefer_two_folds: bool = True

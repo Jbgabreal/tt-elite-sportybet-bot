@@ -10,6 +10,12 @@ Bukola 2026-12-12 strategy notes (tightened):
   (≥20 meetings below the all-time floor), recent wins are thin 3–2 deciders,
   or the recent run is stale vs a soft all-time record.
 - Prefer clean 2-folds (3.00+) over stretching tickets.
+
+Bukola 2026-12-13 trading-rule tightenings:
+- Allowed odds bands only: 1.45–1.66 and 1.80–1.99 (exclude 1.67–1.79 trap;
+  max_leg_odds 1.99 drops 2.00+ underdogs).
+- Negative-drift veto: reject if current odds lengthened by ≥ +0.08 vs the
+  earliest pre-match price observed for (game_id, side/player).
 """
 
 from __future__ import annotations
@@ -130,8 +136,35 @@ def is_banned_short(odds: float, banned: float) -> bool:
     return odds <= banned
 
 
-def in_sweet_spot(odds: float, min_odds: float, max_odds: float) -> bool:
-    return min_odds <= odds <= max_odds
+def in_excluded_odds_band(
+    odds: float, excluded_min: float, excluded_max: float
+) -> bool:
+    """True when odds fall in the configurable mid-band trap (inclusive)."""
+    return excluded_min <= odds <= excluded_max
+
+
+def in_sweet_spot(
+    odds: float,
+    min_odds: float,
+    max_odds: float,
+    *,
+    excluded_min: Optional[float] = None,
+    excluded_max: Optional[float] = None,
+) -> bool:
+    """
+    Allowed odds bands: [min_odds, max_odds] minus the excluded mid-band.
+
+    Default policy: 1.45–1.66 and 1.80–1.99 (exclude 1.67–1.79).
+    """
+    if not (min_odds <= odds <= max_odds):
+        return False
+    if (
+        excluded_min is not None
+        and excluded_max is not None
+        and in_excluded_odds_band(odds, excluded_min, excluded_max)
+    ):
+        return False
+    return True
 
 
 def h2h_selection_record(
@@ -344,18 +377,80 @@ def filter_odds(
 ) -> tuple[list[MatchCandidate], list[tuple[MatchCandidate, str]]]:
     kept: list[MatchCandidate] = []
     rejected: list[tuple[MatchCandidate, str]] = []
+    excl_min = settings.excluded_odds_min
+    excl_max = settings.excluded_odds_max
     for c in candidates:
         if is_banned_short(c.odds, settings.banned_short_odds):
             rejected.append(
                 (c, f"banned short-priced favorite trap odds={c.odds:.2f}")
             )
             continue
-        if not in_sweet_spot(c.odds, settings.min_leg_odds, settings.max_leg_odds):
+        if in_excluded_odds_band(c.odds, excl_min, excl_max):
+            rejected.append(
+                (
+                    c,
+                    f"excluded_odds_band {excl_min:.2f}-{excl_max:.2f} trap band "
+                    f"odds={c.odds:.2f}",
+                )
+            )
+            continue
+        if not in_sweet_spot(
+            c.odds,
+            settings.min_leg_odds,
+            settings.max_leg_odds,
+            excluded_min=excl_min,
+            excluded_max=excl_max,
+        ):
             rejected.append(
                 (
                     c,
                     f"outside sweet spot [{settings.min_leg_odds}, {settings.max_leg_odds}] "
+                    f"(allowed {settings.min_leg_odds:.2f}-{excl_min - 0.01:.2f} / "
+                    f"{excl_max + 0.01:.2f}-{settings.max_leg_odds:.2f}) "
                     f"odds={c.odds:.2f}",
+                )
+            )
+            continue
+        kept.append(c)
+    return kept, rejected
+
+
+def filter_negative_drift(
+    candidates: Sequence[MatchCandidate],
+    settings: Settings,
+    ledger: Ledger,
+) -> tuple[list[MatchCandidate], list[tuple[MatchCandidate, str]]]:
+    """
+    Sharp-money / negative-drift veto.
+
+    Persist the earliest pre-match odds seen for each (game_id, side/player).
+    If current odds have lengthened by >= max_negative_drift vs that earlier
+    price (e.g. 1.59 → 1.71), auto-reject with reason ``negative_drift``.
+    """
+    kept: list[MatchCandidate] = []
+    rejected: list[tuple[MatchCandidate, str]] = []
+    max_drift = float(settings.max_negative_drift)
+    for c in candidates:
+        game_id = (c.game_id or "").strip() or None
+        if not game_id:
+            # No stable SportyBet id — cannot track drift; keep the leg.
+            kept.append(c)
+            continue
+        side_key = (c.selection or "").strip() or f"side:{c.side_index}"
+        earliest = ledger.observe_prematch_odds(
+            game_id=game_id,
+            side_key=side_key,
+            odds=c.odds,
+            side_index=c.side_index,
+            selection=c.selection,
+        )
+        drift = round(c.odds - earliest, 4)
+        if drift >= max_drift:
+            rejected.append(
+                (
+                    c,
+                    f"negative_drift {earliest:.2f} -> {c.odds:.2f} "
+                    f"(+{drift:.2f} >= {max_drift:.2f})",
                 )
             )
             continue
@@ -954,8 +1049,19 @@ def evaluate_window(
     rejected.extend(odds_rej)
 
     if ledger is not None:
+        drift_ok, drift_rej = filter_negative_drift(odds_ok, settings, ledger)
+        rejected.extend(drift_rej)
+        active_game_ids = [
+            str(c.game_id).strip()
+            for c in candidates
+            if c.game_id and str(c.game_id).strip()
+        ]
+        try:
+            ledger.cleanup_prematch_odds(keep_game_ids=active_game_ids or None)
+        except Exception:
+            pass
         session_ok, session_rej = apply_session_learning(
-            odds_ok,
+            drift_ok,
             ledger,
             chase_same_day_streaks=settings.chase_same_day_streaks,
         )

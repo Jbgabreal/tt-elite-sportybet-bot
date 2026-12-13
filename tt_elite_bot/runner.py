@@ -49,6 +49,10 @@ class Runner:
         messages: list[str] = []
         booking_codes: list[str] = []
 
+        dry_run = self.guardrails.execution_is_dry_run(self.confirm_live)
+        mode_label = "dry_run" if dry_run else "live"
+
+        # 5R halt only blocks automated live runs; dry-run still recommends.
         ks = self.guardrails.check_kill_switch()
         if not ks.allowed:
             msg = ks.reasons[0]
@@ -61,9 +65,6 @@ class Runner:
             msg = "; ".join(daily.reasons)
             logger.error(msg)
             return RunReport(status="HALT", messages=[msg])
-
-        dry_run = self.guardrails.execution_is_dry_run(self.confirm_live)
-        mode_label = "dry_run" if dry_run else "live"
 
         h2h = H2HClient(
             primary_base=self.settings.h2h_primary_base,

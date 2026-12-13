@@ -189,7 +189,7 @@ class TestH2HSeparationWeighting:
         strong2 = _strong_report("A2", "B2", "A2", wins=5, losses=1)
         client = FakeH2H({("A1", "B1"): strong, ("A2", "B2"): strong2})
         cands = [
-            make_match("A1", "B1", "A1", 1.70, mid="m1"),
+            make_match("A1", "B1", "A1", 1.65, mid="m1"),
             make_match("A2", "B2", "A2", 1.80, mid="m2"),
         ]
         result = evaluate_window(

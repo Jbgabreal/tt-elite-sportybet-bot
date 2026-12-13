@@ -175,7 +175,7 @@ def api_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 def _qualify_candidates() -> list[MatchCandidate]:
     return [
         MatchCandidate("m1|a", "Alice", "Bob", "Alice", 1.80, "12:00"),
-        MatchCandidate("m1|b", "Alice", "Bob", "Bob", 2.00, "12:00"),
+        MatchCandidate("m1|b", "Alice", "Bob", "Bob", 1.99, "12:00"),
         MatchCandidate("m2|a", "Cara", "Dan", "Cara", 1.90, "12:30"),
         MatchCandidate("m2|b", "Cara", "Dan", "Dan", 1.95, "12:30"),
     ]

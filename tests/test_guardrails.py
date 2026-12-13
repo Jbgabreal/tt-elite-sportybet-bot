@@ -86,7 +86,49 @@ class TestKillSwitch:
                 assert tripped
                 assert streak == 5
         assert ledger.is_kill_switch_active()
+        # dry_run does not enforce; hard check still sees the trip
+        assert g.check_kill_switch().allowed
+        assert not g.check_kill_switch(enforce=True).allowed
+
+    def test_dry_run_does_not_enforce_5r_halt(
+        self, tmp_settings: Settings, ledger: Ledger
+    ) -> None:
+        ledger.activate_kill_switch("5 consecutive losses")
+        ledger.set_consecutive_losses(5)
+        g = Guardrails(tmp_settings, ledger)
+        assert tmp_settings.mode.value == "dry_run"
+        assert not g.kill_switch_enforced()
+        assert g.check_kill_switch().allowed
+        # Preflight must not fail on kill switch in dry_run
+        decision = g.preflight(
+            balance_ngn=10_000,
+            ticket=_ticket(1.6, 1.8),
+            confirm_live=False,
+        )
+        assert decision.allowed
+        assert not any("Kill switch" in r for r in decision.reasons)
+
+    def test_live_enforces_5r_halt(self, tmp_path) -> None:
+        settings = Settings(
+            mode="live",
+            sqlite_path=tmp_path / "t.db",
+            artifacts_dir=tmp_path / "a",
+            user_data_dir=tmp_path / "p",
+        )
+        settings.ensure_dirs()
+        ledger = Ledger(settings.sqlite_path)
+        ledger.activate_kill_switch("5 consecutive losses")
+        ledger.set_consecutive_losses(5)
+        g = Guardrails(settings, ledger)
+        assert g.kill_switch_enforced()
         assert not g.check_kill_switch().allowed
+        denied = g.preflight(
+            balance_ngn=10_000,
+            ticket=_ticket(1.6, 1.8),
+            confirm_live=True,
+        )
+        assert not denied.allowed
+        assert any("Kill switch" in r for r in denied.reasons)
 
     def test_win_resets_streak(self, tmp_settings: Settings, ledger: Ledger) -> None:
         g = Guardrails(tmp_settings, ledger)
