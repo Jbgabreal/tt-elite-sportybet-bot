@@ -24,13 +24,18 @@ Bukola 2026-12-13 forensic audit v2:
 - Hard veto same-day net ≤ -2 (configurable).
 - Soft ranking preference for same-day net ≥ +2.
 - Prefer clean 2-folds; 3-folds only when 2 cannot clear min_acca_odds.
+
+Bukola 2026-12-13 fade cold opponent:
+- Soft ranking preference when opponent same-day net ≤ -2 (fade_cold_opp).
+- Binary form-signal bit matching hot-form scale; double-signal (own hot +
+  fade cold opp) ranks highest. Never loosens existing hard vetoes.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from itertools import combinations
-from typing import Optional, Sequence
+from typing import Any, Optional, Sequence
 
 from tt_elite_bot.config import Settings
 from tt_elite_bot.h2h import (
@@ -91,6 +96,11 @@ class CleanLeg:
     same_day_losses: Optional[int] = None
     same_day_net: Optional[int] = None
     same_day_status: str = ""
+    opp_same_day_wins: Optional[int] = None
+    opp_same_day_losses: Optional[int] = None
+    opp_same_day_net: Optional[int] = None
+    opp_same_day_status: str = ""
+    fade_cold_opp: bool = False
 
     @property
     def odds(self) -> float:
@@ -128,6 +138,46 @@ class WatchItem:
     h2h_win_rate: Optional[float] = None
     h2h_meetings: int = 0
     form_note: str = ""
+    opp_same_day_wins: Optional[int] = None
+    opp_same_day_losses: Optional[int] = None
+    opp_same_day_net: Optional[int] = None
+    fade_cold_opp: bool = False
+
+
+@dataclass
+class RejectedItem:
+    """
+    Rejected candidate with optional same-day / fade-cold-opp forensic fields.
+
+    Unpacks as ``(match, reason)`` so existing ``for m, r in rejected`` loops
+    keep working.
+    """
+
+    match: MatchCandidate
+    reason: str
+    same_day_wins: Optional[int] = None
+    same_day_losses: Optional[int] = None
+    same_day_net: Optional[int] = None
+    same_day_status: str = ""
+    opp_same_day_wins: Optional[int] = None
+    opp_same_day_losses: Optional[int] = None
+    opp_same_day_net: Optional[int] = None
+    opp_same_day_status: str = ""
+    fade_cold_opp: bool = False
+
+    def __iter__(self):
+        yield self.match
+        yield self.reason
+
+    def __len__(self) -> int:
+        return 2
+
+    def __getitem__(self, index: int):
+        if index == 0 or index == -2:
+            return self.match
+        if index == 1 or index == -1:
+            return self.reason
+        raise IndexError("RejectedItem only supports indices 0 (match) and 1 (reason)")
 
 
 @dataclass
@@ -135,7 +185,8 @@ class StrategyResult:
     status: str  # PASS | QUALIFY
     tickets: list[AccaTicket] = field(default_factory=list)
     clean_legs: list[CleanLeg] = field(default_factory=list)
-    rejected: list[tuple[MatchCandidate, str]] = field(default_factory=list)
+    # Prefer RejectedItem; plain (match, reason) tuples still accepted.
+    rejected: list = field(default_factory=list)
     watch_list: list[WatchItem] = field(default_factory=list)
     reason: str = ""
 
@@ -612,6 +663,38 @@ def same_day_form_veto_reason(
     return None
 
 
+def opponent_name_for(match: MatchCandidate) -> str:
+    """Return the non-selected player for a candidate leg."""
+    sel = (match.selection or "").strip().lower()
+    a = (match.player_a or "").strip()
+    b = (match.player_b or "").strip()
+    if sel and sel == a.lower():
+        return b
+    if sel and sel == b.lower():
+        return a
+    # Fallback: treat player_b as opponent when selection is ambiguous.
+    return b or a
+
+
+def fade_cold_opp_flag(
+    opp_form: Optional[SameDayForm],
+    *,
+    fade_net_max: int = -2,
+) -> bool:
+    """True when verified opponent same-day net <= fade_net_max (soft signal)."""
+    if opp_form is None or not opp_form.verified:
+        return False
+    return opp_form.net <= fade_net_max
+
+
+def fade_cold_opp_note(opp_form: SameDayForm) -> str:
+    """Human-readable fade tag for form_note / dashboard badge."""
+    return (
+        f"FADE COLD OPP (opp {opp_form.wins}W-{opp_form.losses}L, "
+        f"net {opp_form.net:+d})"
+    )
+
+
 def resolve_same_day_form(
     selection: str,
     *,
@@ -636,6 +719,45 @@ def resolve_same_day_form(
             except Exception:
                 return SameDayForm(player=selection, status="unknown")
     return None
+
+
+def as_rejected(
+    match: MatchCandidate,
+    reason: str,
+    *,
+    same_day_wins: Optional[int] = None,
+    same_day_losses: Optional[int] = None,
+    same_day_net: Optional[int] = None,
+    same_day_status: str = "",
+    opp_same_day_wins: Optional[int] = None,
+    opp_same_day_losses: Optional[int] = None,
+    opp_same_day_net: Optional[int] = None,
+    opp_same_day_status: str = "",
+    fade_cold_opp: bool = False,
+) -> RejectedItem:
+    """Build a RejectedItem (forensic form fields optional)."""
+    return RejectedItem(
+        match=match,
+        reason=reason,
+        same_day_wins=same_day_wins,
+        same_day_losses=same_day_losses,
+        same_day_net=same_day_net,
+        same_day_status=same_day_status,
+        opp_same_day_wins=opp_same_day_wins,
+        opp_same_day_losses=opp_same_day_losses,
+        opp_same_day_net=opp_same_day_net,
+        opp_same_day_status=opp_same_day_status,
+        fade_cold_opp=fade_cold_opp,
+    )
+
+
+def normalize_rejected_item(item: Any) -> RejectedItem:
+    """Accept RejectedItem or legacy ``(match, reason)`` tuple."""
+    if isinstance(item, RejectedItem):
+        return item
+    if isinstance(item, tuple) and len(item) >= 2:
+        return RejectedItem(match=item[0], reason=str(item[1]))
+    raise TypeError(f"unsupported rejected item: {type(item)!r}")
 
 
 def filter_negative_drift(
@@ -721,12 +843,19 @@ def pick_best_side_per_match(
     return list(best.values()), discarded
 
 
-def _side_rank(leg: CleanLeg, *, hot_net_min: int = 2) -> tuple:
+def _side_rank(
+    leg: CleanLeg,
+    *,
+    hot_net_min: int = 2,
+    fade_net_max: int = -2,
+) -> tuple:
     """
-    Higher is better: same-day hot form, strong H2H, win rate, then lower odds.
+    Higher is better: form signals (hot + fade cold opp), strong H2H, win rate,
+    then lower odds.
 
-    Same-day net >= hot_net_min is a soft ranking preference only — never a
-    hard requirement that kills otherwise valid legs.
+    Same-day net >= hot_net_min and fade_cold_opp (opp net <= fade_net_max) are
+    soft ranking preferences only — never hard requirements. Double-signal
+    (own hot + fade cold opp) ranks above a single signal.
     """
     wr = leg.h2h_win_rate if leg.h2h_win_rate is not None else -1.0
     meetings = leg.h2h_meetings
@@ -736,43 +865,64 @@ def _side_rank(leg: CleanLeg, *, hot_net_min: int = 2) -> tuple:
         if leg.same_day_net is not None and leg.same_day_net >= hot_net_min
         else 0
     )
-    # Prefer hotter same-day form; then higher win rate; tie-break by lower odds.
-    return (hot, strong, wr, meetings, -leg.odds)
+    fade = (
+        1
+        if leg.fade_cold_opp
+        or (
+            leg.opp_same_day_net is not None
+            and leg.opp_same_day_net <= fade_net_max
+        )
+        else 0
+    )
+    # Prefer more form signals; then higher win rate; tie-break by lower odds.
+    return (hot + fade, strong, wr, meetings, -leg.odds)
 
 
 def select_sides_after_h2h(
     clean: Sequence[CleanLeg],
     *,
     hot_net_min: int = 2,
-) -> tuple[list[CleanLeg], list[tuple[MatchCandidate, str]]]:
+    fade_net_max: int = -2,
+) -> tuple[list[CleanLeg], list[RejectedItem]]:
     """
     Keep at most ONE qualifying side per fixture AFTER H2H evaluation.
 
     When both Home and Away cleared sweet-spot + H2H checks, prefer same-day
-    hot form then higher H2H win rate; tie-break by lower odds. The non-selected
-    side is recorded in ``rejected`` with an explicit reason.
+    form signals (hot / fade cold opp) then higher H2H win rate; tie-break by
+    lower odds. The non-selected side is recorded in ``rejected``.
     """
     best: dict[str, CleanLeg] = {}
-    discarded: list[tuple[MatchCandidate, str]] = []
+    discarded: list[RejectedItem] = []
     for leg in clean:
         key = leg.match_key
         prev = best.get(key)
         if prev is None:
             best[key] = leg
             continue
-        if _side_rank(leg, hot_net_min=hot_net_min) > _side_rank(
-            prev, hot_net_min=hot_net_min
+        if _side_rank(
+            leg, hot_net_min=hot_net_min, fade_net_max=fade_net_max
+        ) > _side_rank(
+            prev, hot_net_min=hot_net_min, fade_net_max=fade_net_max
         ):
             wr = leg.h2h_win_rate
             wr_txt = f"{wr:.0%}" if wr is not None else "n/a"
             discarded.append(
-                (
+                as_rejected(
                     prev.match,
                     (
                         f"same-match side skipped after H2H "
                         f"(kept {leg.selection} @ {leg.odds:.2f}, "
                         f"H2H {wr_txt} over {leg.h2h_meetings})"
                     ),
+                    same_day_wins=prev.same_day_wins,
+                    same_day_losses=prev.same_day_losses,
+                    same_day_net=prev.same_day_net,
+                    same_day_status=prev.same_day_status,
+                    opp_same_day_wins=prev.opp_same_day_wins,
+                    opp_same_day_losses=prev.opp_same_day_losses,
+                    opp_same_day_net=prev.opp_same_day_net,
+                    opp_same_day_status=prev.opp_same_day_status,
+                    fade_cold_opp=prev.fade_cold_opp,
                 )
             )
             best[key] = leg
@@ -780,37 +930,49 @@ def select_sides_after_h2h(
             wr = prev.h2h_win_rate
             wr_txt = f"{wr:.0%}" if wr is not None else "n/a"
             discarded.append(
-                (
+                as_rejected(
                     leg.match,
                     (
                         f"same-match side skipped after H2H "
                         f"(kept {prev.selection} @ {prev.odds:.2f}, "
                         f"H2H {wr_txt} over {prev.h2h_meetings})"
                     ),
+                    same_day_wins=leg.same_day_wins,
+                    same_day_losses=leg.same_day_losses,
+                    same_day_net=leg.same_day_net,
+                    same_day_status=leg.same_day_status,
+                    opp_same_day_wins=leg.opp_same_day_wins,
+                    opp_same_day_losses=leg.opp_same_day_losses,
+                    opp_same_day_net=leg.opp_same_day_net,
+                    opp_same_day_status=leg.opp_same_day_status,
+                    fade_cold_opp=leg.fade_cold_opp,
                 )
             )
     return list(best.values()), discarded
 
 
 def dedupe_rejected(
-    rejected: Sequence[tuple[MatchCandidate, str]],
-) -> list[tuple[MatchCandidate, str]]:
+    rejected: Sequence[Any],
+) -> list[RejectedItem]:
     """
     Each rejected *side* appears once (by match key + selection + reason).
 
     Must NOT collapse Home and Away of the same fixture — Side 2 diagnostics
     (e.g. Mucha @ 1.54 inside the sweet spot while Pyrek @ 2.20 is outside)
     have to remain visible in ``/api/scan/result``.
+
+    Accepts ``RejectedItem`` or legacy ``(match, reason)`` tuples.
     """
     seen: set[tuple[str, str, str]] = set()
-    out: list[tuple[MatchCandidate, str]] = []
-    for match, reason in rejected:
-        selection = (match.selection or "").strip().lower()
-        key = (match_key_for(match), selection, reason)
+    out: list[RejectedItem] = []
+    for item in rejected:
+        rej = normalize_rejected_item(item)
+        selection = (rej.match.selection or "").strip().lower()
+        key = (match_key_for(rej.match), selection, rej.reason)
         if key in seen:
             continue
         seen.add(key)
-        out.append((match, reason))
+        out.append(rej)
     return out
 
 
@@ -852,7 +1014,7 @@ def verify_legs_h2h(
     ledger: Optional[Ledger] = None,
     *,
     settings: Optional[Settings] = None,
-) -> tuple[list[CleanLeg], list[tuple[MatchCandidate, str]], list[WatchItem]]:
+) -> tuple[list[CleanLeg], list[RejectedItem], list[WatchItem]]:
     """
     Attach H2H reports and apply a strict clean-leg separation gate.
 
@@ -875,16 +1037,19 @@ def verify_legs_h2h(
     - Not a stale recent run vs soft all-time WR
     - Not vetoed earlier by a same-day 0–3 sweep
 
+    Soft ranking (never a hard veto):
+    - Same-day net ≥ +2 (hot form)
+    - Opponent same-day net ≤ ``fade_cold_opp_net_max`` (fade cold opp)
+
     Coin-flip / weak / sub-threshold verified H2H is watch-listed only —
     never appended to ``clean`` and never used in acca construction or the
     combined clean-legs odds product.
     Adverse verified H2H + cold session form → hard reject.
     Strong H2H vs cold form → clean with optional ``watch_reason`` advisory
     (never duplicated onto ``watch_list``).
-    Same-day net ≥ +2 is a soft ranking preference only.
     """
     clean: list[CleanLeg] = []
-    rejected: list[tuple[MatchCandidate, str]] = []
+    rejected: list[RejectedItem] = []
     watch: list[WatchItem] = []
 
     min_meetings = settings.h2h_min_meetings if settings else 4
@@ -918,6 +1083,9 @@ def verify_legs_h2h(
     same_day_fail_closed = (
         settings.same_day_form_fail_closed if settings else True
     )
+    fade_net_max = (
+        settings.fade_cold_opp_net_max if settings else -2
+    )
     # Apply same-day form hard vetoes only when an H2H/PongData client is wired
     # (unit tests with h2h_client=None skip, matching H2H fail-closed policy).
     apply_same_day_form = h2h_client is not None
@@ -930,10 +1098,58 @@ def verify_legs_h2h(
         penalty = 0.0
         form_note = ""
         same_day: Optional[SameDayForm] = None
+        opp_form: Optional[SameDayForm] = None
         if apply_same_day_form:
             same_day = resolve_same_day_form(
                 c.selection, ledger=ledger, h2h_client=h2h_client
             )
+            opp_name = opponent_name_for(c)
+            if opp_name:
+                opp_form = resolve_same_day_form(
+                    opp_name, ledger=ledger, h2h_client=h2h_client
+                )
+
+        same_day_wins = same_day.wins if same_day and same_day.verified else None
+        same_day_losses = (
+            same_day.losses if same_day and same_day.verified else None
+        )
+        same_day_net = same_day.net if same_day and same_day.verified else None
+        same_day_status = (
+            same_day.status
+            if same_day is not None
+            else ("skipped" if not apply_same_day_form else "unknown")
+        )
+        opp_same_day_wins = (
+            opp_form.wins if opp_form and opp_form.verified else None
+        )
+        opp_same_day_losses = (
+            opp_form.losses if opp_form and opp_form.verified else None
+        )
+        opp_same_day_net = (
+            opp_form.net if opp_form and opp_form.verified else None
+        )
+        opp_same_day_status = (
+            opp_form.status
+            if opp_form is not None
+            else ("skipped" if not apply_same_day_form else "unknown")
+        )
+        fade_cold = fade_cold_opp_flag(opp_form, fade_net_max=fade_net_max)
+
+        def _rej(reason: str) -> RejectedItem:
+            return as_rejected(
+                c,
+                reason,
+                same_day_wins=same_day_wins,
+                same_day_losses=same_day_losses,
+                same_day_net=same_day_net,
+                same_day_status=same_day_status,
+                opp_same_day_wins=opp_same_day_wins,
+                opp_same_day_losses=opp_same_day_losses,
+                opp_same_day_net=opp_same_day_net,
+                opp_same_day_status=opp_same_day_status,
+                fade_cold_opp=fade_cold,
+            )
+
         if ledger is not None:
             penalty = ledger.session_penalty_weight(c.selection)
             flags = ledger.get_player_flags(c.selection)
@@ -953,15 +1169,20 @@ def verify_legs_h2h(
                     f"same-day form {same_day.wins}W-{same_day.losses}L "
                     f"(net {same_day.net:+d})"
                 )
+        elif same_day is not None and same_day.verified and same_day.net >= 2:
+            form_note = (
+                f"same-day hot {same_day.wins}W-{same_day.losses}L "
+                f"(soft ranking preference)"
+            )
+        elif same_day is not None and same_day.verified:
+            form_note = (
+                f"same-day form {same_day.wins}W-{same_day.losses}L "
+                f"(net {same_day.net:+d})"
+            )
 
-        same_day_wins = same_day.wins if same_day and same_day.verified else None
-        same_day_losses = (
-            same_day.losses if same_day and same_day.verified else None
-        )
-        same_day_net = same_day.net if same_day and same_day.verified else None
-        same_day_status = (
-            same_day.status if same_day is not None else ("skipped" if not apply_same_day_form else "unknown")
-        )
+        if fade_cold and opp_form is not None and opp_form.verified:
+            fade_txt = fade_cold_opp_note(opp_form)
+            form_note = f"{form_note} · {fade_txt}" if form_note else fade_txt
 
         # No H2H client → skip verification (tests / explicit disable).
         if h2h_client is None:
@@ -976,6 +1197,11 @@ def verify_legs_h2h(
                     same_day_losses=same_day_losses,
                     same_day_net=same_day_net,
                     same_day_status=same_day_status,
+                    opp_same_day_wins=opp_same_day_wins,
+                    opp_same_day_losses=opp_same_day_losses,
+                    opp_same_day_net=opp_same_day_net,
+                    opp_same_day_status=opp_same_day_status,
+                    fade_cold_opp=fade_cold,
                 )
             )
             continue
@@ -994,12 +1220,13 @@ def verify_legs_h2h(
                 if report and report.reason
                 else "0/1-match H2H or unverifiable matchup"
             )
-            rejected.append((c, f"H2H fail-closed: {detail}"))
+            rejected.append(_rej(f"H2H fail-closed: {detail}"))
             continue
 
         # Hard same-day form vetoes (first match / cold net / unverifiable).
         # Only when a form record exists (ledger cache or PongData fetch).
         # Missing provider (unit-test FakeH2H) skips these gates.
+        # Fade-cold-opp is NEVER a hard veto — own-player cold form only.
         if same_day is not None:
             form_veto = same_day_form_veto_reason(
                 same_day,
@@ -1007,7 +1234,7 @@ def verify_legs_h2h(
                 fail_closed=same_day_fail_closed,
             )
             if form_veto:
-                rejected.append((c, form_veto))
+                rejected.append(_rej(form_veto))
                 continue
 
         wins, losses, meetings, win_rate = h2h_selection_record(report, c.selection)
@@ -1026,9 +1253,8 @@ def verify_legs_h2h(
             and penalty >= 1.5
         ):
             rejected.append(
-                (
-                    c,
-                    f"H2H adverse ({wins}W-{losses}L, {win_rate:.0%}) + cold/swept session form",
+                _rej(
+                    f"H2H adverse ({wins}W-{losses}L, {win_rate:.0%}) + cold/swept session form"
                 )
             )
             continue
@@ -1036,9 +1262,8 @@ def verify_legs_h2h(
         # Legacy soft reject: losses > wins with cold form (thin samples too)
         if losses > wins and penalty >= 1.5:
             rejected.append(
-                (
-                    c,
-                    f"H2H adverse ({wins}W-{losses}L) + cold/swept session form",
+                _rej(
+                    f"H2H adverse ({wins}W-{losses}L) + cold/swept session form"
                 )
             )
             continue
@@ -1077,6 +1302,10 @@ def verify_legs_h2h(
                     h2h_win_rate=win_rate,
                     h2h_meetings=meetings,
                     form_note=form_note,
+                    opp_same_day_wins=opp_same_day_wins,
+                    opp_same_day_losses=opp_same_day_losses,
+                    opp_same_day_net=opp_same_day_net,
+                    fade_cold_opp=fade_cold,
                 )
             )
             continue
@@ -1085,7 +1314,7 @@ def verify_legs_h2h(
         # (fires before other quality gates so Kotwica-style rematches never clean).
         same_day_reason = same_day_h2h_loss_reason(report, c.selection)
         if same_day_reason:
-            rejected.append((c, same_day_reason))
+            rejected.append(_rej(same_day_reason))
             continue
 
         # Quality gates on top of a strong recent window (Dec 12 live false
@@ -1097,7 +1326,7 @@ def verify_legs_h2h(
             min_win_rate=min_all_time_wr,
         )
         if floor_reason:
-            rejected.append((c, floor_reason))
+            rejected.append(_rej(floor_reason))
             continue
 
         extended_reason = extended_h2h_floor_reason(
@@ -1107,7 +1336,7 @@ def verify_legs_h2h(
             min_win_rate=extended_min_wr,
         )
         if extended_reason:
-            rejected.append((c, extended_reason))
+            rejected.append(_rej(extended_reason))
             continue
 
         set_reason = recent_set_dominance_reason(
@@ -1118,7 +1347,7 @@ def verify_legs_h2h(
             min_set_win_rate=min_set_wr,
         )
         if set_reason:
-            rejected.append((c, set_reason))
+            rejected.append(_rej(set_reason))
             continue
 
         stale_reason = stale_recent_h2h_reason(
@@ -1128,7 +1357,7 @@ def verify_legs_h2h(
             min_all_time_win_rate=stale_min_all_time_wr,
         )
         if stale_reason:
-            rejected.append((c, stale_reason))
+            rejected.append(_rej(stale_reason))
             continue
 
         # Advisory only — never duplicate a clean leg onto watch_list.
@@ -1168,6 +1397,11 @@ def verify_legs_h2h(
                 same_day_losses=same_day_losses,
                 same_day_net=same_day_net,
                 same_day_status=same_day_status,
+                opp_same_day_wins=opp_same_day_wins,
+                opp_same_day_losses=opp_same_day_losses,
+                opp_same_day_net=opp_same_day_net,
+                opp_same_day_status=opp_same_day_status,
+                fade_cold_opp=fade_cold,
             )
         )
     return clean, rejected, watch
@@ -1187,6 +1421,7 @@ def _score_subset(
     preferred_odds: float,
     prefer_two_folds: bool,
     hot_net_min: int = 2,
+    fade_net_max: int = -2,
 ) -> Optional[tuple]:
     """Return ranking score for a combo, or None if it does not clear min_odds."""
     total = product_odds([leg.odds for leg in combo])
@@ -1209,6 +1444,17 @@ def _score_subset(
         for leg in combo
         if leg.same_day_net is not None and leg.same_day_net >= hot_net_min
     )
+    fade_count = sum(
+        1
+        for leg in combo
+        if leg.fade_cold_opp
+        or (
+            leg.opp_same_day_net is not None
+            and leg.opp_same_day_net <= fade_net_max
+        )
+    )
+    # Combined soft form signals (hot + fade); double-signal legs contribute 2.
+    form_signal_count = hot_count + fade_count
     two_fold_ok = 1 if (prefer_two_folds and size == 2) else 0
     avoid_stretch = 0 if stretch_coin else 1
     return (
@@ -1216,7 +1462,7 @@ def _score_subset(
         two_fold_ok,
         tier if not (prefer_two_folds and size == 2) else max(tier, 2),
         -size,
-        hot_count,
+        form_signal_count,
         -distance,
         strong_count,
         -penalty,
@@ -1232,6 +1478,7 @@ def _best_subset(
     max_legs: int = 3,
     prefer_two_folds: bool = True,
     hot_net_min: int = 2,
+    fade_net_max: int = -2,
 ) -> Optional[list[CleanLeg]]:
     """
     Find a subset of distinct legs with product odds in target band.
@@ -1257,6 +1504,7 @@ def _best_subset(
                     preferred_odds=preferred_odds,
                     prefer_two_folds=prefer_two_folds,
                     hot_net_min=hot_net_min,
+                    fade_net_max=fade_net_max,
                 )
                 if score is None:
                     continue
@@ -1294,6 +1542,7 @@ def build_independent_accas(
     tickets: list[AccaTicket] = []
     max_legs = max(2, int(settings.max_acca_legs))
     hot_net_min = int(getattr(settings, "same_day_hot_net_min", 2))
+    fade_net_max = int(getattr(settings, "fade_cold_opp_net_max", -2))
     used_match_keys: set[str] = set()
 
     while len(remaining) >= 2:
@@ -1304,13 +1553,16 @@ def build_independent_accas(
             max_legs=max_legs,
             prefer_two_folds=settings.prefer_two_folds,
             hot_net_min=hot_net_min,
+            fade_net_max=fade_net_max,
         )
         if not subset:
             break
         # Belt-and-suspenders: never allow two sides of one match in a ticket.
         if _combo_has_duplicate_matches(subset):
             # Drop the extra side(s) and retry with remaining unique keys only.
-            remaining = _unique_match_legs(remaining, hot_net_min=hot_net_min)
+            remaining = _unique_match_legs(
+                remaining, hot_net_min=hot_net_min, fade_net_max=fade_net_max
+            )
             continue
         keys = {leg.match_key for leg in subset}
         used_match_keys.update(keys)
@@ -1332,6 +1584,7 @@ def build_independent_accas(
             max_legs=max_legs,
             prefer_two_folds=settings.prefer_two_folds,
             hot_net_min=hot_net_min,
+            fade_net_max=fade_net_max,
         )
         if not peek:
             break
@@ -1347,9 +1600,12 @@ def build_independent_accas(
 
 
 def _unique_match_legs(
-    legs: Sequence[CleanLeg], *, hot_net_min: int = 2
+    legs: Sequence[CleanLeg],
+    *,
+    hot_net_min: int = 2,
+    fade_net_max: int = -2,
 ) -> list[CleanLeg]:
-    """Keep one CleanLeg per match_key (prefer hot form / stronger H2H / lower odds)."""
+    """Keep one CleanLeg per match_key (prefer form signals / stronger H2H / lower odds)."""
     best: dict[str, CleanLeg] = {}
     for leg in legs:
         key = leg.match_key
@@ -1357,8 +1613,10 @@ def _unique_match_legs(
         if prev is None:
             best[key] = leg
             continue
-        if _side_rank(leg, hot_net_min=hot_net_min) > _side_rank(
-            prev, hot_net_min=hot_net_min
+        if _side_rank(
+            leg, hot_net_min=hot_net_min, fade_net_max=fade_net_max
+        ) > _side_rank(
+            prev, hot_net_min=hot_net_min, fade_net_max=fade_net_max
         ):
             best[key] = leg
     return list(best.values())
@@ -1368,8 +1626,9 @@ def serialize_evaluated_legs(result: StrategyResult) -> list[dict]:
     """
     Flatten clean + rejected (+ watch) legs for forensic SQLite logging.
 
-    Includes SportyBet scan odds, same-day W–L/net, H2H summary, match ids,
-    and kickoff time so passed/vetoed legs can be backtested later.
+    Includes SportyBet scan odds, same-day W–L/net (own + opponent),
+    fade_cold_opp, H2H summary, match ids, and kickoff time so passed/vetoed
+    legs can be backtested later.
     """
     rows: list[dict] = []
     seen: set[tuple[str, str, str]] = set()
@@ -1386,6 +1645,11 @@ def serialize_evaluated_legs(result: StrategyResult) -> list[dict]:
         same_day_losses: Optional[int] = None,
         same_day_net: Optional[int] = None,
         same_day_status: str = "",
+        opp_same_day_wins: Optional[int] = None,
+        opp_same_day_losses: Optional[int] = None,
+        opp_same_day_net: Optional[int] = None,
+        opp_same_day_status: str = "",
+        fade_cold_opp: bool = False,
     ) -> None:
         key = (match_key_for(match), (match.selection or "").lower(), status)
         if key in seen:
@@ -1411,6 +1675,11 @@ def serialize_evaluated_legs(result: StrategyResult) -> list[dict]:
                 "same_day_losses": same_day_losses,
                 "same_day_net": same_day_net,
                 "same_day_status": same_day_status,
+                "opp_same_day_wins": opp_same_day_wins,
+                "opp_same_day_losses": opp_same_day_losses,
+                "opp_same_day_net": opp_same_day_net,
+                "opp_same_day_status": opp_same_day_status,
+                "fade_cold_opp": 1 if fade_cold_opp else 0,
             }
         )
 
@@ -1425,9 +1694,28 @@ def serialize_evaluated_legs(result: StrategyResult) -> list[dict]:
             same_day_losses=leg.same_day_losses,
             same_day_net=leg.same_day_net,
             same_day_status=leg.same_day_status,
+            opp_same_day_wins=leg.opp_same_day_wins,
+            opp_same_day_losses=leg.opp_same_day_losses,
+            opp_same_day_net=leg.opp_same_day_net,
+            opp_same_day_status=leg.opp_same_day_status,
+            fade_cold_opp=leg.fade_cold_opp,
         )
-    for match, reason in result.rejected:
-        _add(match, status="rejected", rejection_reason=reason)
+    for item in result.rejected:
+        rej = normalize_rejected_item(item)
+        _add(
+            rej.match,
+            status="rejected",
+            rejection_reason=rej.reason,
+            same_day_wins=rej.same_day_wins,
+            same_day_losses=rej.same_day_losses,
+            same_day_net=rej.same_day_net,
+            same_day_status=rej.same_day_status,
+            opp_same_day_wins=rej.opp_same_day_wins,
+            opp_same_day_losses=rej.opp_same_day_losses,
+            opp_same_day_net=rej.opp_same_day_net,
+            opp_same_day_status=rej.opp_same_day_status,
+            fade_cold_opp=rej.fade_cold_opp,
+        )
     for item in result.watch_list:
         _add(
             item.match,
@@ -1436,6 +1724,10 @@ def serialize_evaluated_legs(result: StrategyResult) -> list[dict]:
             h2h_summary=item.reason,
             h2h_win_rate=item.h2h_win_rate,
             h2h_meetings=item.h2h_meetings,
+            opp_same_day_wins=item.opp_same_day_wins,
+            opp_same_day_losses=item.opp_same_day_losses,
+            opp_same_day_net=item.opp_same_day_net,
+            fade_cold_opp=item.fade_cold_opp,
         )
     return rows
 
@@ -1493,7 +1785,10 @@ def evaluate_window(
     watch_list.extend(h2h_watch)
 
     hot_net_min = int(getattr(settings, "same_day_hot_net_min", 2))
-    clean, side_rej = select_sides_after_h2h(clean, hot_net_min=hot_net_min)
+    fade_net_max = int(getattr(settings, "fade_cold_opp_net_max", -2))
+    clean, side_rej = select_sides_after_h2h(
+        clean, hot_net_min=hot_net_min, fade_net_max=fade_net_max
+    )
     rejected.extend(side_rej)
     rejected = dedupe_rejected(rejected)
 

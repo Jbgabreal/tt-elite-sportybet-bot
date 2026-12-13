@@ -165,6 +165,11 @@ class Runner:
                 "same_day_wins": leg.same_day_wins,
                 "same_day_losses": leg.same_day_losses,
                 "same_day_net": leg.same_day_net,
+                "opp_same_day_wins": leg.opp_same_day_wins,
+                "opp_same_day_losses": leg.opp_same_day_losses,
+                "opp_same_day_net": leg.opp_same_day_net,
+                "fade_cold_opp": bool(leg.fade_cold_opp),
+                "form_note": leg.form_note,
             }
             for leg in result.clean_legs
         ]
@@ -270,6 +275,10 @@ class Runner:
                         "same_day_wins": leg.same_day_wins,
                         "same_day_losses": leg.same_day_losses,
                         "same_day_net": leg.same_day_net,
+                        "opp_same_day_wins": leg.opp_same_day_wins,
+                        "opp_same_day_losses": leg.opp_same_day_losses,
+                        "opp_same_day_net": leg.opp_same_day_net,
+                        "fade_cold_opp": bool(leg.fade_cold_opp),
                     }
                 )
             return payload

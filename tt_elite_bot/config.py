@@ -93,6 +93,9 @@ class Settings(BaseSettings):
     same_day_net_veto_max: int = -2
     # Soft ranking boost when same-day net >= this threshold (default +2).
     same_day_hot_net_min: int = 2
+    # Soft fade signal when opponent same-day net <= this threshold (default -2).
+    # Binary rank bit (same scale as hot form) — never a hard veto.
+    fade_cold_opp_net_max: int = -2
     # Fail closed on unverifiable same-day form when H2H/PongData is wired.
     same_day_form_fail_closed: bool = True
 
