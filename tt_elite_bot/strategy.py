@@ -879,7 +879,8 @@ def verify_legs_h2h(
     never appended to ``clean`` and never used in acca construction or the
     combined clean-legs odds product.
     Adverse verified H2H + cold session form → hard reject.
-    Strong H2H vs cold form → clean + watch advisory.
+    Strong H2H vs cold form → clean with optional ``watch_reason`` advisory
+    (never duplicated onto ``watch_list``).
     Same-day net ≥ +2 is a soft ranking preference only.
     """
     clean: list[CleanLeg] = []
@@ -1130,19 +1131,11 @@ def verify_legs_h2h(
             rejected.append((c, stale_reason))
             continue
 
+        # Advisory only — never duplicate a clean leg onto watch_list.
         watch_reason = ""
         if penalty >= 1.5:
             watch_reason = (
                 f"Lopsided H2H ({wins}W-{losses}L, {win_rate:.0%}) vs cold same-day form"
-            )
-            watch.append(
-                WatchItem(
-                    match=c,
-                    reason=watch_reason,
-                    h2h_win_rate=win_rate,
-                    h2h_meetings=meetings,
-                    form_note=form_note,
-                )
             )
 
         reason = (

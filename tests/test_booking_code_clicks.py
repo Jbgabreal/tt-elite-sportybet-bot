@@ -55,10 +55,18 @@ SPORTYBET_MATCH_LIST_HTML = """
     </div>
   </div>
   <div id="betslip" class="betslip">
+    <button class="betslip-tab" id="betslip-tab">Betslip</button>
+    <button class="cashout-tab" id="cashout-tab">Cashout</button>
     <div id="slip-legs"></div>
     <div class="bs-count" data-op="betslipCount">0</div>
     <button data-op="removeAll" id="remove-all">Remove All</button>
     <button id="book-a-bet">Book a Bet</button>
+    <button id="place-bet">Place Bet</button>
+    <input class="stake" placeholder="Stake" value="" />
+    <div id="remove-confirm" style="display:none" class="modal confirm-modal">
+      <div>Remove all selections?</div>
+      <button id="remove-confirm-yes" class="btn-confirm">Yes</button>
+    </div>
     <div id="booking-modal" style="display:none" class="booking-modal">
       <div class="booking-code" id="booking-code-value"></div>
       <button class="modal-close" id="booking-close">Close</button>
@@ -67,8 +75,16 @@ SPORTYBET_MATCH_LIST_HTML = """
   <script>
     const slip = document.getElementById('slip-legs');
     const countEl = document.querySelector('[data-op="betslipCount"]');
+    let pendingClear = false;
     function refreshCount() {
       countEl.textContent = String(slip.querySelectorAll('.bs-item').length);
+    }
+    function clearSlip() {
+      slip.innerHTML = '';
+      document.querySelectorAll('button.m-outcome.odd').forEach(b => {
+        b.classList.remove('selected', 'active');
+      });
+      refreshCount();
     }
     document.querySelectorAll('button.m-outcome.odd:not([disabled])').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -81,7 +97,20 @@ SPORTYBET_MATCH_LIST_HTML = """
         const name = side === '1' ? away : home;
         const item = document.createElement('div');
         item.className = 'bs-item';
-        item.textContent = name + '\\n' + odds;
+        const label = document.createElement('span');
+        label.textContent = name + '\\n' + odds;
+        item.appendChild(label);
+        const x = document.createElement('button');
+        x.className = 'bs-remove close';
+        x.setAttribute('aria-label', 'remove');
+        x.textContent = '×';
+        x.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          item.remove();
+          btn.classList.remove('selected', 'active');
+          refreshCount();
+        });
+        item.appendChild(x);
         slip.appendChild(item);
         refreshCount();
       });
@@ -95,11 +124,16 @@ SPORTYBET_MATCH_LIST_HTML = """
       document.getElementById('booking-modal').style.display = 'none';
     });
     document.getElementById('remove-all').addEventListener('click', () => {
-      slip.innerHTML = '';
-      document.querySelectorAll('button.m-outcome.odd').forEach(b => {
-        b.classList.remove('selected', 'active');
-      });
-      refreshCount();
+      // Mimic SportyBet NG: Remove All opens a confirm modal first.
+      pendingClear = true;
+      document.getElementById('remove-confirm').style.display = 'block';
+    });
+    document.getElementById('remove-confirm-yes').addEventListener('click', () => {
+      if (pendingClear) {
+        clearSlip();
+        pendingClear = false;
+      }
+      document.getElementById('remove-confirm').style.display = 'none';
     });
   </script>
 </body></html>
@@ -348,6 +382,45 @@ class TestEnsureOnTtElitePage:
         # Main SportyBet page must be untouched.
         assert page.url == main_url
         assert page.locator(driver.selectors.match_row).count() >= 2
+
+
+class TestClearBetslipVerified:
+    def test_clear_betslip_handles_confirm_and_zeros_count(
+        self, sporty_page, tmp_settings: Settings
+    ) -> None:
+        page, context = sporty_page
+        driver = _driver_on_page(tmp_settings, page, context)
+        # Seed 3 stale selections (mirrors live failure: count stayed 3).
+        for game_id, side in (("13905", 0), ("13905", 1), ("33061", 0)):
+            page.locator(
+                f'[data-game="{game_id}"] button.m-outcome.odd[data-side="{side}"]'
+            ).click()
+        assert page.locator(".bs-item").count() == 3
+        assert driver._betslip_selection_count() == 3
+
+        remaining = driver.clear_betslip(require_empty=True)
+        assert remaining == 0
+        assert page.locator(".bs-item").count() == 0
+        assert page.locator("#remove-confirm").is_visible() is False
+
+    def test_clear_betslip_falls_back_to_per_item_remove(
+        self, sporty_page, tmp_settings: Settings
+    ) -> None:
+        page, context = sporty_page
+        driver = _driver_on_page(tmp_settings, page, context)
+        page.locator(
+            '[data-game="13905"] button.m-outcome.odd[data-side="0"]'
+        ).click()
+        page.locator(
+            '[data-game="33061"] button.m-outcome.odd[data-side="0"]'
+        ).click()
+        assert page.locator(".bs-item").count() == 2
+
+        # Break Remove All so per-item × fallback must run.
+        page.evaluate("document.getElementById('remove-all').remove()")
+        remaining = driver.clear_betslip(require_empty=True)
+        assert remaining == 0
+        assert page.locator(".bs-item").count() == 0
 
 
 class TestGenerateBookingCodeFullFlow:

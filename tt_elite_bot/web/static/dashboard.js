@@ -202,11 +202,13 @@
     $("session-detail").textContent = sess.detail || "";
 
     const ks = status.kill_switch;
-    const ksState = ks.enforced
+    const ksState = ks.active && ks.enforced
       ? " — HALT (live)"
       : ks.active
         ? " — ACTIVE (warning; live-only halt)"
-        : "";
+        : ks.enforced
+          ? " — live policy on"
+          : "";
     $("streak-label").textContent = `Streak ${ks.streak} / ${ks.max_streak}${ksState}`;
     $("streak-label").style.color = ks.active ? "var(--danger)" : "var(--muted)";
     if ($("streak-note")) {

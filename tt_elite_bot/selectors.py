@@ -210,6 +210,39 @@ class SportyBetSelectors:
         "button[class*='remove-all']",
         "[data-op='removeAll']",
     )
+    # Confirm dialog after Remove All (SportyBet NG often shows Yes/OK/Confirm)
+    remove_confirm_text_re: str = (
+        r"^Yes$|^OK$|^Confirm$|^Continue$|^Remove$|^Delete$"
+    )
+    remove_confirm_css: tuple[str, ...] = (
+        "[class*='modal'] button[class*='confirm']",
+        "[class*='dialog'] button[class*='confirm']",
+        "[class*='popover'] button[class*='confirm']",
+        "[data-op='confirm']",
+        "button[class*='btn-confirm']",
+    )
+    # Per-leg remove (× / trash) inside the betslip — fallback when Remove All stalls
+    betslip_leg_remove_css: tuple[str, ...] = (
+        "[class*='bet-slip'] [class*='selection'] [class*='close']",
+        "[class*='bet-slip'] [class*='selection'] [class*='remove']",
+        "[class*='bet-slip'] [class*='selection'] [class*='delete']",
+        "[class*='bs-item'] [class*='close']",
+        "[class*='bs-item'] [class*='remove']",
+        "[class*='bs-item'] button[aria-label*='remove' i]",
+        "[class*='bs-item'] button[aria-label*='delete' i]",
+        "[class*='betslip'] [class*='selection'] [class*='icon-close']",
+        "[data-op='removeSelection']",
+    )
+    # Expand / focus the betslip drawer and Betslip tab (vs Cashout / My Bets)
+    betslip_tab_text_re: str = r"^Betslip$|^Bet Slip$|^Bet$|^Slip$"
+    betslip_trigger_css: tuple[str, ...] = (
+        "[class*='betslip'] [class*='trigger']",
+        "[class*='bet-slip'] [class*='trigger']",
+        "[class*='betslip-entry']",
+        "[data-op='betslip']",
+        "[class*='mini-betslip']",
+        "button[class*='betslip']",
+    )
 
     # Book / place — text-only (single engine). Prefer the Book a Bet button,
     # not the "Booking Code" label/tab.
@@ -221,12 +254,13 @@ class SportyBetSelectors:
     )
     booking_code_text_re: str = r"^[A-Z0-9]{6}$"
     # Close the booking-code modal after capturing the code (text OR CSS).
-    booking_modal_close_text_re: str = r"^×$|^x$|^Close$|^OK$|^Done$"
+    booking_modal_close_text_re: str = r"^Close$|^OK$|^Done$"
     booking_modal_close_css: tuple[str, ...] = (
         "[class*='booking'] [class*='close']",
-        "[class*='modal'] [class*='close']",
-        "button[aria-label*='close' i]",
-        "button[class*='close']",
+        "[class*='booking-modal'] [class*='close']",
+        "[class*='modal'][class*='booking'] button",
+        ".booking-modal .modal-close",
+        "[class*='modal'] button[aria-label*='close' i]",
     )
     place_bet: str = "text=/^Place Bet$|^Confirm Bet$/i"
     confirm_bet: str = "text=/^Confirm( Bet)?$/i"
@@ -254,6 +288,22 @@ class SportyBetSelectors:
         return locate_any(
             page, css=self.remove_all_css, text_re=self.remove_all_text_re
         )
+
+    def locate_remove_confirm(self, page: Any):
+        return locate_any(
+            page,
+            css=self.remove_confirm_css,
+            text_re=self.remove_confirm_text_re,
+        )
+
+    def locate_betslip_leg_remove(self, page: Any):
+        return locate_any(page, css=self.betslip_leg_remove_css)
+
+    def locate_betslip_tab(self, page: Any):
+        return locate_any(page, text_re=self.betslip_tab_text_re)
+
+    def locate_betslip_trigger(self, page: Any):
+        return locate_any(page, css=self.betslip_trigger_css)
 
     def locate_booking_code(self, page: Any):
         return locate_any(
@@ -291,6 +341,11 @@ class SportyBetSelectors:
             "stake_input": self.stake_input,
             "remove_all_css": ", ".join(self.remove_all_css),
             "remove_all_text": f"text=/{self.remove_all_text_re}/i",
+            "remove_confirm_css": ", ".join(self.remove_confirm_css),
+            "remove_confirm_text": f"text=/{self.remove_confirm_text_re}/i",
+            "betslip_leg_remove_css": ", ".join(self.betslip_leg_remove_css),
+            "betslip_tab_text": f"text=/{self.betslip_tab_text_re}/i",
+            "betslip_trigger_css": ", ".join(self.betslip_trigger_css),
             "book_a_bet": self.book_a_bet,
             "booking_code_css": ", ".join(self.booking_code_css),
             "booking_code_text": f"text=/{self.booking_code_text_re}/",
