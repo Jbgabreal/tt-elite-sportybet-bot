@@ -137,10 +137,10 @@ Pre-confirm, the bot re-reads slip legs/odds/total/stake and **aborts** if any l
 | Execution mode | `dry_run` | Booking codes only unless `live` + `--confirm-live` |
 | Stake | 10% of **current** available NGN | Even if earlier tickets are still running |
 | Ceiling / floor | `MAX_STAKE_NGN=50000` / `MIN_STAKE_NGN=100` | Hard cap & floor |
-| 5R kill switch | `MAX_CONSECUTIVE_LOSSES=5` | Halt + Telegram; resume with `--reset-kill-switch` |
+| 5R kill switch | `MAX_CONSECUTIVE_LOSSES=5` | Halt + Telegram in **live** only; dry-run tracks streak/warning; resume with `--reset-kill-switch` |
 | Daily caps | `MAX_DAILY_BETS` / `MAX_DAILY_LOSS_NGN` | Circuit breakers |
 | Duplicate lock | SQLite by match IDs / player pairs + start | Never double-bet same window |
-| Odds filters | Ban ≤ 1.35; sweet spot 1.45–2.15 | Configurable |
+| Odds filters | Ban ≤ 1.35; bands 1.45–1.66 & 1.80–1.99; exclude 1.67–1.79; max 1.99; negative-drift ≥ +0.08 | Configurable |
 | Accas only | Min total 3.00; prefer 4.00+ | PASS if &lt; 2 clean legs or combined &lt; 3.00 |
 | Multi-acca | Zero shared legs | Split 10% risk (e.g. 5%/5%) |
 
@@ -200,7 +200,7 @@ pip install -r requirements.txt
 pytest
 ```
 
-Coverage includes odds bans, sweet-spot, acca builder edge cases (4.00+, 3.00–3.99, PASS &lt; 3.00, multi-acca zero shared legs), H2H auto-PASS / strong separation / coin-flip watch list, prefer-2-fold policy, 5R kill switch, duplicate lock, stake ceiling/floor, odds-drift abort, 0-3 sweep learning, and FastAPI dashboard routes (dry-run default, live-mode dual confirmation, kill-switch placement block, no Telegram token leakage).
+Coverage includes odds bans, allowed bands (1.45–1.66 / 1.80–1.99) with 1.67–1.79 trap exclusion, negative-drift veto, acca builder edge cases (4.00+, 3.00–3.99, PASS &lt; 3.00, multi-acca zero shared legs), H2H auto-PASS / strong separation / coin-flip watch list, prefer-2-fold policy, 5R kill switch (live-only enforcement), duplicate lock, stake ceiling/floor, odds-drift abort, 0-3 sweep learning, and FastAPI dashboard routes (dry-run default, live-mode dual confirmation, kill-switch placement block, no Telegram token leakage).
 
 ---
 

@@ -32,21 +32,25 @@ class TestOddsFilters:
     def test_sweet_spot_bounds(self, tmp_settings: Settings) -> None:
         cands = [
             make_match("A", "B", "A", 1.45),
-            make_match("C", "D", "C", 2.15),
-            make_match("E", "F", "E", 2.16),
+            make_match("C", "D", "C", 1.99),
+            make_match("E", "F", "E", 2.00),
             make_match("G", "H", "G", 1.44),
+            make_match("I", "J", "I", 1.66),
+            make_match("K", "L", "K", 1.80),
         ]
-        kept, _ = filter_odds(cands, tmp_settings)
-        assert sorted(c.odds for c in kept) == [1.45, 2.15]
+        kept, rejected = filter_odds(cands, tmp_settings)
+        assert sorted(c.odds for c in kept) == [1.45, 1.66, 1.80, 1.99]
+        assert 2.00 not in {c.odds for c in kept}
+        assert any("outside sweet spot" in r for _, r in rejected)
 
 
 class TestAccaBuilder:
     def test_prefer_4plus_when_available(self, tmp_settings: Settings) -> None:
-        # 1.55 * 1.60 * 1.70 ≈ 4.22
+        # 1.55 * 1.60 * 1.65 ≈ 4.092
         legs_src = [
             make_match("A1", "B1", "A1", 1.55, mid="m1"),
             make_match("A2", "B2", "A2", 1.60, mid="m2"),
-            make_match("A3", "B3", "A3", 1.70, mid="m3"),
+            make_match("A3", "B3", "A3", 1.65, mid="m3"),
         ]
         result = evaluate_window(legs_src, tmp_settings, ledger=None, h2h_client=None)
         assert result.status == "QUALIFY"
@@ -86,10 +90,10 @@ class TestAccaBuilder:
         legs_src = [
             make_match("A1", "B1", "A1", 1.60, mid="m1"),
             make_match("A2", "B2", "A2", 1.65, mid="m2"),
-            make_match("A3", "B3", "A3", 1.70, mid="m3"),
+            make_match("A3", "B3", "A3", 1.80, mid="m3"),
             make_match("A4", "B4", "A4", 1.60, mid="m4"),
             make_match("A5", "B5", "A5", 1.65, mid="m5"),
-            make_match("A6", "B6", "A6", 1.70, mid="m6"),
+            make_match("A6", "B6", "A6", 1.80, mid="m6"),
         ]
         result = evaluate_window(legs_src, tmp_settings, ledger=None, h2h_client=None)
         assert result.status == "QUALIFY"
@@ -107,8 +111,8 @@ class TestAccaBuilder:
         assert product_odds([1.5, 1.5, 1.5]) == 3.375
 
     def test_no_singles_ever(self, tmp_settings: Settings) -> None:
-        # Even with one monster price, singles are forbidden
-        legs_src = [make_match("A1", "B1", "A1", 2.10, mid="m1")]
+        # Even with one price inside the upper band, singles are forbidden
+        legs_src = [make_match("A1", "B1", "A1", 1.90, mid="m1")]
         result = evaluate_window(legs_src, tmp_settings)
         assert result.status == "PASS"
         assert result.tickets == []
@@ -131,7 +135,7 @@ class TestH2HFailClosedIntegration:
                 )
 
         legs_src = [
-            make_match("A1", "B1", "A1", 1.70, mid="m1"),
+            make_match("A1", "B1", "A1", 1.65, mid="m1"),
             make_match("A2", "B2", "A2", 1.80, mid="m2"),
             make_match("A3", "B3", "A3", 1.90, mid="m3"),
         ]

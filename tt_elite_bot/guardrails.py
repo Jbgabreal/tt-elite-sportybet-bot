@@ -59,7 +59,25 @@ class Guardrails:
 
     # --- kill switch ---
 
-    def check_kill_switch(self) -> GuardDecision:
+    def kill_switch_enforced(self) -> bool:
+        """
+        5R halt applies only in automated live mode.
+
+        Dry-run / human-in-the-loop still tracks and displays the streak, but
+        does not block scans or suppress recommendations.
+        """
+        return self.settings.mode == ExecutionMode.LIVE
+
+    def check_kill_switch(self, *, enforce: Optional[bool] = None) -> GuardDecision:
+        """
+        Return whether placement/scan may proceed under the 5R kill switch.
+
+        When ``enforce`` is None, enforcement follows ``settings.mode`` (live only).
+        Pass ``enforce=True`` to force a hard check (tests / explicit callers).
+        """
+        should_enforce = self.kill_switch_enforced() if enforce is None else enforce
+        if not should_enforce:
+            return GuardDecision(allowed=True)
         if self.ledger.is_kill_switch_active():
             reason = self.ledger.get_meta("kill_switch_reason") or "kill switch active"
             return GuardDecision(allowed=False, reasons=[f"Kill switch active: {reason}"])

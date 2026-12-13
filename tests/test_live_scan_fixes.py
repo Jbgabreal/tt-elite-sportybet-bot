@@ -145,7 +145,7 @@ class TestH2HFailClosed:
             client=client,
         )
         legs = [
-            make_match("A1", "B1", "A1", 1.70, mid="m1|a", game_id="1"),
+            make_match("A1", "B1", "A1", 1.65, mid="m1|a", game_id="1"),
             make_match("A2", "B2", "A2", 1.80, mid="m2|a", game_id="2"),
             make_match("A3", "B3", "A3", 1.90, mid="m3|a", game_id="3"),
         ]
@@ -172,7 +172,7 @@ class TestH2HFailClosed:
 
         result = evaluate_window(
             [
-                make_match("A1", "B1", "A1", 1.70, mid="m1"),
+                make_match("A1", "B1", "A1", 1.65, mid="m1"),
                 make_match("A2", "B2", "A2", 1.80, mid="m2"),
             ],
             tmp_settings,
@@ -250,14 +250,14 @@ class TestPostH2HSideSelection:
         """Do not drop the stronger H2H side before verification (scan #2 bug)."""
         calls: list[tuple[str, str, str | None]] = []
 
-        # Live scan #2 pattern: both sides in sweet spot; old code kept Pyrek @ 2.15
-        # and skipped Mucha @ 1.52 before H2H.
+        # Live scan #2 pattern: both sides in allowed bands; old code kept Pyrek
+        # (weaker H2H) and skipped Mucha @ 1.52 before H2H.
         legs = [
             make_match(
                 "Pyrek, Dawid",
                 "Mucha, Grzegorz",
                 "Pyrek, Dawid",
-                2.15,
+                1.85,
                 mid="id:100|a",
                 game_id="100",
                 side_index=0,
@@ -386,11 +386,11 @@ class TestNoRepeatedMatches:
         legs = [
             make_match("A1", "B1", "A1", 1.60, mid="id:1|a", game_id="1", side_index=0),
             make_match("A1", "B1", "B1", 1.65, mid="id:1|b", game_id="1", side_index=1),
-            make_match("A2", "B2", "A2", 1.70, mid="id:2|a", game_id="2"),
+            make_match("A2", "B2", "A2", 1.65, mid="id:2|a", game_id="2"),
             make_match("A3", "B3", "A3", 1.60, mid="id:3|a", game_id="3"),
             make_match("A4", "B4", "A4", 1.65, mid="id:4|a", game_id="4"),
-            make_match("A5", "B5", "A5", 1.70, mid="id:5|a", game_id="5"),
-            make_match("A6", "B6", "A6", 1.75, mid="id:6|a", game_id="6"),
+            make_match("A5", "B5", "A5", 1.80, mid="id:5|a", game_id="5"),
+            make_match("A6", "B6", "A6", 1.80, mid="id:6|a", game_id="6"),
         ]
         result = evaluate_window(legs, tmp_settings, h2h_client=None)
         assert result.status == "QUALIFY"

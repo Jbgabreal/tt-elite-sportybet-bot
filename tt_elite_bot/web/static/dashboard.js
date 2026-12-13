@@ -155,8 +155,8 @@
     pendingPlaceId = id;
     const mode = $("execution-mode").value;
     $("place-mode-note").textContent = mode === "live"
-      ? "LIVE AUTO-PLACE is enabled — confirming will attempt a real-money placement through Playwright (5R + odds guards still apply)."
-      : "Dry-Run mode — confirming captures a booking code only (zero money placed).";
+      ? "LIVE AUTO-PLACE is enabled — confirming will attempt a real-money placement through Playwright (5R halt + odds guards apply)."
+      : "Dry-Run mode — confirming captures a booking code only (zero money placed). 5R halt is tracked but not enforced until live.";
     $("place-summary").innerHTML = `
       <div class="stat-row" style="grid-template-columns:1fr 1fr">
         <div class="stat"><span class="label">Odds</span><span class="value">${Number(acca.total_odds).toFixed(2)}</span></div>
@@ -202,8 +202,17 @@
     $("session-detail").textContent = sess.detail || "";
 
     const ks = status.kill_switch;
-    $("streak-label").textContent = `Streak ${ks.streak} / ${ks.max_streak}${ks.active ? " — ACTIVE" : ""}`;
+    const ksState = ks.enforced
+      ? " — HALT (live)"
+      : ks.active
+        ? " — ACTIVE (warning; live-only halt)"
+        : "";
+    $("streak-label").textContent = `Streak ${ks.streak} / ${ks.max_streak}${ksState}`;
     $("streak-label").style.color = ks.active ? "var(--danger)" : "var(--muted)";
+    if ($("streak-note")) {
+      $("streak-note").textContent = ks.note
+        || "5R halt is enforced in live automated mode only; dry-run still tracks the streak.";
+    }
 
     $("telegram-status").textContent = status.telegram.configured
       ? "Telegram: configured (token never shown)"
@@ -413,7 +422,10 @@
         stake_pct: Number($("stake-pct").value || 0.1),
         banned_short_odds: 1.35,
         min_leg_odds: 1.45,
-        max_leg_odds: 2.15,
+        max_leg_odds: 1.99,
+        excluded_odds_min: 1.67,
+        excluded_odds_max: 1.79,
+        max_negative_drift: 0.08,
         min_acca_odds: 3.0,
         preferred_acca_odds: 4.0,
         prefer_two_folds: $("prefer-two-folds").checked,

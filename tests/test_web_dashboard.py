@@ -119,7 +119,10 @@ def test_settings_persistence_strategy_knobs(web_env) -> None:
                 "stake_pct": 0.12,
                 "banned_short_odds": 1.35,
                 "min_leg_odds": 1.45,
-                "max_leg_odds": 2.15,
+                "max_leg_odds": 1.99,
+                "excluded_odds_min": 1.67,
+                "excluded_odds_max": 1.79,
+                "max_negative_drift": 0.08,
                 "min_acca_odds": 3.0,
                 "preferred_acca_odds": 4.0,
                 "prefer_two_folds": True,
@@ -148,7 +151,7 @@ def test_settings_persistence_strategy_knobs(web_env) -> None:
     assert service.ledger.get_dashboard_setting("auto_scan_enabled") == "1"
 
 
-def test_kill_switch_blocks_placement(web_env) -> None:
+def test_kill_switch_blocks_placement_in_live_only(web_env) -> None:
     client, service, settings = web_env
     service.ledger.activate_kill_switch("5 consecutive losses")
     service.ledger.set_consecutive_losses(5)
@@ -168,15 +171,35 @@ def test_kill_switch_blocks_placement(web_env) -> None:
         stake_share=1.0,
         label="acca-1",
     )
-    service.set_pending_ticket_for_tests("acca-test", ticket, 1000.0)
     service._balance_ngn = 20_000.0
 
-    res = client.post(
-        "/api/accas/acca-test/place",
+    # Dry-run: streak warning visible, but 5R halt is not enforced.
+    status = client.get("/api/status").json()
+    assert status["kill_switch"]["active"] is True
+    assert status["kill_switch"]["streak"] == 5
+    assert status["kill_switch"]["enforced"] is False
+    assert "live" in status["kill_switch"]["note"].lower()
+
+    # Enable live dual-confirm; 5R must block real placement (before browser).
+    live = client.put(
+        "/api/settings",
+        json={
+            "execution_mode": "live",
+            "live_confirm_phrase": LIVE_CONFIRM_PHRASE,
+            "live_confirm_checkbox": True,
+        },
+    )
+    assert live.status_code == 200
+    status_live = client.get("/api/status").json()
+    assert status_live["kill_switch"]["enforced"] is True
+
+    service.set_pending_ticket_for_tests("acca-live", ticket, 1000.0)
+    blocked = client.post(
+        "/api/accas/acca-live/place",
         json={"confirmed": True},
     )
-    assert res.status_code == 200
-    body = res.json()
+    assert blocked.status_code == 200
+    body = blocked.json()
     assert body["ok"] is False
     assert body["blocked_by_kill_switch"] is True
 

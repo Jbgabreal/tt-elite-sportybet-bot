@@ -58,6 +58,11 @@ def test_default_mode_is_dry_run(tmp_path: Path, monkeypatch) -> None:
     assert s.mode == ExecutionMode.DRY_RUN
     assert s.max_stake_ngn == 50_000
     assert s.max_consecutive_losses == 5
+    assert s.min_leg_odds == 1.45
+    assert s.max_leg_odds == 1.99
+    assert s.excluded_odds_min == 1.67
+    assert s.excluded_odds_max == 1.79
+    assert s.max_negative_drift == 0.08
 
 
 def test_parse_ngn_balance() -> None:
