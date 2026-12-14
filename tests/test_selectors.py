@@ -153,6 +153,7 @@ class TestPlaywrightParsesSelectors:
         assert sel.locate_balance(chromium_page).count() >= 1
         assert sel.locate_remove_all(chromium_page).count() >= 1
         assert sel.locate_booking_code(chromium_page).count() >= 1
+        assert sel.locate_book_a_bet(chromium_page).count() >= 1
 
     def test_legacy_mixed_strings_still_fail_in_playwright(self, chromium_page) -> None:
         """Guardrail: the original Bukola Scan Now bug must remain detectable."""
@@ -173,8 +174,24 @@ class TestPlaywrightParsesSelectors:
     def test_book_place_confirm_text_selectors(self, chromium_page) -> None:
         chromium_page.set_content(MOCK_HTML)
         assert chromium_page.locator(DEFAULT_SELECTORS.book_a_bet).count() >= 1
+        assert DEFAULT_SELECTORS.locate_book_a_bet(chromium_page).count() >= 1
         assert chromium_page.locator(DEFAULT_SELECTORS.place_bet).count() >= 1
         assert chromium_page.locator(DEFAULT_SELECTORS.confirm_bet).count() >= 1
+
+    def test_book_bet_link_variant_in_fixture(self, chromium_page) -> None:
+        """Live NG label is 'Book Bet' (link), not only 'Book a Bet'."""
+        chromium_page.set_content(
+            """
+            <div id="betslip" class="betslip">
+              <button>Place Bet</button>
+              <a href="#">Book Bet</a>
+              <a href="#">Print</a>
+            </div>
+            """
+        )
+        book = DEFAULT_SELECTORS.locate_book_a_bet(chromium_page)
+        assert book.count() >= 1
+        assert book.first.inner_text().strip() == "Book Bet"
 
     def test_locate_any_or_composition(self, chromium_page) -> None:
         chromium_page.set_content(MOCK_HTML)

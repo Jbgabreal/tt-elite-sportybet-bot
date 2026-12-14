@@ -1,0 +1,62 @@
+<!doctype html>
+<html>
+<head><title>SportyBet NG — Book Bet link fixture</title></head>
+<body>
+  <!--
+    Mirrors the Dec 14 00:00 ET INFRA_BUTTON failure screenshot:
+    Multiple tab, 2 selections, Place Bet (green), and a small "Book Bet"
+    text link at the bottom-left of the slip (NOT "Book a Bet").
+  -->
+  <div id="betslip" class="betslip bet-slip">
+    <div class="betslip-tabs">
+      <button class="betslip-tab" type="button">Betslip</button>
+      <button class="cashout-tab" type="button">Cashout</button>
+    </div>
+    <div class="bet-type-tabs">
+      <button type="button" class="singles-tab">Singles</button>
+      <button type="button" class="multiple-tab active" aria-selected="true">Multiple</button>
+    </div>
+    <div class="bs-item selection">
+      <span>Pelka</span>
+      <span class="odds">1.59</span>
+    </div>
+    <div class="bs-item selection">
+      <span>Lamer</span>
+      <span class="odds">1.95</span>
+    </div>
+    <div class="bs-count" data-op="betslipCount">2</div>
+    <div>Total Odds 3.10</div>
+    <input class="stake" placeholder="Stake" value="100" />
+    <button type="button" class="place-bet" id="place-bet">Place Bet</button>
+    <div class="betslip-footer">
+      <a href="#book" id="book-bet-link" class="book-bet-link">Book Bet</a>
+      <a href="#print" id="print-link">Print</a>
+    </div>
+    <div id="booking-modal" class="booking-modal" style="display:none">
+      <div class="booking-label">Booking Code</div>
+      <div class="booking-code" id="booking-code-value"></div>
+      <button type="button" class="modal-close" id="booking-close">Close</button>
+    </div>
+  </div>
+  <div id="cookie-banner" class="cookie-banner">
+    <span>We use cookies</span>
+    <button type="button" id="cookie-accept">Accept</button>
+  </div>
+  <script>
+    document.getElementById('book-bet-link').addEventListener('click', (ev) => {
+      ev.preventDefault();
+      document.getElementById('booking-code-value').textContent = 'PL7K2Q';
+      document.getElementById('booking-modal').style.display = 'block';
+    });
+    document.getElementById('booking-close').addEventListener('click', () => {
+      document.getElementById('booking-modal').style.display = 'none';
+    });
+    document.getElementById('cookie-accept').addEventListener('click', () => {
+      document.getElementById('cookie-banner').style.display = 'none';
+    });
+    document.getElementById('place-bet').addEventListener('click', () => {
+      document.body.dataset.placeClicked = '1';
+    });
+  </script>
+</body>
+</html>

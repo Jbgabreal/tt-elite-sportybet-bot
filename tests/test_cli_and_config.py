@@ -68,6 +68,9 @@ def test_default_mode_is_dry_run(tmp_path: Path, monkeypatch) -> None:
     assert s.fade_cold_opp_net_max == -2
     assert s.telegram_clean_leg_alerts is True
     assert s.telegram_commands_enabled is True
+    assert "Book Bet" in s.book_bet_labels_list()
+    assert "Book a Bet" in s.book_bet_labels_list()
+    assert "Booking Code" in s.booking_code_labels_list()
 
 
 def test_parse_ngn_balance() -> None:
