@@ -241,32 +241,53 @@ class SportyBetSelectors:
 
     # Betslip
     betslip_panel: str = (
-        "[class*='betslip'], [class*='BetSlip'], [class*='bet-slip'], #betslip"
+        "#j_betslip, [class*='betslip'], [class*='BetSlip'], "
+        "[class*='bet-slip'], #betslip"
+    )
+    # Hidden print clone — never count its .m-bet-item rows as live selections.
+    betslip_print_exclude: str = "#j_betslips_print, [id*='betslips_print']"
+    # Primary SportyBet NG rows (Dec 2026 confirm overlay capture).
+    betslip_leg_primary_css: tuple[str, ...] = (
+        "#j_betslip .m-list .m-item",
+        ".m-betslip .m-list .m-item",
+        "#j_betslip .m-item",
     )
     # Row containers for selections. Prefer specific classes; keep broad
     # fallbacks for SportyBet NG DOM drift (no Remove-all UI on some builds).
+    # NOTE: do NOT use bare [class*='bet-item'] — it matches hidden print clones.
     betslip_leg: str = (
+        "#j_betslip .m-list .m-item, "
+        ".m-betslip .m-list .m-item, "
         "[class*='bet-slip'] [class*='selection'], "
         "[class*='betslip'] [class*='selection'], "
         "[class*='BetSlip'] [class*='selection'], "
         "[class*='bs-item'], "
         "[class*='betslip-item'], "
         "[class*='bet-slip-item'], "
-        "[class*='m-bet-slip'] [class*='item'], "
-        "#betslip [class*='selection']"
+        "#betslip [class*='selection'], "
+        "#j_betslip [class*='selection']"
     )
     # Relative CSS used when already scoped under ``betslip_panel``.
+    # Prefer .m-list .m-item; avoid [class*='bet-item'] (print section).
     betslip_leg_relative_css: tuple[str, ...] = (
+        ".m-list .m-item",
+        ".m-item",
         "[class*='selection']",
         "[class*='bs-item']",
         "[class*='betslip-item']",
         "[class*='bet-slip-item']",
-        "[class*='bet-item']",
         "[class*='slip-item']",
         "[data-op='selection']",
         "[data-op='betslipSelection']",
     )
-    betslip_odds: str = "[class*='odds'], [class*='odd-value']"
+    betslip_odds: str = (
+        ".m-item-odds .m-text-main, "
+        "[class*='m-item-odds'] [class*='m-text-main'], "
+        "[class*='odds'], [class*='odd-value']"
+    )
+    betslip_leg_team: str = (
+        ".m-item-team, [class*='m-item-team'], [class*='team']"
+    )
     betslip_total_odds: str = "text=/Total Odds|total odds/i >> xpath=.."
     # SportyBet NG live DOM (Dec 2026): ``#j_stake_0 input.m-input`` under
     # ``.m-stake`` with placeholder ``min. 10`` (type="input", not tel/text).
@@ -432,9 +453,50 @@ class SportyBetSelectors:
         "[aria-label*='close' i][class*='cookie']",
         "[aria-label*='dismiss' i]",
     )
+    place_bet_css: tuple[str, ...] = (
+        "button[data-op='desktop-betslip-place-bet-button']",
+        "[data-op='desktop-betslip-place-bet-button']",
+        "button[data-op*='place-bet' i]",
+    )
     place_bet: str = "text=/^Place Bet$|^Confirm Bet$/i"
+    confirm_bet_css: tuple[str, ...] = (
+        "button[data-op='desktop-betslip-confirm-button']",
+        "[data-op='desktop-betslip-confirm-button']",
+        ".m-comfirm-wrapper button[data-op*='confirm' i]",
+        "[class*='comfirm'] button[data-op*='confirm' i]",
+        "[class*='confirm-wrapper'] button[data-op*='confirm' i]",
+    )
     confirm_bet: str = "text=/^Confirm( Bet)?$/i"
-    success_toast: str = "text=/success|placed|accepted/i"
+    confirm_overlay_css: tuple[str, ...] = (
+        ".m-comfirm-wrapper",
+        "[class*='comfirm-wrapper']",
+        "[class*='confirm-wrapper']",
+        "[class*='m-confirm']",
+    )
+    confirm_money: str = (
+        ".m-comfirm-wrapper .m-money, "
+        "[class*='comfirm'] .m-money, "
+        "[class*='confirm'] .m-money"
+    )
+    success_toast: str = (
+        "text=/Bet Successful|success|placed|accepted|ticket/i"
+    )
+    # Post-Confirm success / share modal that carries the booking code.
+    success_modal_css: tuple[str, ...] = (
+        "[class*='success'][class*='modal']",
+        "[class*='bet-success']",
+        "[class*='place-success']",
+        "[class*='ticket-success']",
+        "[class*='share'][class*='modal']",
+        "[class*='share-code']",
+        "[class*='booking'][class*='modal']",
+        "[class*='booking-modal']",
+        "[data-op='bookingModal']",
+        "[data-op='successModal']",
+    )
+    success_modal_text_re: str = (
+        r"Bet Successful|Booking Code|Share|Ticket ID|Ticket No"
+    )
     open_bets: str = "text=/Open Bets|My Bets/i"
     # Betslip selection counter / badge (best-effort)
     betslip_count_css: tuple[str, ...] = (
@@ -458,6 +520,22 @@ class SportyBetSelectors:
         """Stake amount field; prefer ``root`` = betslip panel when available."""
         target = root if root is not None else page
         return locate_any(target, css=self.stake_input_css)
+
+    def locate_place_bet(self, page: Any, *, root: Any = None):
+        target = root if root is not None else page
+        return locate_any(
+            target, css=self.place_bet_css, text_re=r"^Place Bet$|^Confirm Bet$"
+        )
+
+    def locate_confirm_bet(self, page: Any, *, root: Any = None):
+        target = root if root is not None else page
+        return locate_any(
+            target, css=self.confirm_bet_css, text_re=r"^Confirm( Bet)?$"
+        )
+
+    def locate_confirm_overlay(self, page: Any, *, root: Any = None):
+        target = root if root is not None else page
+        return locate_any(target, css=self.confirm_overlay_css)
 
     def locate_remove_all(self, page: Any):
         return locate_any(
@@ -508,6 +586,14 @@ class SportyBetSelectors:
 
     def locate_booking_modal(self, page: Any):
         return locate_any(page, css=self.booking_modal_css)
+
+    def locate_success_modal(self, page: Any):
+        """Post-place success / share modal (also matches booking modal CSS)."""
+        return locate_any(
+            page,
+            css=self.success_modal_css,
+            text_re=self.success_modal_text_re,
+        )
 
     def locate_booking_modal_close(self, page: Any, *, root: Any = None):
         target = root if root is not None else page

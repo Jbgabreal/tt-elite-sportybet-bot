@@ -291,12 +291,14 @@ class TrackingFakeDriver:
                 place_clicked=False,
                 reason_code="ODDS_DRIFT",
             )
+        # Live path: booking code comes from the post-place success modal.
         return PlaceResult(
             placed=True,
             aborted=False,
             reason="submitted",
             place_clicked=True,
             reason_code="OK",
+            booking_code=self.book_code,
         )
 
 
@@ -459,7 +461,7 @@ class TestLiveAutoPlaceOnScan:
             "tt_elite_bot.web.service.evaluate_window", fake_eval
         )
         service.start_scan(background=False)
-        assert drv.book_calls >= 1
+        assert drv.book_calls == 0  # live never clicks Book Bet
         assert drv.place_calls == 1
         tickets = [t for t in service.ledger.list_tickets() if t["mode"] == "live"]
         assert len(tickets) == 1

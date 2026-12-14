@@ -38,6 +38,7 @@ from tt_elite_bot.sportybet_driver import (
     LegLockedError,
     SessionWallError,
     SportyBetDriver,
+    _sanitize_booking_code,
     humanize_playwright_error,
 )
 from tt_elite_bot.strategy import (
@@ -924,11 +925,13 @@ class DashboardService:
         booking_codes: list[str],
     ) -> tuple[AccaOut, dict[str, Any]]:
         """
-        Dry-run: generate Booking Code only and persist a paper ticket.
+        Dry-run: Book Bet only → capture booking code → paper ticket.
+        Never clicks Place Bet.
 
-        Live Auto-Place: preflight (no lock) → booking code → acquire lock →
-        Place Bet → Confirm → persist LIVE ticket. Locks are released on every
-        non-placed outcome unless Place Bet was already clicked.
+        Live Auto-Place: preflight (no lock) → acquire lock → add legs →
+        set stake → Place Bet → Confirm → read booking/share code from the
+        success modal → persist LIVE ticket. Book Bet is never used live.
+        Locks are released on every non-placed outcome unless Place was clicked.
 
         Returns ``(AccaOut, place_meta)`` where place_meta has reason_code,
         place_clicked, conflict_match_keys, combo_signature.
@@ -1003,15 +1006,16 @@ class DashboardService:
             # Always re-assert TT Elite page before clicking —
             # H2H / Bet History must never leave us stranded.
             driver.ensure_on_tt_elite_page()
-            book = driver.generate_booking_code(ticket.legs, plan.stake_ngn)
-            code = book.booking_code
-            booking_odds = float(book.total_odds or ticket.total_odds)
-            book_legs = list(book.legs or [])
-            booking_codes.append(code)
-            legs_payload = self._legs_payload_with_booking(ticket, book_legs)
 
             if not live_auto:
-                # Dry-Run / Booking Code Only: NEVER click Place Bet.
+                # Dry-Run / Booking Code Only: Book Bet, never Place Bet.
+                book = driver.generate_booking_code(ticket.legs, plan.stake_ngn)
+                code = _sanitize_booking_code(book.booking_code) or book.booking_code
+                booking_odds = float(book.total_odds or ticket.total_odds)
+                book_legs = list(book.legs or [])
+                if code:
+                    booking_codes.append(code)
+                legs_payload = self._legs_payload_with_booking(ticket, book_legs)
                 ticket_id = str(uuid.uuid4())
                 self.ledger.record_open_ticket(
                     ticket_id,
@@ -1038,6 +1042,10 @@ class DashboardService:
                     _meta(),
                 )
 
+            # LIVE: no Book Bet — Place → Confirm → success-modal code.
+            legs_payload = self._legs_payload_with_booking(ticket, [])
+            booking_odds = float(ticket.total_odds)
+
             # Acquire duplicate lock only immediately before Place Bet.
             assert ticket_id is not None
             lock = guards.check_and_lock_ticket(ticket, ticket_id=ticket_id)
@@ -1059,7 +1067,7 @@ class DashboardService:
                         ticket,
                         acca_id=acca_id,
                         stake_ngn=plan.stake_ngn,
-                        booking_code=code,
+                        booking_code=None,
                         placed=False,
                         ticket_id=None,
                         place_mode="live",
@@ -1087,9 +1095,10 @@ class DashboardService:
             conflict_keys = list(getattr(place, "conflict_match_keys", None) or [])
 
             if place.aborted or not place.placed:
+                drift_reasons = list(getattr(place, "drift_reasons", None) or [])
                 place_message = f"Live place aborted: {place.reason}"
-                if place.drift_reasons:
-                    place_message += f" ({'; '.join(place.drift_reasons)})"
+                if drift_reasons:
+                    place_message += f" ({'; '.join(drift_reasons)})"
                 self.ledger.log_activity(
                     place_message, level="warning", category="place"
                 )
@@ -1098,33 +1107,26 @@ class DashboardService:
                     guards.release_ticket_lock(ticket_id)
                     lock_acquired = False
                 self._best_effort_clear_slip(driver, context="place abort")
-                # Still keep the booking code row as paper so the scan audit
-                # retains evidence; do not mark as LIVE.
-                paper_id = str(uuid.uuid4())
-                self.ledger.record_open_ticket(
-                    paper_id,
-                    booking_code=code,
-                    total_odds=ticket.total_odds,
-                    stake_ngn=plan.stake_ngn,
-                    legs=legs_payload,
-                    scan_odds=ticket.total_odds,
-                    booking_odds=booking_odds,
-                    mode="paper",
-                )
                 return (
                     self._serialize_ticket(
                         ticket,
                         acca_id=acca_id,
                         stake_ngn=plan.stake_ngn,
-                        booking_code=code,
+                        booking_code=None,
                         placed=False,
-                        ticket_id=paper_id,
+                        ticket_id=None,
                         place_mode="live",
                         place_message=place_message,
                     ),
                     _meta(),
                 )
 
+            code = _sanitize_booking_code(
+                getattr(place, "booking_code", None)
+            )
+            code_display = code or "unknown"
+            if code:
+                booking_codes.append(code)
             self.ledger.record_open_ticket(
                 ticket_id,
                 booking_code=code,
@@ -1139,10 +1141,10 @@ class DashboardService:
             self.ledger.reset_infra_failure_streak()
             placed = True
             reason_code = "OK"
-            place_message = f"LIVE placed — code {code}"
+            place_message = f"LIVE placed — code {code_display}"
             try:
                 TelegramNotifier(self.effective_settings()).alert_booking(
-                    booking_code=code or "",
+                    booking_code=code_display,
                     stake_ngn=plan.stake_ngn,
                     ticket=ticket,
                     mode="live",
@@ -1151,7 +1153,7 @@ class DashboardService:
             except Exception as exc:
                 logger.warning("Telegram live alert failed: %s", exc)
             self.ledger.log_activity(
-                f"LIVE auto-placed {code} stake=₦{plan.stake_ngn:.2f} "
+                f"LIVE auto-placed {code_display} stake=₦{plan.stake_ngn:.2f} "
                 f"for {ticket.label}",
                 level="warning",
                 category="place",
@@ -2089,13 +2091,9 @@ class DashboardService:
         place_clicked = False
         try:
             with self._driver_factory(settings, headed=True) as driver:
-                book = driver.generate_booking_code(
-                    ticket.legs, stake, navigate=True
-                )
-                legs_payload = self._legs_payload_with_booking(
-                    ticket, list(book.legs or [])
-                )
-                booking_odds = float(book.total_odds or ticket.total_odds)
+                # LIVE test single: no Book Bet — Place → Confirm → success modal.
+                legs_payload = self._legs_payload_with_booking(ticket, [])
+                booking_odds = float(ticket.total_odds)
 
                 lock = guards.check_and_lock_ticket(ticket, ticket_id=ticket_id)
                 if not lock.allowed:
@@ -2106,7 +2104,6 @@ class DashboardService:
                     return TestSingleResponse(
                         ok=False,
                         message=msg,
-                        booking_code=book.booking_code,
                         stake_ngn=stake,
                         match_id=leg.match_id,
                         selection=leg.selection,
@@ -2123,12 +2120,15 @@ class DashboardService:
                     stake,
                     drift_checker=_drift,
                     expected_total_odds=ticket.total_odds,
-                    navigate=False,
+                    navigate=True,
                     min_total_odds=min_total,
                 )
                 place_clicked = bool(getattr(place, "place_clicked", False))
                 if place.aborted:
+                    drift_reasons = list(getattr(place, "drift_reasons", None) or [])
                     msg = f"Test Single aborted: {place.reason}"
+                    if drift_reasons:
+                        msg += f" ({'; '.join(drift_reasons)})"
                     if lock_acquired and not place_clicked:
                         guards.release_ticket_lock(ticket_id)
                         lock_acquired = False
@@ -2148,18 +2148,23 @@ class DashboardService:
                     return TestSingleResponse(
                         ok=False,
                         message=msg,
-                        booking_code=book.booking_code,
                         stake_ngn=stake,
                         match_id=leg.match_id,
                         selection=leg.selection,
                         odds=float(leg.odds),
+                        drift_reasons=drift_reasons,
                     )
+
+                code = _sanitize_booking_code(
+                    getattr(place, "booking_code", None)
+                )
+                code_display = code or "unknown"
 
                 # Record as test_single — visible in /api/history, settles for
                 # P&L, but does NOT increment daily bets or feed 5R / daily loss.
                 self.ledger.record_open_ticket(
                     ticket_id,
-                    booking_code=book.booking_code,
+                    booking_code=code,
                     total_odds=ticket.total_odds,
                     stake_ngn=stake,
                     legs=legs_payload,
@@ -2168,7 +2173,7 @@ class DashboardService:
                     mode=TEST_SINGLE_KIND,
                 )
                 TelegramNotifier(settings).alert_booking(
-                    booking_code=book.booking_code,
+                    booking_code=code_display,
                     stake_ngn=stake,
                     ticket=ticket,
                     mode=TEST_SINGLE_KIND,
@@ -2177,7 +2182,7 @@ class DashboardService:
                 )
                 self.ledger.log_activity(
                     (
-                        f"TEST SINGLE placed {book.booking_code} "
+                        f"TEST SINGLE placed {code_display} "
                         f"stake=₦{stake:.2f} {leg.selection} @ {leg.odds:.2f}"
                     ),
                     level="warning",
@@ -2186,10 +2191,10 @@ class DashboardService:
                 return TestSingleResponse(
                     ok=True,
                     message=(
-                        f"TEST SINGLE placed — code {book.booking_code} "
+                        f"TEST SINGLE placed — code {code_display} "
                         f"₦{stake:.0f} on {leg.selection} @ {leg.odds:.2f}"
                     ),
-                    booking_code=book.booking_code,
+                    booking_code=code,
                     ticket_id=ticket_id,
                     stake_ngn=stake,
                     match_id=leg.match_id,
@@ -2303,18 +2308,22 @@ class DashboardService:
             )
         try:
             with self._driver_factory(settings, headed=True) as driver:
-                # Navigate to tournament page before clicking selections.
-                book = driver.generate_booking_code(
-                    ticket.legs, stake, navigate=True
-                )
-                legs_payload = self._legs_payload_with_booking(
-                    ticket, list(book.legs or [])
-                )
-                booking_odds = float(book.total_odds or ticket.total_odds)
                 if dry_run:
+                    # Dry-Run only: Book Bet → capture code — never Place Bet.
+                    book = driver.generate_booking_code(
+                        ticket.legs, stake, navigate=True
+                    )
+                    code = (
+                        _sanitize_booking_code(book.booking_code)
+                        or book.booking_code
+                    )
+                    legs_payload = self._legs_payload_with_booking(
+                        ticket, list(book.legs or [])
+                    )
+                    booking_odds = float(book.total_odds or ticket.total_odds)
                     self.ledger.record_open_ticket(
                         ticket_id,
-                        booking_code=book.booking_code,
+                        booking_code=code,
                         total_odds=ticket.total_odds,
                         stake_ngn=stake,
                         legs=legs_payload,
@@ -2324,26 +2333,30 @@ class DashboardService:
                     )
                     self.ledger.increment_daily_bet(stake)
                     TelegramNotifier(settings).alert_booking(
-                        booking_code=book.booking_code,
+                        booking_code=code or "unknown",
                         stake_ngn=stake,
                         ticket=ticket,
                         mode="dry_run",
                         dry_run=True,
                     )
                     self.ledger.log_activity(
-                        f"Dry-run booked {book.booking_code} stake=₦{stake:.2f}",
+                        f"Dry-run booked {code} stake=₦{stake:.2f}",
                         category="place",
                     )
                     return PlaceBetResponse(
                         ok=True,
                         dry_run=True,
                         message=(
-                            f"Booking code {book.booking_code} captured — "
+                            f"Booking code {code} captured — "
                             "no money placed (Dry-Run mode)"
                         ),
-                        booking_code=book.booking_code,
+                        booking_code=code,
                         ticket_id=ticket_id,
                     )
+
+                # LIVE: no Book Bet — Place → Confirm → success-modal code.
+                legs_payload = self._legs_payload_with_booking(ticket, [])
+                booking_odds = float(ticket.total_odds)
 
                 lock = guards.check_and_lock_ticket(ticket, ticket_id=ticket_id)
                 if not lock.allowed:
@@ -2368,11 +2381,14 @@ class DashboardService:
                     stake,
                     drift_checker=_drift,
                     expected_total_odds=ticket.total_odds,
-                    navigate=False,  # already on tournament page from book_bet
+                    navigate=True,
                 )
                 place_clicked = bool(getattr(place, "place_clicked", False))
                 if place.aborted:
+                    drift_reasons = list(getattr(place, "drift_reasons", None) or [])
                     msg = f"Live place aborted: {place.reason}"
+                    if drift_reasons:
+                        msg += f" ({'; '.join(drift_reasons)})"
                     if lock_acquired and not place_clicked:
                         guards.release_ticket_lock(ticket_id)
                         lock_acquired = False
@@ -2389,12 +2405,16 @@ class DashboardService:
                         ok=False,
                         dry_run=False,
                         message=msg,
-                        booking_code=book.booking_code,
+                        drift_reasons=drift_reasons,
                     )
 
+                code = _sanitize_booking_code(
+                    getattr(place, "booking_code", None)
+                )
+                code_display = code or "unknown"
                 self.ledger.record_open_ticket(
                     ticket_id,
-                    booking_code=book.booking_code,
+                    booking_code=code,
                     total_odds=ticket.total_odds,
                     stake_ngn=stake,
                     legs=legs_payload,
@@ -2404,22 +2424,22 @@ class DashboardService:
                 )
                 self.ledger.increment_daily_bet(stake)
                 TelegramNotifier(settings).alert_booking(
-                    booking_code=book.booking_code,
+                    booking_code=code_display,
                     stake_ngn=stake,
                     ticket=ticket,
                     mode="live",
                     dry_run=False,
                 )
                 self.ledger.log_activity(
-                    f"LIVE placed {book.booking_code} stake=₦{stake:.2f}",
+                    f"LIVE placed {code_display} stake=₦{stake:.2f}",
                     level="warning",
                     category="place",
                 )
                 return PlaceBetResponse(
                     ok=True,
                     dry_run=False,
-                    message=f"Live bet placed — code {book.booking_code}",
-                    booking_code=book.booking_code,
+                    message=f"Live bet placed — code {code_display}",
+                    booking_code=code,
                     ticket_id=ticket_id,
                 )
         except SessionWallError as exc:

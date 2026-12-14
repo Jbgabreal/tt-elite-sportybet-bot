@@ -219,7 +219,7 @@ class TestFilterCleanLegs:
 class TestProcessQualifyReleasesLock:
     def test_aborted_place_releases_lock(self, tmp_path) -> None:
         from tt_elite_bot.config import ExecutionMode, load_settings
-        from tt_elite_bot.sportybet_driver import BookResult, PlaceResult
+        from tt_elite_bot.sportybet_driver import PlaceResult
         from tt_elite_bot.web.service import DashboardService
 
         settings = load_settings(
@@ -239,19 +239,7 @@ class TestProcessQualifyReleasesLock:
                 return None
 
             def generate_booking_code(self, legs, stake_ngn, **kwargs):
-                return BookResult(
-                    booking_code="AB12CD",
-                    total_odds=3.42,
-                    stake_ngn=stake_ngn,
-                    legs=[
-                        {
-                            "match_id": leg.match_id,
-                            "selection": leg.selection,
-                            "odds": leg.odds,
-                        }
-                        for leg in legs
-                    ],
-                )
+                raise AssertionError("Live path must not call Book Bet")
 
             def place_bet(self, legs, stake_ngn, **kwargs):
                 return PlaceResult(
