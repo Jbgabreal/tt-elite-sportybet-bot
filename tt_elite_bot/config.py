@@ -24,6 +24,10 @@ class Settings(BaseSettings):
 
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
+    # Alert when a scan finds new clean legs (even on PASS / no ticket).
+    telegram_clean_leg_alerts: bool = True
+    # Long-poll /scan /status /help while the local dashboard is running.
+    telegram_commands_enabled: bool = True
 
     mode: ExecutionMode = ExecutionMode.DRY_RUN
 

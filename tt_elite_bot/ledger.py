@@ -456,6 +456,16 @@ class Ledger:
                     created_at TEXT NOT NULL,
                     PRIMARY KEY (signature, session_date)
                 );
+
+                CREATE TABLE IF NOT EXISTS clean_leg_alerts (
+                    session_date TEXT NOT NULL,
+                    alert_key TEXT NOT NULL,
+                    selection TEXT NOT NULL DEFAULT '',
+                    last_odds REAL NOT NULL,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    last_sent_at TEXT,
+                    PRIMARY KEY (session_date, alert_key)
+                );
                 """
             )
             self._ensure_column(conn, "scan_history", "clean_json", "TEXT")
@@ -1343,6 +1353,151 @@ class Ledger:
                 "SELECT key, value FROM dashboard_settings"
             ).fetchall()
             return {r["key"]: r["value"] for r in rows}
+
+    # --- clean-leg Telegram alert dedupe (session-scoped) ---
+
+    def get_clean_leg_alert(
+        self, alert_key: str, *, session_date: Optional[str] = None
+    ) -> Optional[dict[str, Any]]:
+        session_date = session_date or _today()
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT session_date, alert_key, selection, last_odds,
+                       active, last_sent_at
+                FROM clean_leg_alerts
+                WHERE session_date = ? AND alert_key = ?
+                """,
+                (session_date, alert_key),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "session_date": row["session_date"],
+                "alert_key": row["alert_key"],
+                "selection": row["selection"],
+                "last_odds": float(row["last_odds"]),
+                "active": bool(row["active"]),
+                "last_sent_at": row["last_sent_at"],
+            }
+
+    def list_clean_leg_alerts(
+        self, *, session_date: Optional[str] = None, active_only: bool = False
+    ) -> list[dict[str, Any]]:
+        session_date = session_date or _today()
+        clauses = ["session_date = ?"]
+        params: list[Any] = [session_date]
+        if active_only:
+            clauses.append("active = 1")
+        where = " AND ".join(clauses)
+        with self._conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT session_date, alert_key, selection, last_odds,
+                       active, last_sent_at
+                FROM clean_leg_alerts
+                WHERE {where}
+                """,
+                params,
+            ).fetchall()
+            return [
+                {
+                    "session_date": r["session_date"],
+                    "alert_key": r["alert_key"],
+                    "selection": r["selection"],
+                    "last_odds": float(r["last_odds"]),
+                    "active": bool(r["active"]),
+                    "last_sent_at": r["last_sent_at"],
+                }
+                for r in rows
+            ]
+
+    def record_clean_leg_alert(
+        self,
+        alert_key: str,
+        *,
+        selection: str,
+        odds: float,
+        session_date: Optional[str] = None,
+        sent: bool = True,
+    ) -> None:
+        """Upsert alert state. When ``sent``, refresh odds + last_sent_at."""
+        session_date = session_date or _today()
+        now = _utc_now()
+        with self._conn() as conn:
+            existing = conn.execute(
+                """
+                SELECT last_odds, last_sent_at FROM clean_leg_alerts
+                WHERE session_date = ? AND alert_key = ?
+                """,
+                (session_date, alert_key),
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO clean_leg_alerts(
+                        session_date, alert_key, selection, last_odds,
+                        active, last_sent_at
+                    ) VALUES (?, ?, ?, ?, 1, ?)
+                    """,
+                    (
+                        session_date,
+                        alert_key,
+                        selection or "",
+                        float(odds),
+                        now if sent else None,
+                    ),
+                )
+                return
+            if sent:
+                conn.execute(
+                    """
+                    UPDATE clean_leg_alerts
+                    SET selection = ?, last_odds = ?, active = 1,
+                        last_sent_at = ?
+                    WHERE session_date = ? AND alert_key = ?
+                    """,
+                    (selection or "", float(odds), now, session_date, alert_key),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE clean_leg_alerts
+                    SET selection = ?, active = 1
+                    WHERE session_date = ? AND alert_key = ?
+                    """,
+                    (selection or "", session_date, alert_key),
+                )
+
+    def deactivate_clean_leg_alerts(
+        self,
+        *,
+        except_keys: Optional[Sequence[str]] = None,
+        session_date: Optional[str] = None,
+    ) -> int:
+        """Mark active alerts inactive when the leg is no longer clean."""
+        session_date = session_date or _today()
+        keep = {str(k) for k in (except_keys or []) if str(k)}
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT alert_key FROM clean_leg_alerts
+                WHERE session_date = ? AND active = 1
+                """,
+                (session_date,),
+            ).fetchall()
+            dropped = [r["alert_key"] for r in rows if r["alert_key"] not in keep]
+            if not dropped:
+                return 0
+            placeholders = ",".join("?" for _ in dropped)
+            cur = conn.execute(
+                f"""
+                UPDATE clean_leg_alerts SET active = 0
+                WHERE session_date = ? AND alert_key IN ({placeholders})
+                """,
+                (session_date, *dropped),
+            )
+            return int(cur.rowcount or 0)
 
     # --- activity / scan history ---
 

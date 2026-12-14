@@ -14,6 +14,7 @@ from tt_elite_bot.guardrails import Guardrails
 from tt_elite_bot.h2h import H2HClient
 from tt_elite_bot.ledger import Ledger
 from tt_elite_bot.notifier import TelegramNotifier
+from tt_elite_bot.telegram_commands import TelegramCommandPoller
 from tt_elite_bot.placement import (
     REASON_DUPLICATE_LOCK,
     REASON_LEG_CONFLICT,
@@ -115,6 +116,10 @@ class DashboardService:
         self._auto_scan_next_at: Optional[datetime] = None
         self._auto_thread: Optional[threading.Thread] = None
         self._auto_stop = threading.Event()
+        self._telegram_clean_leg_alerts = bool(
+            self.base_settings.telegram_clean_leg_alerts
+        )
+        self._telegram_commands: Optional[TelegramCommandPoller] = None
 
         self._load_persisted_settings()
         self.ledger.log_activity("Dashboard service started", category="system")
@@ -202,6 +207,7 @@ class DashboardService:
                     else ExecutionMode.DRY_RUN
                 ),
                 "interval_minutes": self._auto_scan_interval,
+                "telegram_clean_leg_alerts": self._telegram_clean_leg_alerts,
             }
         )
 
@@ -214,6 +220,7 @@ class DashboardService:
                     **self._strategy_update_dict(strat),
                     "mode": ExecutionMode.LIVE if mode == "live" else ExecutionMode.DRY_RUN,
                     "interval_minutes": self._auto_scan_interval,
+                    "telegram_clean_leg_alerts": self._telegram_clean_leg_alerts,
                 }
             )
 
@@ -297,6 +304,14 @@ class DashboardService:
         except ValueError:
             self._auto_scan_interval = self.base_settings.interval_minutes
         self._confirm_live = raw.get("live_confirmed", "0") == "1"
+        if "telegram_clean_leg_alerts" in raw:
+            self._telegram_clean_leg_alerts = (
+                raw.get("telegram_clean_leg_alerts", "1") == "1"
+            )
+        else:
+            self._telegram_clean_leg_alerts = bool(
+                self.base_settings.telegram_clean_leg_alerts
+            )
         if "strategy_json" in raw:
             try:
                 data = json.loads(raw["strategy_json"])
@@ -324,6 +339,7 @@ class DashboardService:
                 auto_scan_interval_minutes=self._auto_scan_interval,
                 execution_mode=mode if mode in {"dry_run", "live"} else "dry_run",
                 live_confirmed=self._confirm_live and mode == "live",
+                telegram_clean_leg_alerts=self._telegram_clean_leg_alerts,
                 strategy=self._strategy_from_settings(self.base_settings),
             )
 
@@ -392,6 +408,20 @@ class DashboardService:
                 else:
                     self._auto_scan_next_at = None
                     self.ledger.log_activity("Auto-scan OFF", category="settings")
+
+            if patch.telegram_clean_leg_alerts is not None:
+                self._telegram_clean_leg_alerts = bool(
+                    patch.telegram_clean_leg_alerts
+                )
+                self.ledger.set_dashboard_setting(
+                    "telegram_clean_leg_alerts",
+                    "1" if self._telegram_clean_leg_alerts else "0",
+                )
+                self.ledger.log_activity(
+                    "Telegram clean-leg alerts "
+                    + ("ON" if self._telegram_clean_leg_alerts else "OFF"),
+                    category="settings",
+                )
 
             if patch.loss_streak_override is not None:
                 streak = int(patch.loss_streak_override)
@@ -1565,9 +1595,35 @@ class DashboardService:
                         "logged_legs": len(evaluated),
                     },
                 )
+                self._maybe_alert_clean_legs(
+                    result,
+                    status=out.status,
+                    reason=out.reason,
+                    booking_codes=booking_codes,
+                )
                 return out
         finally:
             h2h.close()
+
+    def _maybe_alert_clean_legs(
+        self,
+        result: StrategyResult,
+        *,
+        status: str,
+        reason: str,
+        booking_codes: Optional[list[str]] = None,
+    ) -> None:
+        """Best-effort clean-leg Telegram alert; never raises into the scan."""
+        try:
+            TelegramNotifier(self.effective_settings()).alert_clean_legs(
+                result,
+                self.ledger,
+                status=status,
+                reason=reason,
+                booking_codes=booking_codes or [],
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.error("Clean-leg alert hook failed: %s", exc, exc_info=True)
 
     def start_scan(self, *, background: bool = True) -> ScanStatusOut:
         if not self._scan_lock.acquire(blocking=False):
@@ -1990,9 +2046,21 @@ class DashboardService:
             self._ensure_auto_scan_thread()
             if self._auto_scan_next_at is None:
                 self._schedule_next_auto_scan()
+        self._ensure_telegram_commands()
+
+    def _ensure_telegram_commands(self) -> None:
+        """Start (or no-op restart) the Telegram getUpdates long-poller."""
+        if self._telegram_commands is None:
+            self._telegram_commands = TelegramCommandPoller(self, self.ledger)
+        self._telegram_commands.start()
 
     def shutdown(self) -> None:
         self._auto_stop.set()
+        if self._telegram_commands is not None:
+            try:
+                self._telegram_commands.stop()
+            except Exception as exc:  # pragma: no cover - best effort
+                logger.warning("Telegram command poller stop failed: %s", exc)
         self.ledger.log_activity("Dashboard service stopped", category="system")
 
     # ------------------------------------------------------------------ test helpers

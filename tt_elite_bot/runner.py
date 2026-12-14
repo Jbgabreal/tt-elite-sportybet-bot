@@ -114,6 +114,7 @@ class Runner:
 
                 if result.status == "PASS":
                     self.notifier.maybe_alert_pass(result)
+                    self._maybe_alert_clean_legs(result, booking_codes=[])
                     return RunReport(
                         status="PASS", strategy=result, messages=messages
                     )
@@ -133,6 +134,9 @@ class Runner:
                         balance = driver.read_balance_and_bets()
                     except SessionWallError as exc:
                         self.notifier.alert_session_wall(exc.kind, str(exc))
+                        self._maybe_alert_clean_legs(
+                            result, booking_codes=booking_codes
+                        )
                         return RunReport(
                             status="ABORT_SESSION",
                             strategy=result,
@@ -140,6 +144,7 @@ class Runner:
                             booking_codes=booking_codes,
                         )
 
+                self._maybe_alert_clean_legs(result, booking_codes=booking_codes)
                 return RunReport(
                     status="QUALIFY",
                     strategy=result,
@@ -148,6 +153,24 @@ class Runner:
                 )
         finally:
             h2h.close()
+
+    def _maybe_alert_clean_legs(
+        self,
+        result: StrategyResult,
+        *,
+        booking_codes: Optional[list[str]] = None,
+    ) -> None:
+        """Best-effort clean-leg Telegram alert; never raises into the scan."""
+        try:
+            self.notifier.alert_clean_legs(
+                result,
+                self.ledger,
+                status=result.status,
+                reason=result.reason,
+                booking_codes=booking_codes or [],
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.error("Clean-leg alert hook failed: %s", exc, exc_info=True)
 
     def _record_scan_audit(self, result: StrategyResult) -> None:
         """Persist PASS/QUALIFY window summary for later odds-band audits."""

@@ -66,6 +66,8 @@ def test_default_mode_is_dry_run(tmp_path: Path, monkeypatch) -> None:
     assert abs(s.stake_pct - 0.025) < 1e-9
     assert s.same_day_net_veto_max == -2
     assert s.fade_cold_opp_net_max == -2
+    assert s.telegram_clean_leg_alerts is True
+    assert s.telegram_commands_enabled is True
 
 
 def test_parse_ngn_balance() -> None:
