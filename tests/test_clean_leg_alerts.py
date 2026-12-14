@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import importlib
 import json
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
+import logging
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
@@ -16,6 +18,8 @@ from tt_elite_bot.notifier import (
     TelegramNotifier,
     clean_leg_alert_key,
     format_clean_legs_message,
+    format_kickoff_line,
+    load_zoneinfo,
     match_has_started,
     select_clean_legs_to_alert,
 )
@@ -320,3 +324,46 @@ def test_toronto_conversion_present_in_kickoff_line() -> None:
     assert "16:05 WAT" in text
     assert ZoneInfo("America/Toronto")  # import used / available
     assert "EST" in text or "EDT" in text
+
+
+def test_load_zoneinfo_falls_back_to_fixed_utc_offset(monkeypatch, caplog) -> None:
+    """Windows without tzdata must not crash — use fixed UTC+1 for Lagos."""
+
+    def _missing(_key: str) -> ZoneInfo:
+        raise ZoneInfoNotFoundError("No time zone found with key Africa/Lagos")
+
+    monkeypatch.setattr("tt_elite_bot.notifier.ZoneInfo", _missing)
+    with caplog.at_level(logging.WARNING, logger="tt_elite_bot.notifier"):
+        tz = load_zoneinfo(
+            "Africa/Lagos",
+            fallback_hours=1,
+            fallback_label="UTC+1 (WAT)",
+        )
+    assert isinstance(tz, timezone)
+    assert tz.utcoffset(None) == timedelta(hours=1)
+    assert any("Africa/Lagos" in r.message for r in caplog.records)
+
+    # Kickoff formatting still works with the fixed offset.
+    monkeypatch.setattr("tt_elite_bot.notifier.LAGOS_TZ", tz)
+    monkeypatch.setattr(
+        "tt_elite_bot.notifier.TORONTO_TZ",
+        timezone(timedelta(hours=-5)),
+    )
+    assert "16:05 WAT" in format_kickoff_line("16:05")
+
+
+def test_notifier_import_survives_missing_iana_zones(monkeypatch) -> None:
+    """Module import must not raise ZoneInfoNotFoundError (Windows crash)."""
+
+    def _missing(key: str) -> ZoneInfo:
+        raise ZoneInfoNotFoundError(f"No time zone found with key {key}")
+
+    monkeypatch.setattr("zoneinfo.ZoneInfo", _missing)
+    import tt_elite_bot.notifier as notifier_mod
+
+    reloaded = importlib.reload(notifier_mod)
+    assert reloaded.LAGOS_TZ.utcoffset(None) == timedelta(hours=1)
+    assert reloaded.TORONTO_TZ.utcoffset(None) == timedelta(hours=-5)
+    # Restore real zones for subsequent tests in this process.
+    monkeypatch.undo()
+    importlib.reload(notifier_mod)

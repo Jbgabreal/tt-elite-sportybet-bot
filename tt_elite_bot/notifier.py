@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from typing import Optional, Sequence
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
@@ -16,8 +16,47 @@ from tt_elite_bot.strategy import AccaTicket, CleanLeg, StrategyResult
 
 logger = logging.getLogger(__name__)
 
-LAGOS_TZ = ZoneInfo("Africa/Lagos")
-TORONTO_TZ = ZoneInfo("America/Toronto")
+
+def load_zoneinfo(
+    key: str,
+    *,
+    fallback_hours: int,
+    fallback_label: str,
+) -> tzinfo:
+    """
+    Resolve an IANA zone, or a fixed UTC offset when tzdata is missing.
+
+    Windows Python often ships without system zoneinfo; ``tzdata`` (pip) fixes
+    that, but a missing package must never crash dashboard import.
+    """
+    try:
+        return ZoneInfo(key)
+    except ZoneInfoNotFoundError as exc:
+        logger.warning(
+            "Timezone %s unavailable (%s); using fixed %s. "
+            "Install the tzdata package for full IANA zones.",
+            key,
+            exc,
+            fallback_label,
+        )
+        return timezone(timedelta(hours=fallback_hours))
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning(
+            "Timezone %s failed (%s); using fixed %s",
+            key,
+            exc,
+            fallback_label,
+        )
+        return timezone(timedelta(hours=fallback_hours))
+
+
+# Africa/Lagos is UTC+1 year-round (no DST). Toronto falls back to standard EST.
+LAGOS_TZ = load_zoneinfo(
+    "Africa/Lagos", fallback_hours=1, fallback_label="UTC+1 (WAT)"
+)
+TORONTO_TZ = load_zoneinfo(
+    "America/Toronto", fallback_hours=-5, fallback_label="UTC-5 (EST)"
+)
 CLEAN_LEG_ODDS_RESEND_DELTA = 0.05
 _HHMM_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 
