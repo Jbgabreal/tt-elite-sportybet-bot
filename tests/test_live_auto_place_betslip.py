@@ -313,6 +313,7 @@ def live_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         mode="dry_run",
         telegram_bot_token="",
         telegram_chat_id="",
+        site_timezone="America/Toronto",
     )
     state: dict[str, Any] = {"driver": None}
 
@@ -355,7 +356,7 @@ def _two_leg_ticket() -> AccaTicket:
                     "Lukaszewski, Mikolaj",
                     1.90,
                     mid="m2",
-                    start="23:30",
+                    start="18:00",
                     game_id="11733",
                 ),
                 reason="ok",

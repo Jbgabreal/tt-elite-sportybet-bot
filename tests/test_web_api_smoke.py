@@ -165,6 +165,7 @@ def api_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         mode="dry_run",
         telegram_bot_token="",
         telegram_chat_id="",
+        site_timezone="America/Toronto",
     )
     state: dict[str, Any] = {"driver": None}
 
@@ -182,11 +183,13 @@ def api_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 def _qualify_candidates() -> list[MatchCandidate]:
+    from tests.conftest import make_match
+
     return [
-        MatchCandidate("m1|a", "Alice", "Bob", "Alice", 1.80, "12:00"),
-        MatchCandidate("m1|b", "Alice", "Bob", "Bob", 1.99, "12:00"),
-        MatchCandidate("m2|a", "Cara", "Dan", "Cara", 1.90, "12:30"),
-        MatchCandidate("m2|b", "Cara", "Dan", "Dan", 1.95, "12:30"),
+        make_match("Alice", "Bob", "Alice", 1.80, mid="m1|a"),
+        make_match("Alice", "Bob", "Bob", 1.99, mid="m1|b"),
+        make_match("Cara", "Dan", "Cara", 1.90, mid="m2|a"),
+        make_match("Cara", "Dan", "Dan", 1.95, mid="m2|b"),
     ]
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,16 @@ import pytest
 from tt_elite_bot.config import Settings, load_settings
 from tt_elite_bot.ledger import Ledger
 from tt_elite_bot.strategy import MatchCandidate
+
+
+def _default_test_kickoff() -> str:
+    """
+    Kickoff ~3h ahead of local wall clock.
+
+    Site-tz midnight rollover treats clocks >12h ahead as "yesterday", so a
+    fixed ``23:59`` default fails morning runs. Stay inside the ±12h window.
+    """
+    return (datetime.now().astimezone() + timedelta(hours=3)).strftime("%H:%M")
 
 
 @pytest.fixture
@@ -38,6 +49,7 @@ def tmp_settings(tmp_path: Path) -> Settings:
         max_consecutive_losses=5,
         max_daily_bets=20,
         max_daily_loss_ngn=100_000,
+        site_timezone="America/Toronto",
     )
 
 
@@ -52,8 +64,8 @@ def make_match(
     selection: str,
     odds: float,
     *,
-    # Late default so kickoff-buffer filters do not flake on wall-clock time.
-    start: str = "23:59",
+    # Default stays inside the site-tz ±12h rollover window (see _default_test_kickoff).
+    start: str | None = None,
     mid: str | None = None,
     game_id: str | None = None,
     side_index: int | None = None,
@@ -67,7 +79,7 @@ def make_match(
         player_b=b,
         selection=selection,
         odds=odds,
-        start_time=start,
+        start_time=_default_test_kickoff() if start is None else start,
         game_id=game_id,
         side_index=side_index,
     )

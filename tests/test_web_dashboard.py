@@ -40,6 +40,7 @@ def web_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         telegram_bot_token="SECRET-TOKEN-DO-NOT-LEAK-123",
         telegram_chat_id="999001",
         mode="dry_run",
+        site_timezone="America/Toronto",
     )
     service = DashboardService(settings)
     app = create_app(settings, service=service)

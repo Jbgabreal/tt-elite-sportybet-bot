@@ -35,7 +35,7 @@ def _leg(
     *,
     mid: str = "m1",
     game_id: str = "100",
-    start: str = "23:59",
+    start: str | None = None,
     h2h_wr: float = 0.70,
     h2h_n: int = 10,
     same_day_net: int | None = 2,
@@ -90,7 +90,9 @@ def test_format_clean_legs_message_includes_required_fields() -> None:
     assert "PASS — Fewer than 2 clean legs qualify" in text
 
 
-def test_match_has_started_uses_lagos_clock() -> None:
+def test_match_has_started_uses_now_timezone_as_site_clock() -> None:
+    # When ``now`` carries a zone and no explicit site tz is passed, HH:MM is
+    # interpreted in that zone (keeps pinned unit tests deterministic).
     now = datetime(2026, 12, 14, 16, 10, tzinfo=LAGOS_TZ)
     assert match_has_started("16:05", now=now) is True
     assert match_has_started("16:15", now=now) is False
@@ -315,14 +317,18 @@ def test_select_uses_game_id_key(ledger: Ledger) -> None:
 
 
 def test_toronto_conversion_present_in_kickoff_line() -> None:
+    from tt_elite_bot.notifier import TORONTO_TZ
+
     text = format_clean_legs_message(
         [_leg(start="16:05")],
         status="PASS",
         reason="x",
+        tz=TORONTO_TZ,
     )
-    # Lagos 16:05 → Toronto 10:05 EST (winter) or 11:05 EDT (summer)
-    assert "16:05 WAT" in text
+    # Site/browser time is primary; Lagos is a converted secondary.
+    assert "Start: 16:05" in text
     assert ZoneInfo("America/Toronto")  # import used / available
+    assert "22:05 WAT" in text  # December EST (UTC-5) → WAT (UTC+1) = +6h
     assert "EST" in text or "EDT" in text
 
 
@@ -343,13 +349,13 @@ def test_load_zoneinfo_falls_back_to_fixed_utc_offset(monkeypatch, caplog) -> No
     assert tz.utcoffset(None) == timedelta(hours=1)
     assert any("Africa/Lagos" in r.message for r in caplog.records)
 
-    # Kickoff formatting still works with the fixed offset.
+    # Kickoff formatting still works when the site zone is the fixed offset.
     monkeypatch.setattr("tt_elite_bot.notifier.LAGOS_TZ", tz)
     monkeypatch.setattr(
         "tt_elite_bot.notifier.TORONTO_TZ",
         timezone(timedelta(hours=-5)),
     )
-    assert "16:05 WAT" in format_kickoff_line("16:05")
+    assert "16:05" in format_kickoff_line("16:05", tz=tz)
 
 
 def test_notifier_import_survives_missing_iana_zones(monkeypatch) -> None:

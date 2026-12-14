@@ -168,6 +168,7 @@ def filter_legs_ready_for_placement(
             leg.match.start_time,
             min_minutes=min_minutes,
             now=now,
+            settings=settings,
         ):
             continue
         out.append(leg)

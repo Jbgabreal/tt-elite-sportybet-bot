@@ -139,6 +139,11 @@ class Settings(BaseSettings):
     # minutes of now. SportyBet locks Winner cells shortly before start.
     min_minutes_to_start_for_placement: int = 2
 
+    # IANA zone for SportyBet HH:MM kickoff times as shown in the headed browser.
+    # SportyBet renders start times in the machine's local zone (not Lagos).
+    # Empty → detect local zone (fallback America/Toronto on Windows).
+    site_timezone: str = ""
+
     # Configurable SportyBet Place-decline toast/error patterns (regex fragments).
     # Comma-separated via env PLACE_DECLINE_PATTERNS; empty uses built-in defaults.
     place_decline_patterns: str = (
@@ -199,4 +204,10 @@ def load_settings(**overrides: object) -> Settings:
     """Load settings, applying optional keyword overrides (useful in tests)."""
     settings = Settings(**overrides)  # type: ignore[arg-type]
     settings.ensure_dirs()
+    try:
+        from tt_elite_bot.notifier import configure_site_timezone
+
+        configure_site_timezone(settings.site_timezone)
+    except Exception:
+        pass
     return settings

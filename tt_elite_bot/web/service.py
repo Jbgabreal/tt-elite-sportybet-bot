@@ -100,6 +100,12 @@ class DashboardService:
         runner_scan: Optional[Callable[[], ScanResultOut]] = None,
     ) -> None:
         self.base_settings = settings or load_settings()
+        try:
+            from tt_elite_bot.notifier import configure_site_timezone
+
+            configure_site_timezone(self.base_settings.site_timezone)
+        except Exception:
+            pass
         self.ledger = Ledger(self.base_settings.sqlite_path)
         self._driver_factory = driver_factory or (
             lambda s, headed=True: SportyBetDriver(s, headed=headed)
@@ -1931,7 +1937,11 @@ class DashboardService:
         buffer = int(
             getattr(settings, "min_minutes_to_start_for_placement", 2) or 2
         )
-        if match_too_close_to_start(kickoff, min_minutes=float(buffer)):
+        if match_too_close_to_start(
+            kickoff,
+            min_minutes=float(buffer),
+            settings=settings,
+        ):
             return f"kickoff within {buffer} min (start={kickoff})"
         return None
 
