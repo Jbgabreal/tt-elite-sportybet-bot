@@ -408,18 +408,40 @@ class TelegramNotifier:
         ticket: AccaTicket,
         mode: str,
         dry_run: bool,
+        kind: Optional[str] = None,
     ) -> bool:
         """Booking Code + exact NGN stake at the top of qualifying alerts."""
-        lines = [
-            f"<b>BOOKING CODE: {booking_code}</b>",
-            f"<b>STAKE: ₦{stake_ngn:,.2f}</b> (risk share={ticket.stake_share:.0%})",
-            "",
-            f"Mode: <code>{mode}</code>{' (DRY-RUN — zero money placed)' if dry_run else ''}",
-            f"Total odds: <b>{ticket.total_odds:.2f}</b>",
-            f"Ticket: {ticket.label}",
-            "",
-            "<b>Legs</b>:",
-        ]
+        is_test = (kind or mode or "").strip().lower() == "test_single"
+        lines: list[str] = []
+        if is_test:
+            lines.append("<b>TEST SINGLE</b>")
+            lines.append("")
+        lines.extend(
+            [
+                f"<b>BOOKING CODE: {booking_code}</b>",
+                (
+                    f"<b>STAKE: ₦{stake_ngn:,.2f}</b>"
+                    if is_test
+                    else (
+                        f"<b>STAKE: ₦{stake_ngn:,.2f}</b> "
+                        f"(risk share={ticket.stake_share:.0%})"
+                    )
+                ),
+                "",
+                (
+                    f"Mode: <code>test_single</code> (manual live proof — real money)"
+                    if is_test
+                    else (
+                        f"Mode: <code>{mode}</code>"
+                        f"{' (DRY-RUN — zero money placed)' if dry_run else ''}"
+                    )
+                ),
+                f"Total odds: <b>{ticket.total_odds:.2f}</b>",
+                f"Ticket: {ticket.label}",
+                "",
+                "<b>Legs</b>:",
+            ]
+        )
         for leg in ticket.legs:
             lines.append(
                 f"• {leg.selection} @ {leg.odds:.2f} "

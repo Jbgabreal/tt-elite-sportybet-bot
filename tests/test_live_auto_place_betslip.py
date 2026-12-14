@@ -262,6 +262,7 @@ class TrackingFakeDriver:
         drift_checker,
         expected_total_odds: float,
         navigate: bool = True,
+        min_total_odds: float | None = None,
     ) -> PlaceResult:
         self.place_calls += 1
         # Exercise drift checker the same way the real driver does.
@@ -279,6 +280,7 @@ class TrackingFakeDriver:
             slip_total_odds=expected_total_odds,
             slip_stake=stake_ngn,
             planned_stake=stake_ngn,
+            min_total_odds=min_total_odds,
         )
         if not drift.ok or self.place_aborted:
             return PlaceResult(

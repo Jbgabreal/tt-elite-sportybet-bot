@@ -581,6 +581,19 @@ class Ledger:
                 ),
             )
 
+    def get_ticket_mode(self, ticket_id: str) -> Optional[str]:
+        """Return the ticket ``mode`` (live / dry_run / paper / test_single)."""
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT mode FROM tickets WHERE ticket_id = ?", (ticket_id,)
+            ).fetchone()
+            if not row:
+                return None
+            keys = row.keys()
+            if "mode" not in keys:
+                return None
+            return (row["mode"] or "").strip() or None
+
     def settle_ticket(self, ticket_id: str, result: str) -> SettledTicket:
         if result not in {"win", "loss", "void"}:
             raise ValueError(f"Invalid result: {result}")
@@ -1809,6 +1822,7 @@ class Ledger:
             out: list[dict[str, Any]] = []
             for r in rows:
                 keys = r.keys()
+                mode = (r["mode"] if "mode" in keys else None) or "dry_run"
                 out.append(
                     {
                         "ticket_id": r["ticket_id"],
@@ -1828,7 +1842,9 @@ class Ledger:
                         "odds_drift": (
                             r["odds_drift"] if "odds_drift" in keys else None
                         ),
-                        "mode": (r["mode"] if "mode" in keys else None) or "dry_run",
+                        "mode": mode,
+                        # Alias for UI / watchers: test singles use mode=test_single.
+                        "kind": mode,
                         "outcome": r["outcome"] if "outcome" in keys else None,
                     }
                 )
@@ -1853,7 +1869,7 @@ class Ledger:
         with self._conn() as conn:
             rows = conn.execute(
                 """
-                SELECT result, stake_ngn, total_odds, status
+                SELECT result, stake_ngn, total_odds, status, mode
                 FROM tickets
                 """
             ).fetchall()
@@ -1863,19 +1879,38 @@ class Ledger:
         voids = 0
         staked = 0.0
         pnl = 0.0
+        test_open = 0
+        test_wins = 0
+        test_losses = 0
+        test_staked = 0.0
+        test_pnl = 0.0
         for r in rows:
+            keys = r.keys()
+            mode = (r["mode"] if "mode" in keys else None) or ""
+            is_test = mode == "test_single"
             stake = float(r["stake_ngn"])
             odds = float(r["total_odds"])
             if r["status"] == "open" or r["result"] is None:
                 open_count += 1
+                if is_test:
+                    test_open += 1
                 continue
             staked += stake
+            if is_test:
+                test_staked += stake
             if r["result"] == "win":
                 wins += 1
-                pnl += stake * (odds - 1.0)
+                credit = stake * (odds - 1.0)
+                pnl += credit
+                if is_test:
+                    test_wins += 1
+                    test_pnl += credit
             elif r["result"] == "loss":
                 losses += 1
                 pnl -= stake
+                if is_test:
+                    test_losses += 1
+                    test_pnl -= stake
             else:
                 voids += 1
         return {
@@ -1885,6 +1920,13 @@ class Ledger:
             "voids": voids,
             "staked_ngn": round(staked, 2),
             "pnl_ngn": round(pnl, 2),
+            "test_single": {
+                "open_tickets": test_open,
+                "wins": test_wins,
+                "losses": test_losses,
+                "staked_ngn": round(test_staked, 2),
+                "pnl_ngn": round(test_pnl, 2),
+            },
         }
 
     def settle_scan_leg_outcome(

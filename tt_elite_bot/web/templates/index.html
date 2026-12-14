@@ -42,6 +42,16 @@
           <button class="primary" id="btn-login" type="button">Open SportyBet Login</button>
           <button class="secondary" id="btn-refresh" type="button">Refresh Balance &amp; Tickets</button>
         </div>
+        <div class="field-grid" style="margin-top:0.85rem">
+          <div class="field">
+            <label for="test-single-stake">Test Single stake (₦)</label>
+            <input id="test-single-stake" type="number" min="100" max="2000" step="50" value="600" />
+          </div>
+          <div class="actions" style="align-items:flex-end">
+            <button class="secondary" id="btn-test-single" type="button">Place Test Single</button>
+          </div>
+        </div>
+        <p class="hint" id="test-single-result" style="margin-top:0.5rem"></p>
         <p class="hint" id="session-detail" style="margin-top:0.75rem"></p>
       </section>
 

@@ -1173,14 +1173,22 @@ class SportyBetDriver:
         legs: list[CleanLeg],
         slip_legs: list[dict[str, Any]],
         slip_total: float,
+        *,
+        min_total_odds: float | None = None,
     ) -> list[str]:
         """
         Accept-Changes gate: every live leg in 1.45–1.99 (hard 2.00+ cap)
         and combined total ≥ min_acca_odds. Does not apply scanned drift here —
         that remains the separate pre-confirm drift check.
+
+        Pass ``min_total_odds`` (e.g. 1.0) for single-leg test placements.
         """
         reasons: list[str] = []
-        min_total = float(getattr(self.settings, "min_acca_odds", 3.0) or 3.0)
+        min_total = (
+            float(min_total_odds)
+            if min_total_odds is not None
+            else float(getattr(self.settings, "min_acca_odds", 3.0) or 3.0)
+        )
         expected_by_sel = {
             (leg.selection or "").strip().lower(): leg for leg in legs
         }
@@ -1208,7 +1216,10 @@ class SportyBetDriver:
         return reasons
 
     def try_accept_odds_changes(
-        self, legs: list[CleanLeg]
+        self,
+        legs: list[CleanLeg],
+        *,
+        min_total_odds: float | None = None,
     ) -> tuple[bool, Optional[PlaceResult]]:
         """
         Handle SportyBet odds-changed / Accept Changes during placement.
@@ -1233,7 +1244,10 @@ class SportyBetDriver:
                     slip_legs[i]["selection"] = leg.selection
 
         reasons = self._validate_slip_bands_for_accept(
-            legs, slip_legs, float(slip_total or 0)
+            legs,
+            slip_legs,
+            float(slip_total or 0),
+            min_total_odds=min_total_odds,
         )
         if reasons:
             shot = self.save_placement_failure_artifacts("odds_change_reject")
@@ -2441,11 +2455,15 @@ class SportyBetDriver:
         drift_checker,
         expected_total_odds: float,
         navigate: bool = True,
+        min_total_odds: float | None = None,
     ) -> PlaceResult:
         """
         Live placement with pre-confirm odds-drift abort.
         drift_checker(expected_legs, slip_legs, slip_total_odds, slip_stake, planned_stake)
         → object with .ok and .reasons
+
+        Pass ``min_total_odds`` (e.g. 1.0) for single-leg test placements that
+        cannot clear the multi-leg acca floor.
         """
         if navigate:
             self.ensure_on_tt_elite_page(force=True)
@@ -2480,7 +2498,9 @@ class SportyBetDriver:
 
         # Odds may have changed while the slip was building — Accept when still
         # inside the allowed band / min total (PR #20 only covered clear_betslip).
-        accepted_pre, abort_pre = self.try_accept_odds_changes(legs)
+        accepted_pre, abort_pre = self.try_accept_odds_changes(
+            legs, min_total_odds=min_total_odds
+        )
         if abort_pre is not None:
             return abort_pre
         if accepted_pre:
@@ -2524,6 +2544,7 @@ class SportyBetDriver:
             slip_total_odds=slip_total or expected_total_odds,
             slip_stake=slip_stake or stake_ngn,
             planned_stake=stake_ngn,
+            min_total_odds=min_total_odds,
         )
         if not drift.ok:
             shot = self.save_placement_failure_artifacts("odds_drift_abort")
@@ -2574,7 +2595,9 @@ class SportyBetDriver:
 
         # Post-Place odds-changed prompt: Accept (if still placeable) and retry
         # Place Bet once — never treat a successful Accept as failure.
-        accepted_post, abort_post = self.try_accept_odds_changes(legs)
+        accepted_post, abort_post = self.try_accept_odds_changes(
+            legs, min_total_odds=min_total_odds
+        )
         if abort_post is not None:
             abort_post.place_clicked = True
             return abort_post
@@ -2612,7 +2635,9 @@ class SportyBetDriver:
                         slip_legs2[i]["match_id"] = leg.match_id
                         slip_legs2[i]["selection"] = leg.selection
                 # Accept Changes may appear again on the confirm step.
-                accepted_confirm, abort_confirm = self.try_accept_odds_changes(legs)
+                accepted_confirm, abort_confirm = self.try_accept_odds_changes(
+                    legs, min_total_odds=min_total_odds
+                )
                 if abort_confirm is not None:
                     abort_confirm.place_clicked = True
                     return abort_confirm
@@ -2628,6 +2653,7 @@ class SportyBetDriver:
                     slip_total_odds=slip_total2 or slip_total,
                     slip_stake=slip_stake2 or slip_stake or stake_ngn,
                     planned_stake=stake_ngn,
+                    min_total_odds=min_total_odds,
                 )
                 if not drift2.ok:
                     shot = self.save_placement_failure_artifacts(
