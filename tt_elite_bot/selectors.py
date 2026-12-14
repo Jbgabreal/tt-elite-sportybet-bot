@@ -268,9 +268,35 @@ class SportyBetSelectors:
     )
     betslip_odds: str = "[class*='odds'], [class*='odd-value']"
     betslip_total_odds: str = "text=/Total Odds|total odds/i >> xpath=.."
+    # SportyBet NG live DOM (Dec 2026): ``#j_stake_0 input.m-input`` under
+    # ``.m-stake`` with placeholder ``min. 10`` (type="input", not tel/text).
+    stake_input_css: tuple[str, ...] = (
+        "[id^='j_stake_'] input",
+        ".m-stake input.m-input",
+        ".m-stake input",
+        "input.m-input.fs-exclude",
+        "input[placeholder*='min.']",
+        "input[class*='stake']",
+        "input[placeholder*='Stake']",
+        "input[type='tel'][class*='amount']",
+    )
+    # Comma CSS list kept for ``as_dict`` / page.locator callers.
     stake_input: str = (
-        "input[class*='stake'], input[placeholder*='Stake'], "
+        "[id^='j_stake_'] input, "
+        ".m-stake input.m-input, "
+        ".m-stake input, "
+        "input.m-input.fs-exclude, "
+        "input[placeholder*='min.'], "
+        "input[class*='stake'], "
+        "input[placeholder*='Stake'], "
         "input[type='tel'][class*='amount']"
+    )
+    stake_error_tips: str = (
+        ".m-error-tips, [class*='m-error-tips'], [class*='error-tips']"
+    )
+    potential_win: str = (
+        "[class*='potential-win'], [class*='PotentialWin'], "
+        "[class*='potential'], [class*='to-win'], [class*='towin']"
     )
 
     # Clear slip: text labels OR CSS hooks — composed with .or_()
@@ -367,14 +393,30 @@ class SportyBetSelectors:
         "[class*='share-code']",
     )
     booking_code_text_re: str = r"^[A-Z0-9]{6}$"
+    # Booking Code popup that overlays the betslip after Book Bet.
+    booking_modal_css: tuple[str, ...] = (
+        "[class*='booking-modal']",
+        "[class*='bookingModal']",
+        "[class*='booking'][class*='modal']",
+        "[class*='modal'][class*='booking']",
+        "[class*='share-code-modal']",
+        "[data-op='bookingModal']",
+        "#booking-modal",
+    )
     # Close the booking-code modal after capturing the code (text OR CSS).
     booking_modal_close_text_re: str = r"^Close$|^OK$|^Done$|^Got it$"
     booking_modal_close_css: tuple[str, ...] = (
         "[class*='booking'] [class*='close']",
         "[class*='booking-modal'] [class*='close']",
+        "[class*='booking-modal'] [class*='icon-close']",
+        "[class*='bookingModal'] [class*='close']",
         "[class*='modal'][class*='booking'] button",
+        "[class*='modal'][class*='booking'] [class*='close']",
         ".booking-modal .modal-close",
+        ".booking-modal button[aria-label*='close' i]",
+        "[class*='booking-modal'] button[aria-label*='close' i]",
         "[class*='modal'] button[aria-label*='close' i]",
+        "[data-op='closeBookingModal']",
     )
     # Cookie / promo overlays that can cover the betslip Book control.
     overlay_dismiss_text_re: str = (
@@ -411,6 +453,11 @@ class SportyBetSelectors:
         return locate_any(
             page, css=self.balance_css, text_re=self.balance_text_re
         )
+
+    def locate_stake_input(self, page: Any, *, root: Any = None):
+        """Stake amount field; prefer ``root`` = betslip panel when available."""
+        target = root if root is not None else page
+        return locate_any(target, css=self.stake_input_css)
 
     def locate_remove_all(self, page: Any):
         return locate_any(
@@ -459,9 +506,13 @@ class SportyBetSelectors:
             page, css=self.booking_code_css, text_re=self.booking_code_text_re
         )
 
-    def locate_booking_modal_close(self, page: Any):
+    def locate_booking_modal(self, page: Any):
+        return locate_any(page, css=self.booking_modal_css)
+
+    def locate_booking_modal_close(self, page: Any, *, root: Any = None):
+        target = root if root is not None else page
         return locate_any(
-            page,
+            target,
             css=self.booking_modal_close_css,
             text_re=self.booking_modal_close_text_re,
         )

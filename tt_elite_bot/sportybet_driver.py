@@ -628,31 +628,48 @@ class SportyBetDriver:
         )
         return False
 
-    def _header_looks_logged_out(self) -> bool:
-        """
-        True only when the header shows logged-out CTAs and no balance.
-
-        Requires Login and/or Register visible with no balance node — never
-        treat a greyed Loading betslip alone as signed out.
-        """
+    def _header_looks_logged_in(self) -> bool:
+        """True when header balance or My Account proves an authenticated session."""
         sel = self.selectors
         try:
-            balance_visible = False
-            try:
-                bal = sel.locate_balance(self.page)
-                if bal.count() > 0:
-                    try:
-                        balance_visible = bal.first.is_visible()
-                    except Exception:
-                        balance_visible = True
-            except Exception:
-                balance_visible = False
-            if balance_visible:
+            bal = sel.locate_balance(self.page)
+            if bal.count() > 0:
+                try:
+                    if bal.first.is_visible():
+                        return True
+                except Exception:
+                    return True
+        except Exception:
+            pass
+        try:
+            account = self.page.get_by_text(
+                re.compile(r"^My Account$|^Account$", re.I)
+            )
+            if account.count() > 0:
+                try:
+                    if account.first.is_visible():
+                        return True
+                except Exception:
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _header_looks_logged_out(self) -> bool:
+        """
+        True only when the header shows logged-out CTAs and no signed-in chrome.
+
+        Requires Login and/or Register visible with no balance / My Account —
+        never treat a greyed Loading betslip alone as signed out.
+        """
+        try:
+            # Positive signed-in signals win even if a stray "Login" string exists.
+            if self._header_looks_logged_in():
                 return False
 
             login_visible = False
             try:
-                login = self.page.locator(sel.login_button)
+                login = self.page.locator(self.selectors.login_button)
                 login_visible = login.count() > 0 and login.first.is_visible()
             except Exception:
                 login_visible = False
@@ -668,7 +685,7 @@ class SportyBetDriver:
             except Exception:
                 register_visible = False
 
-            return bool(login_visible or register_visible) and not balance_visible
+            return bool(login_visible or register_visible)
         except Exception:
             return False
 
@@ -676,6 +693,17 @@ class SportyBetDriver:
         """Return wall kind if signed out / captcha / OTP, else None."""
         # Never classify logout while the slip is still hydrating.
         self.wait_for_betslip_loading(timeout_s=12.0)
+        # Balance / My Account while Loading was clearing → stay logged in.
+        if self._header_looks_logged_in():
+            # Still surface captcha/OTP if those walls are up.
+            pass
+        else:
+            # If still loading after wait, do not invent a logout.
+            if self._betslip_is_loading():
+                logger.info(
+                    "Betslip still Loading after wait; skipping signed-out check"
+                )
+                return None
         sel = self.selectors
         try:
             if self.page.locator(sel.captcha_wall).count() > 0:
@@ -689,7 +717,7 @@ class SportyBetDriver:
                     return "otp"
         except Exception:
             pass
-        # Login/Register CTAs visible while balance missing → signed out
+        # Login/Register CTAs visible while signed-in chrome missing → signed out
         try:
             if self._header_looks_logged_out():
                 return "signed_out"
@@ -702,10 +730,41 @@ class SportyBetDriver:
         Abort on captcha/OTP/signed-out after the betslip finishes loading.
 
         On a signed-out signal, reload once and re-check the header before
-        declaring LOGOUT. A Loading betslip alone must never count as logout.
+        declaring LOGOUT. A Loading betslip alone must never count as logout;
+        visible balance or My Account always counts as logged in.
         """
+        self.wait_for_betslip_loading(timeout_s=12.0)
+        if self._header_looks_logged_in() and not self._betslip_is_loading():
+            # Fast path: authenticated chrome + slip ready — only captcha/OTP abort.
+            wall = None
+            sel = self.selectors
+            try:
+                if self.page.locator(sel.captcha_wall).count() > 0:
+                    if self.page.locator(sel.captcha_wall).first.is_visible():
+                        wall = "captcha"
+            except Exception:
+                pass
+            if wall is None:
+                try:
+                    if self.page.locator(sel.otp_wall).count() > 0:
+                        if self.page.locator(sel.otp_wall).first.is_visible():
+                            wall = "otp"
+                except Exception:
+                    pass
+            if wall is None:
+                return
+            label = f"session_wall_{wall}"
+            self.screenshot(label)
+            raise SessionWallError(wall, "Re-authenticate with --login")
+
         wall = self.detect_session_wall()
         if wall == "signed_out":
+            # Never abort logout while balance / My Account is visible.
+            if self._header_looks_logged_in():
+                logger.info(
+                    "Skipping LOGOUT: header balance / My Account still visible"
+                )
+                return
             logger.warning(
                 "Possible signed-out state; reloading once before confirming LOGOUT"
             )
@@ -715,7 +774,10 @@ class SportyBetDriver:
             except Exception as exc:
                 logger.debug("Session re-check reload failed: %s", exc)
             self.wait_for_betslip_loading(timeout_s=12.0)
-            # After reload: confirm logout only from header Login/Register + no balance.
+            if self._header_looks_logged_in():
+                logger.info("Session restored after reload (balance/My Account)")
+                return
+            # After reload: confirm logout only from header Login/Register.
             # Still abort on captcha/OTP if those appear.
             wall = None
             sel = self.selectors
@@ -1670,31 +1732,149 @@ class SportyBetDriver:
             self.wait_for_betslip_loading(timeout_s=10.0)
         return False
 
-    def _close_booking_modal(self) -> None:
-        """Dismiss the Booking Code modal if it is still open."""
+    def _booking_code_modal_visible(self) -> bool:
+        """True when the Booking Code popup is still overlaying the page."""
+        try:
+            modal = self.selectors.locate_booking_modal(self.page)
+            for i in range(min(modal.count(), 6)):
+                try:
+                    if modal.nth(i).is_visible():
+                        return True
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        # Fallback: Booking Code label + 6-char code chrome without panel click.
+        try:
+            label = self.page.get_by_text(
+                re.compile(r"^Booking Code$|^Your Code$", re.I)
+            )
+            if label.count() > 0 and label.first.is_visible():
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _click_booking_modal_close_once(self) -> bool:
+        """One dismiss attempt: modal × / Close / OK, else Escape."""
+        modal = None
+        try:
+            modals = self.selectors.locate_booking_modal(self.page)
+            for i in range(min(modals.count(), 4)):
+                cand = modals.nth(i)
+                try:
+                    if cand.is_visible():
+                        modal = cand
+                        break
+                except Exception:
+                    continue
+        except Exception:
+            modal = None
+
+        # Prefer close controls scoped inside the booking modal.
+        if modal is not None:
+            try:
+                scoped = self.selectors.locate_booking_modal_close(
+                    self.page, root=modal
+                )
+                if self._click_first_visible(scoped, timeout=1800):
+                    return True
+            except Exception as exc:
+                logger.debug("Scoped booking-modal close skipped: %s", exc)
+            try:
+                x_btn = modal.get_by_text(re.compile(r"^[×x✕✖]$"))
+                if self._click_first_visible(x_btn, timeout=1200):
+                    return True
+            except Exception:
+                pass
+            try:
+                icons = modal.locator(
+                    "[class*='close'], [class*='icon-close'], "
+                    "button[aria-label*='close' i], svg"
+                )
+                if self._click_first_visible(icons, timeout=1200):
+                    return True
+            except Exception:
+                pass
+
         try:
             loc = self.selectors.locate_booking_modal_close(self.page)
             if self._click_first_visible(loc, timeout=2000):
-                time.sleep(0.3)
-                return
+                return True
         except Exception as exc:
             logger.debug("Booking modal close via selector skipped: %s", exc)
+
         # Text fallback — avoid bare × which collides with betslip leg removes.
         try:
             close_txt = self.page.get_by_text(
-                re.compile(r"^Close$|^OK$|^Done$", re.I)
+                re.compile(r"^Close$|^OK$|^Done$|^Got it$", re.I)
             )
             if self._click_first_visible(close_txt, timeout=1500):
-                time.sleep(0.3)
-                return
+                return True
         except Exception as exc:
             logger.debug("Booking modal text close skipped: %s", exc)
-        # Escape is a safe no-op when no modal is focused.
+
         try:
             self.page.keyboard.press("Escape")
-            time.sleep(0.2)
+            return True
         except Exception:
-            pass
+            return False
+
+    def _close_booking_modal(
+        self,
+        *,
+        wait_for_stake: bool = False,
+        timeout_s: float = 8.0,
+    ) -> bool:
+        """
+        Dismiss the Booking Code modal if open.
+
+        Retries Close/×/OK then Escape until the modal is gone. When
+        ``wait_for_stake`` is True, also waits until the betslip stake input
+        is visible again (modal no longer blocking Place Bet).
+        """
+        deadline = time.time() + max(1.0, float(timeout_s))
+        while time.time() < deadline:
+            if self._booking_code_modal_visible():
+                self._click_booking_modal_close_once()
+                time.sleep(0.25)
+                continue
+
+            if not wait_for_stake:
+                return True
+            # Modal gone — ensure stake field is interactable.
+            try:
+                sloc = self._locate_stake_input()
+                if sloc is not None and sloc.count() > 0:
+                    try:
+                        if sloc.first.is_visible():
+                            return True
+                    except Exception:
+                        return True
+            except Exception:
+                pass
+            time.sleep(0.2)
+
+        gone = not self._booking_code_modal_visible()
+        if not gone:
+            logger.warning(
+                "Booking Code modal still visible after %.1fs dismiss attempts",
+                timeout_s,
+            )
+            return False
+        if wait_for_stake:
+            try:
+                sloc = self._locate_stake_input()
+                if sloc is not None and sloc.count() > 0 and sloc.first.is_visible():
+                    return True
+            except Exception:
+                pass
+            logger.warning(
+                "Booking modal closed but stake input not visible after %.1fs",
+                timeout_s,
+            )
+            return False
+        return True
 
     def _betslip_selection_count(self) -> int:
         """Best-effort count of selections currently in the betslip."""
@@ -2176,8 +2356,8 @@ class SportyBetDriver:
 
         stake = 0.0
         try:
-            sloc = self.page.locator(self.selectors.stake_input)
-            if sloc.count() > 0:
+            sloc = self._locate_stake_input()
+            if sloc is not None and sloc.count() > 0:
                 val = sloc.first.input_value(timeout=2000)
                 stake = float(re.sub(r"[^\d.]", "", val) or 0)
         except Exception:
@@ -2185,13 +2365,187 @@ class SportyBetDriver:
 
         return legs, round(total_odds, 4), stake
 
-    def set_stake(self, stake_ngn: float) -> None:
-        """Fill stake input — only required for live ``place_bet``, not Booking Code."""
-        sloc = self.page.locator(self.selectors.stake_input)
-        if sloc.count() == 0:
+    def _locate_stake_input(self) -> Any | None:
+        """Stake field scoped to the betslip panel when possible."""
+        try:
+            self._ensure_betslip_panel_ready()
+        except Exception:
+            pass
+        panel = self._betslip_panel()
+        try:
+            if panel is not None:
+                loc = self.selectors.locate_stake_input(self.page, root=panel)
+                if loc.count() > 0:
+                    return loc
+                # Direct CSS fallback on the panel (comma list).
+                loc2 = panel.locator(self.selectors.stake_input)
+                if loc2.count() > 0:
+                    return loc2
+        except Exception as exc:
+            logger.debug("Panel-scoped stake locate skipped: %s", exc)
+        try:
+            loc = self.selectors.locate_stake_input(self.page)
+            if loc.count() > 0:
+                return loc
+        except Exception:
+            pass
+        try:
+            loc = self.page.locator(self.selectors.stake_input)
+            if loc.count() > 0:
+                return loc
+        except Exception:
+            pass
+        return None
+
+    def _stake_error_text(self) -> str:
+        """Visible ``.m-error-tips`` text under the stake block, else empty."""
+        try:
+            panel = self._betslip_panel()
+            root = panel if panel is not None else self.page
+            tips = root.locator(self.selectors.stake_error_tips)
+            if tips.count() <= 0:
+                return ""
+            for i in range(min(tips.count(), 4)):
+                tip = tips.nth(i)
+                try:
+                    if not tip.is_visible():
+                        continue
+                except Exception:
+                    continue
+                text = (tip.inner_text(timeout=800) or "").strip()
+                if text:
+                    return text
+        except Exception as exc:
+            logger.debug("Stake error-tips probe skipped: %s", exc)
+        return ""
+
+    def _read_potential_win(self) -> Optional[float]:
+        """Best-effort Potential Win amount from the betslip footer."""
+        try:
+            panel = self._betslip_panel()
+            root = panel if panel is not None else self.page
+            # Prefer a numeric sibling near the Potential Win label.
+            label = root.get_by_text(re.compile(r"Potential Win", re.I))
+            if label.count() > 0:
+                try:
+                    block = label.first.locator("xpath=..")
+                    text = block.inner_text(timeout=1000) or ""
+                except Exception:
+                    text = label.first.inner_text(timeout=1000) or ""
+                nums = re.findall(r"\d[\d,]*(?:\.\d+)?", text.replace(",", ""))
+                if nums:
+                    return float(nums[-1])
+            loc = root.locator(self.selectors.potential_win)
+            if loc.count() > 0:
+                text = loc.first.inner_text(timeout=1000) or ""
+                nums = re.findall(r"\d[\d,]*(?:\.\d+)?", text.replace(",", ""))
+                if nums:
+                    return float(nums[-1])
+        except Exception as exc:
+            logger.debug("Potential Win read skipped: %s", exc)
+        return None
+
+    def set_stake(self, stake_ngn: float) -> Optional[float]:
+        """
+        Fill the SportyBet NG Vue stake input (``.m-stake #j_stake_* input``).
+
+        Uses an integer string (no ``.00``), dispatches input/change/blur, then
+        verifies ``input_value`` and that ``.m-error-tips`` is empty/hidden.
+        Returns Potential Win when readable.
+
+        Dismisses any leftover Booking Code modal first — it overlays the
+        betslip and blocks the stake field after Book Bet.
+        """
+        self.wait_for_betslip_loading(timeout_s=8.0)
+        self._close_booking_modal(wait_for_stake=True, timeout_s=8.0)
+        sloc = self._locate_stake_input()
+        if sloc is None or sloc.count() == 0:
             raise RuntimeError("Stake input not found")
-        sloc.first.fill("")
-        sloc.first.fill(f"{stake_ngn:.2f}")
+        amount = str(int(round(float(stake_ngn))))
+        el = sloc.first
+        try:
+            el.scroll_into_view_if_needed(timeout=2000)
+        except Exception:
+            pass
+        try:
+            el.click(timeout=3000)
+        except Exception:
+            try:
+                el.click(timeout=3000, force=True)
+            except Exception as exc:
+                logger.debug("Stake click soft-failed: %s", exc)
+
+        # Prefer select-all + type so Vue watchers fire; fall back to JS set.
+        typed_ok = False
+        try:
+            el.press("ControlOrMeta+a")
+            el.type(amount, delay=15)
+            typed_ok = True
+        except Exception as exc:
+            logger.debug("Stake type path skipped: %s", exc)
+
+        if not typed_ok:
+            try:
+                el.fill(amount)
+                typed_ok = True
+            except Exception as exc:
+                logger.debug("Stake fill path skipped: %s", exc)
+
+        # Vue / custom input: set value + dispatch events explicitly.
+        try:
+            el.evaluate(
+                """(node, value) => {
+                    node.focus();
+                    const proto = Object.getOwnPropertyDescriptor(
+                        window.HTMLInputElement.prototype, 'value'
+                    );
+                    if (proto && proto.set) {
+                        proto.set.call(node, value);
+                    } else {
+                        node.value = value;
+                    }
+                    node.dispatchEvent(new Event('input', { bubbles: true }));
+                    node.dispatchEvent(new Event('change', { bubbles: true }));
+                    node.blur();
+                    node.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
+                }""",
+                amount,
+            )
+        except Exception as exc:
+            logger.debug("Stake JS value set skipped: %s", exc)
+            try:
+                el.press("Tab")
+            except Exception:
+                pass
+
+        time.sleep(0.2)
+        try:
+            got_raw = el.input_value(timeout=2000) or ""
+        except Exception:
+            got_raw = ""
+        got = re.sub(r"[^\d.]", "", got_raw)
+        try:
+            got_int = int(float(got)) if got else -1
+        except ValueError:
+            got_int = -1
+        if got_int != int(amount):
+            raise RuntimeError(
+                f"Stake input did not accept value {amount!r} "
+                f"(read back {got_raw!r})"
+            )
+
+        err = self._stake_error_text()
+        if err:
+            raise RuntimeError(f"Stake rejected: {err}")
+
+        potential = self._read_potential_win()
+        if potential is not None:
+            logger.info(
+                "Stake set to %s NGN (Potential Win ≈ %.2f)", amount, potential
+            )
+        else:
+            logger.info("Stake set to %s NGN", amount)
+        return potential
 
     def book_bet(
         self,
@@ -2271,7 +2625,12 @@ class SportyBetDriver:
                 slip_legs[i]["selection"] = leg.selection
 
         shot = self.screenshot(f"booking_{code or 'unknown'}")
-        self._close_booking_modal()
+        # Close the Booking Code popup so Place Bet / set_stake can see the slip.
+        # Keep the captured code; do not require the modal for later placement.
+        if not self._close_booking_modal(wait_for_stake=True, timeout_s=10.0):
+            logger.warning(
+                "Booking Code modal may still be blocking the betslip after capture"
+            )
         try:
             self.clear_betslip(require_empty=False)
         except Exception as exc:
@@ -2692,6 +3051,9 @@ class SportyBetDriver:
             self.ensure_on_tt_elite_page(force=False)
         self.wait_for_betslip_loading(timeout_s=12.0)
         self.assert_session_ok()
+        # Order: prior Book Bet may have left a Booking Code modal up — dismiss
+        # it before rebuilding the slip / filling stake / Place Bet.
+        self._close_booking_modal(wait_for_stake=True, timeout_s=10.0)
         try:
             self._prepare_betslip_for_legs(legs)
         except LegLockedError as exc:

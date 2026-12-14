@@ -1,0 +1,71 @@
+<!doctype html>
+<html>
+<head><title>SportyBet NG — Booking Code modal blocks stake</title></head>
+<body>
+  <header class="site-header">
+    <div class="wallet-balance" data-op="balance">NGN 12,450.00</div>
+  </header>
+
+  <div id="betslip" class="m-betslip betslip">
+    <div class="betslip-header">
+      <button type="button" class="betslip-tab active">Betslip</button>
+      <span class="bs-count" data-op="betslipCount">1</span>
+    </div>
+    <div class="m-betslip-selection selection bs-item" data-op="selection">
+      <div class="matchup">Fira, Damian v Baron, Mariusz</div>
+      <div class="odds">1.74</div>
+    </div>
+    <div class="m-stake">
+      <div class="m-label">Total Stake</div>
+      <span class="m-currency">NGN</span>
+      <div class="m-input-wrapper" id="j_stake_0">
+        <input type="input" class="m-input fs-exclude" id="stake-field"
+               placeholder="min. 10" value="100" />
+      </div>
+      <p class="m-error-tips" style="display:none"></p>
+    </div>
+    <div class="m-potential">
+      <div class="m-label">Potential Win</div>
+      <div class="m-value" id="potential-win">NGN 174.00</div>
+    </div>
+    <button type="button" id="place-bet">Place Bet</button>
+    <a href="#book" id="book-bet-link" class="book-bet-link">Book Bet</a>
+  </div>
+
+  <!-- Full-page overlay after Book Bet — blocks stake until closed. -->
+  <div id="booking-modal" class="booking-modal m-booking-modal"
+       style="position:fixed; inset:0; background:rgba(0,0,0,0.55); z-index:9999;
+              display:flex; align-items:center; justify-content:center;">
+    <div class="booking-modal-card" style="background:#fff; padding:24px; min-width:280px;">
+      <button type="button" class="modal-close icon-close" id="booking-close"
+              aria-label="close" style="float:right;">×</button>
+      <div class="booking-label">Booking Code</div>
+      <div class="booking-code" id="booking-code-value">XK9P2M</div>
+      <button type="button" id="booking-ok">OK</button>
+    </div>
+  </div>
+
+  <script>
+    const modal = document.getElementById('booking-modal');
+    const stake = document.getElementById('stake-field');
+    function hideModal() {
+      modal.style.display = 'none';
+      document.body.dataset.modalClosed = '1';
+    }
+    document.getElementById('booking-close').addEventListener('click', hideModal);
+    document.getElementById('booking-ok').addEventListener('click', hideModal);
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') hideModal();
+    });
+    // While modal is open, mark stake as "blocked" for assertions.
+    Object.defineProperty(stake, 'datasetBlocked', {
+      get() { return modal.style.display !== 'none'; }
+    });
+    stake.addEventListener('input', () => {
+      const n = parseFloat(stake.value || '0') || 0;
+      document.getElementById('potential-win').textContent =
+        'NGN ' + (n * 1.74).toFixed(2);
+    });
+  </script>
+</body>
+</html>
