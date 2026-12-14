@@ -1,0 +1,51 @@
+<!doctype html>
+<html>
+<head><title>TT Elite — locked vs open Winner rows</title></head>
+<body>
+  <!--
+    Mirrors SportyBet NG desktop shortly before kickoff:
+    - Open row: two clickable m-outcome buttons with odds.
+    - Locked row: grey padlock icons / locked+disabled outcomes, no clickable odds
+      (odds_buttons_in_row=0 failure mode from live auto-place).
+  -->
+  <div class="wallet-balance" data-op="balance">NGN 12,500.00</div>
+  <div id="match-list">
+    <div class="m-table-row m-content-row match-row" data-game="15294" id="row-locked">
+      <div class="clock">03:45</div>
+      <div class="game-id">ID: 15294</div>
+      <span class="home-team">Slawinski, Kacper</span>
+      <span class="away-team">Kurek, Dawid</span>
+      <div class="m-market">
+        <button class="m-outcome odd locked disabled" disabled aria-disabled="true" data-side="0">
+          <i class="icon-lock padlock" aria-label="lock"></i>
+          <span class="m-outcome-odds greyed"></span>
+        </button>
+        <button class="m-outcome odd locked disabled" disabled aria-disabled="true" data-side="1">
+          <svg class="icon-lock" aria-label="lock" viewBox="0 0 16 16"></svg>
+          <span class="m-outcome-odds greyed"></span>
+        </button>
+      </div>
+    </div>
+    <div class="m-table-row m-content-row match-row" data-game="33061" id="row-open">
+      <div class="clock">19:00</div>
+      <div class="game-id">ID: 33061</div>
+      <span class="home-team">Sikon, Mateusz</span>
+      <span class="away-team">Nowak, Piotr</span>
+      <div class="m-market">
+        <button class="m-outcome odd" data-side="0">
+          <span class="m-outcome-odds">1.80</span>
+        </button>
+        <button class="m-outcome odd" data-side="1">
+          <span class="m-outcome-odds">1.95</span>
+        </button>
+      </div>
+    </div>
+  </div>
+  <div id="betslip" class="betslip bet-slip">
+    <div class="bs-count" data-op="betslipCount">0</div>
+    <div id="slip-legs"></div>
+    <button id="book-a-bet">Book a Bet</button>
+    <button id="place-bet">Place Bet</button>
+  </div>
+</body>
+</html>

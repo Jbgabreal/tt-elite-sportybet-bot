@@ -66,6 +66,8 @@ class StrategySettingsOut(BaseModel):
     max_consecutive_losses: int = 5
     # Exclude legs already in open/unsettled SportyBet bets when building.
     skip_legs_in_open_bets: bool = True
+    # Skip book/place when kickoff is within this many minutes of now.
+    min_minutes_to_start_for_placement: int = 2
 
 
 class LegBlockOut(BaseModel):

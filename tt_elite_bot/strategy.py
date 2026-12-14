@@ -2058,9 +2058,28 @@ def evaluate_window(
             reason="Fewer than 2 clean legs qualify",
         )
 
-    tickets = build_independent_accas(clean, settings)
+    # Kickoff buffer: do not build booking/placement tickets from legs that
+    # start within min_minutes_to_start_for_placement of now.
+    from tt_elite_bot.placement import filter_legs_ready_for_placement
+
+    placeable = filter_legs_ready_for_placement(clean, settings)
+    if len(placeable) < 2:
+        return StrategyResult(
+            status="PASS",
+            clean_legs=clean,
+            rejected=rejected,
+            watch_list=watch_list,
+            reason=(
+                f"Fewer than 2 clean legs outside the "
+                f"{int(getattr(settings, 'min_minutes_to_start_for_placement', 2) or 2)}"
+                f"-minute kickoff buffer "
+                f"({len(placeable)} placeable of {len(clean)} clean)"
+            ),
+        )
+
+    tickets = build_independent_accas(placeable, settings)
     if not tickets:
-        combined = product_odds([leg.odds for leg in clean])
+        combined = product_odds([leg.odds for leg in placeable])
         return StrategyResult(
             status="PASS",
             clean_legs=clean,

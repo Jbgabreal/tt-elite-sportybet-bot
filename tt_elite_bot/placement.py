@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Optional, Sequence
 
 from tt_elite_bot.config import Settings
+from tt_elite_bot.notifier import match_too_close_to_start
 from tt_elite_bot.strategy import AccaTicket, CleanLeg, build_independent_accas
 
 # Reason codes surfaced in logs / alerts / PlaceResult.reason_code
 REASON_OK = "OK"
 REASON_LEG_CONFLICT = "LEG_CONFLICT"
+REASON_LEG_LOCKED = "LEG_LOCKED"
+REASON_TOO_CLOSE = "TOO_CLOSE_TO_START"
 REASON_INFRA_STUCK_SLIP = "INFRA_STUCK_SLIP"
 REASON_INFRA_BUTTON = "INFRA_BUTTON"
 REASON_INFRA_LEG_COUNT = "INFRA_LEG_COUNT"
@@ -22,6 +26,9 @@ REASON_DUPLICATE_LOCK = "DUPLICATE_LOCK"
 REASON_PASS_EXCLUDED = "PASS_EXCLUDED"
 REASON_PAUSED = "PAUSED"
 REASON_PLACE_FAILED = "PLACE_FAILED"
+
+# Drop + rebuild without counting toward infra backoff.
+_REBUILD_LEG_CODES = frozenset({REASON_LEG_LOCKED, REASON_TOO_CLOSE, REASON_LEG_CONFLICT})
 
 # Configurable SportyBet decline-toast patterns (no real sample yet).
 DEFAULT_PLACE_DECLINE_PATTERNS: tuple[str, ...] = (
@@ -68,6 +75,14 @@ def classify_place_failure(reason: str) -> str:
     if not text:
         return REASON_PLACE_FAILED
     lower = text.lower()
+    if text.upper().startswith("LEG_LOCKED") or "leg locked" in lower:
+        return REASON_LEG_LOCKED
+    if (
+        text.upper().startswith("TOO_CLOSE_TO_START")
+        or "too close to start" in lower
+        or "within placement buffer" in lower
+    ):
+        return REASON_TOO_CLOSE
     if "odds-drift" in lower or "odds drift" in lower:
         return REASON_ODDS_DRIFT
     if "duplicate" in lower and "lock" in lower:
@@ -84,6 +99,24 @@ def classify_place_failure(reason: str) -> str:
 
 def is_infrastructure_failure(reason_code: str) -> bool:
     return reason_code.startswith("INFRA_")
+
+
+def is_rebuildable_leg_failure(reason_code: str) -> bool:
+    """True when the failing leg should be blocklisted and the combo rebuilt."""
+    return reason_code in _REBUILD_LEG_CODES
+
+
+def format_locked_leg_alert(
+    *,
+    selection: str,
+    reason_code: str = REASON_LEG_LOCKED,
+    next_action: str = "rebuilding",
+) -> str:
+    """Plain operator-facing text for Telegram/Slack locked-leg failures."""
+    name = (selection or "leg").strip() or "leg"
+    if reason_code == REASON_TOO_CLOSE:
+        return f"Too close to start — dropped {name}, {next_action}"
+    return f"Leg locked (match starting) — dropped {name}, {next_action}"
 
 
 def match_decline_text(
@@ -113,12 +146,41 @@ def filter_clean_legs(
     return [leg for leg in clean_legs if leg.match_key not in exclude_keys]
 
 
+def filter_legs_ready_for_placement(
+    clean_legs: Sequence[CleanLeg],
+    settings: Settings,
+    *,
+    now: Optional[datetime] = None,
+    exclude_keys: set[str] | None = None,
+) -> list[CleanLeg]:
+    """
+    Drop blocklisted legs and those within ``min_minutes_to_start_for_placement``.
+
+    Used by ticket builders, booking-code selection, and the live place loop.
+    """
+    min_minutes = int(getattr(settings, "min_minutes_to_start_for_placement", 2) or 0)
+    blocked = set(exclude_keys or ())
+    out: list[CleanLeg] = []
+    for leg in clean_legs:
+        if leg.match_key in blocked:
+            continue
+        if match_too_close_to_start(
+            leg.match.start_time,
+            min_minutes=min_minutes,
+            now=now,
+        ):
+            continue
+        out.append(leg)
+    return out
+
+
 def rebuild_tickets(
     clean_legs: Sequence[CleanLeg],
     settings: Settings,
     *,
     exclude_keys: set[str],
     failed_combo_sigs: set[str] | None = None,
+    now: Optional[datetime] = None,
 ) -> tuple[list[AccaTicket], list[CleanLeg], set[str]]:
     """
     Rebuild independent accas from clean legs after exclusions.
@@ -126,8 +188,14 @@ def rebuild_tickets(
     Prefer clean 2-folds ≥ min_acca_odds; fall back to 3-folds via existing
     ``prefer_two_folds`` / ``build_independent_accas`` rules.
     Skips tickets whose combo signature is in ``failed_combo_sigs``.
+    Also drops legs inside the kickoff placement buffer.
     """
-    available = filter_clean_legs(clean_legs, exclude_keys=exclude_keys)
+    available = filter_legs_ready_for_placement(
+        clean_legs,
+        settings,
+        now=now,
+        exclude_keys=exclude_keys,
+    )
     tickets = build_independent_accas(available, settings)
     skipped: set[str] = set(failed_combo_sigs or ())
     if skipped:

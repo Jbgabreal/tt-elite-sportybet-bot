@@ -135,6 +135,10 @@ class Settings(BaseSettings):
     # when building live auto-place combos (default on).
     skip_legs_in_open_bets: bool = True
 
+    # Do not book/place (or alert as placeable) when kickoff is within this many
+    # minutes of now. SportyBet locks Winner cells shortly before start.
+    min_minutes_to_start_for_placement: int = 2
+
     # Configurable SportyBet Place-decline toast/error patterns (regex fragments).
     # Comma-separated via env PLACE_DECLINE_PATTERNS; empty uses built-in defaults.
     place_decline_patterns: str = (
