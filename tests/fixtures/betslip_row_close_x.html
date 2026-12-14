@@ -1,0 +1,80 @@
+<!doctype html>
+<html>
+<head><title>SportyBet NG — betslip row × clear (no Remove All)</title></head>
+<body>
+  <!--
+    Mirrors Bukola's live Test Single failure: Betslip badge=1, REAL active,
+    one Away Winner row for Fira v Baron @ 1.74 with a row ×, Place Bet +
+    Book Bet / Print. NO Remove All / trash control. A left-market grey ×
+    must NOT be clicked when clearing the slip.
+  -->
+  <div id="market-panel" class="m-market-panel">
+    <button type="button" id="market-panel-close" class="close circle-close"
+            aria-label="close market">×</button>
+    <div class="market-title">Markets</div>
+  </div>
+
+  <div id="betslip" class="m-betslip betslip">
+    <div class="betslip-header">
+      <button type="button" class="betslip-tab active">Betslip</button>
+      <span class="bs-count" data-op="betslipCount">1</span>
+      <button type="button" class="cashout-tab">Cashout</button>
+      <div class="real-sim">
+        <button type="button" class="real active">REAL</button>
+        <button type="button" class="sim">SIM</button>
+      </div>
+    </div>
+
+    <div id="slip-legs">
+      <div class="m-betslip-selection selection bs-item" data-op="selection">
+        <input type="checkbox" checked class="leg-check" />
+        <span class="sport-icon" aria-hidden="true">🏓</span>
+        <div class="leg-body">
+          <div class="side-label">Away</div>
+          <div class="matchup">Fira, Damian v Baron, Mariusz</div>
+          <div class="market-label">Winner</div>
+          <div class="odds odd-value">1.74</div>
+        </div>
+        <button type="button" class="leg-close icon-close" aria-label="remove"
+                id="row-close-x">×</button>
+      </div>
+    </div>
+
+    <div class="betslip-footer">
+      <div>Total Stake NGN <input class="stake" placeholder="Stake" value="100" /></div>
+      <div>Potential Win</div>
+      <button type="button" class="place-bet" id="place-bet">Place Bet</button>
+      <a href="#book" id="book-bet-link" class="book-bet-link">Book Bet</a>
+      <a href="#print" id="print-link">Print</a>
+    </div>
+  </div>
+
+  <script>
+    const marketClosed = { n: 0 };
+    document.getElementById('market-panel-close').addEventListener('click', () => {
+      marketClosed.n += 1;
+      document.body.dataset.marketCloseClicks = String(marketClosed.n);
+    });
+
+    function refreshCount() {
+      const n = document.querySelectorAll('#slip-legs [data-op="selection"]').length;
+      document.querySelector('[data-op="betslipCount"]').textContent = String(n);
+    }
+
+    document.getElementById('row-close-x').addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const row = ev.currentTarget.closest('[data-op="selection"]');
+      if (row) row.remove();
+      refreshCount();
+    });
+
+    document.getElementById('book-bet-link').addEventListener('click', (ev) => {
+      ev.preventDefault();
+      document.body.dataset.bookClicked = '1';
+    });
+    document.getElementById('place-bet').addEventListener('click', () => {
+      document.body.dataset.placeClicked = '1';
+    });
+  </script>
+</body>
+</html>

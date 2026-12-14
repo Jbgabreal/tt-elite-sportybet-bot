@@ -240,9 +240,31 @@ class SportyBetSelectors:
     kickoff_time: str = "[class*='time'], [class*='clock'], time"
 
     # Betslip
-    betslip_panel: str = "[class*='betslip'], [class*='BetSlip'], #betslip"
+    betslip_panel: str = (
+        "[class*='betslip'], [class*='BetSlip'], [class*='bet-slip'], #betslip"
+    )
+    # Row containers for selections. Prefer specific classes; keep broad
+    # fallbacks for SportyBet NG DOM drift (no Remove-all UI on some builds).
     betslip_leg: str = (
-        "[class*='bet-slip'] [class*='selection'], [class*='bs-item']"
+        "[class*='bet-slip'] [class*='selection'], "
+        "[class*='betslip'] [class*='selection'], "
+        "[class*='BetSlip'] [class*='selection'], "
+        "[class*='bs-item'], "
+        "[class*='betslip-item'], "
+        "[class*='bet-slip-item'], "
+        "[class*='m-bet-slip'] [class*='item'], "
+        "#betslip [class*='selection']"
+    )
+    # Relative CSS used when already scoped under ``betslip_panel``.
+    betslip_leg_relative_css: tuple[str, ...] = (
+        "[class*='selection']",
+        "[class*='bs-item']",
+        "[class*='betslip-item']",
+        "[class*='bet-slip-item']",
+        "[class*='bet-item']",
+        "[class*='slip-item']",
+        "[data-op='selection']",
+        "[data-op='betslipSelection']",
     )
     betslip_odds: str = "[class*='odds'], [class*='odd-value']"
     betslip_total_odds: str = "text=/Total Odds|total odds/i >> xpath=.."
@@ -268,17 +290,40 @@ class SportyBetSelectors:
         "[data-op='confirm']",
         "button[class*='btn-confirm']",
     )
-    # Per-leg remove (× / trash) inside the betslip — fallback when Remove All stalls
+    # Per-leg × / trash. Prefer scoped use via locate_betslip_leg_remove(root=panel).
+    # Absolute forms kept for page-wide .or_() fallbacks; relative forms for rows.
     betslip_leg_remove_css: tuple[str, ...] = (
         "[class*='bet-slip'] [class*='selection'] [class*='close']",
         "[class*='bet-slip'] [class*='selection'] [class*='remove']",
         "[class*='bet-slip'] [class*='selection'] [class*='delete']",
+        "[class*='betslip'] [class*='selection'] [class*='close']",
+        "[class*='betslip'] [class*='selection'] [class*='remove']",
+        "[class*='betslip'] [class*='selection'] [class*='delete']",
         "[class*='bs-item'] [class*='close']",
         "[class*='bs-item'] [class*='remove']",
+        "[class*='bs-item'] [class*='delete']",
         "[class*='bs-item'] button[aria-label*='remove' i]",
         "[class*='bs-item'] button[aria-label*='delete' i]",
+        "[class*='bs-item'] button[aria-label*='close' i]",
         "[class*='betslip'] [class*='selection'] [class*='icon-close']",
+        "[class*='selection'] [class*='icon-close']",
         "[data-op='removeSelection']",
+    )
+    # Relative to a single selection row (never the left market panel).
+    betslip_row_remove_css: tuple[str, ...] = (
+        "[class*='close']",
+        "[class*='delete']",
+        "[class*='remove']",
+        "[class*='icon-close']",
+        "button[aria-label*='remove' i]",
+        "button[aria-label*='delete' i]",
+        "button[aria-label*='close' i]",
+        "[aria-label*='remove' i]",
+        "[aria-label*='delete' i]",
+        "[aria-label*='close' i]",
+        "[data-op='removeSelection']",
+        "button:has(svg)",
+        "[role='button']:has(svg)",
     )
     # Expand / focus the betslip drawer and Betslip tab (vs Cashout / My Bets)
     betslip_tab_text_re: str = r"^Betslip$|^Bet Slip$|^Bet$|^Slip$"
@@ -379,8 +424,19 @@ class SportyBetSelectors:
             text_re=self.remove_confirm_text_re,
         )
 
-    def locate_betslip_leg_remove(self, page: Any):
-        return locate_any(page, css=self.betslip_leg_remove_css)
+    def locate_betslip_leg_remove(self, page: Any, *, root: Any = None):
+        """
+        Per-leg × / trash locators.
+
+        Pass ``root`` (betslip panel locator) to avoid clicking market-panel
+        close icons outside the slip.
+        """
+        target = root if root is not None else page
+        return locate_any(target, css=self.betslip_leg_remove_css)
+
+    def locate_betslip_row_remove(self, row: Any):
+        """× / trash controls scoped to a single betslip selection row."""
+        return locate_any(row, css=self.betslip_row_remove_css)
 
     def locate_betslip_tab(self, page: Any):
         return locate_any(page, text_re=self.betslip_tab_text_re)

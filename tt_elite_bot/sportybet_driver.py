@@ -8,7 +8,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from tt_elite_bot.config import Settings
 from tt_elite_bot.notifier import match_too_close_to_start
@@ -22,7 +22,11 @@ from tt_elite_bot.placement import (
     REASON_TOO_CLOSE,
     match_decline_text,
 )
-from tt_elite_bot.selectors import DEFAULT_SELECTORS, SportyBetSelectors
+from tt_elite_bot.selectors import (
+    DEFAULT_SELECTORS,
+    SportyBetSelectors,
+    locate_any,
+)
 from tt_elite_bot.strategy import (
     CleanLeg,
     MatchCandidate,
@@ -1295,58 +1299,151 @@ class SportyBetDriver:
             for token in ("unavailable", "suspended", "not available", "accept changes")
         )
 
+    def _betslip_panel(self) -> Any | None:
+        """First visible betslip panel locator, or None."""
+        try:
+            panel = self.page.locator(self.selectors.betslip_panel)
+            if panel.count() <= 0:
+                return None
+            # Prefer a visible panel when several class fragments match.
+            for i in range(min(panel.count(), 6)):
+                cand = panel.nth(i)
+                try:
+                    if cand.is_visible():
+                        return cand
+                except Exception:
+                    continue
+            return panel.first
+        except Exception:
+            return None
+
+    def _locate_betslip_leg_rows(self, panel: Any | None = None) -> Any:
+        """Selection rows scoped to the betslip panel when possible."""
+        root = panel if panel is not None else self._betslip_panel()
+        if root is not None:
+            try:
+                relative = locate_any(
+                    root, css=self.selectors.betslip_leg_relative_css
+                )
+                if relative.count() > 0:
+                    return relative
+            except Exception as exc:
+                logger.debug("Relative betslip leg locate skipped: %s", exc)
+            try:
+                scoped = root.locator(self.selectors.betslip_leg)
+                if scoped.count() > 0:
+                    return scoped
+            except Exception:
+                pass
+        return self.page.locator(self.selectors.betslip_leg)
+
+    def _wait_betslip_count_change(
+        self, previous: int, *, timeout_s: float = 2.5
+    ) -> int:
+        """Poll until the badge/row count differs from ``previous``."""
+        deadline = time.time() + max(0.2, timeout_s)
+        while time.time() < deadline:
+            n = self._betslip_selection_count()
+            if n != previous:
+                return n
+            time.sleep(0.15)
+        return self._betslip_selection_count()
+
+    def _click_betslip_row_remove(self, row: Any) -> bool:
+        """
+        Click the × / trash on one betslip selection row.
+
+        Stays inside ``row`` so market-panel close icons are never clicked.
+        """
+        try:
+            removers = self.selectors.locate_betslip_row_remove(row)
+            if removers.count() > 0 and self._click_first_visible(
+                removers, timeout=1800
+            ):
+                return True
+        except Exception as exc:
+            logger.debug("Row remove CSS skipped: %s", exc)
+
+        # Plain × / x / ✕ text (SportyBet often renders a unicode close glyph).
+        try:
+            close_txt = row.get_by_text(re.compile(r"^[×x✕✖]$"))
+            if close_txt.count() > 0 and self._click_first_visible(
+                close_txt, timeout=1500
+            ):
+                return True
+        except Exception as exc:
+            logger.debug("Row × text remove skipped: %s", exc)
+
+        # Last-resort: small svg/i icons in the row chrome (not market labels).
+        try:
+            icons = row.locator("svg, i")
+            n = icons.count()
+            # Prefer trailing icons (close sits top-right of the row).
+            for i in range(n - 1, max(-1, n - 4), -1):
+                icon = icons.nth(i)
+                try:
+                    if not icon.is_visible():
+                        continue
+                    icon.click(timeout=1200)
+                    return True
+                except Exception:
+                    try:
+                        icon.click(timeout=1200, force=True)
+                        return True
+                    except Exception:
+                        continue
+        except Exception as exc:
+            logger.debug("Row icon remove skipped: %s", exc)
+        return False
+
     def _remove_betslip_legs_individually(self, *, max_rounds: int = 12) -> int:
         """
-        Click per-leg × / trash buttons until the slip is empty or stuck.
+        Click each row's × / trash until the slip is empty or stuck.
 
-        Handles Unavailable / suspended rows by clicking Accept Changes first.
+        Always scoped to the betslip panel (never the left market panel ×).
+        Handles Unavailable / suspended rows via Accept Changes first.
+        Re-counts after every click and waits for the badge to update.
 
         Returns the remaining selection count.
         """
         for _ in range(max_rounds):
-            count = self._betslip_selection_count()
-            if count <= 0:
+            count_before = self._betslip_selection_count()
+            if count_before <= 0:
                 return 0
 
             # Stuck Unavailable rows often need Accept Changes before × works.
             self._accept_betslip_changes()
+            panel = self._betslip_panel()
 
             removed = False
             try:
-                legs = self.page.locator(self.selectors.betslip_leg)
-                if legs.count() > 0 and self._leg_looks_unavailable(legs.first):
-                    self._accept_betslip_changes()
+                legs = self._locate_betslip_leg_rows(panel)
+                if legs.count() > 0:
+                    row = legs.first
+                    if self._leg_looks_unavailable(row):
+                        self._accept_betslip_changes()
+                    if self._click_betslip_row_remove(row):
+                        removed = True
             except Exception as exc:
-                logger.debug("Unavailable-leg probe skipped: %s", exc)
+                logger.debug("Per-row betslip remove skipped: %s", exc)
 
-            try:
-                removers = self.selectors.locate_betslip_leg_remove(self.page)
-                if removers.count() > 0 and self._click_first_visible(
-                    removers, timeout=2000
-                ):
-                    removed = True
-                    time.sleep(0.25)
-            except Exception as exc:
-                logger.debug("Per-leg remove via CSS skipped: %s", exc)
-
-            if not removed:
-                # Fallback: × text buttons nested under betslip legs.
+            if not removed and panel is not None:
+                # Panel-scoped removers (still never page-wide market ×).
                 try:
-                    legs = self.page.locator(self.selectors.betslip_leg)
-                    if legs.count() > 0:
-                        close = legs.first.get_by_text(
-                            re.compile(r"^×$|^x$|^✕$", re.I)
-                        )
-                        if close.count() > 0 and self._click_first_visible(
-                            close, timeout=1500
-                        ):
-                            removed = True
-                            time.sleep(0.25)
+                    removers = self.selectors.locate_betslip_leg_remove(
+                        self.page, root=panel
+                    )
+                    if removers.count() > 0 and self._click_first_visible(
+                        removers, timeout=2000
+                    ):
+                        removed = True
                 except Exception as exc:
-                    logger.debug("Per-leg × remove skipped: %s", exc)
+                    logger.debug("Panel-scoped leg remove skipped: %s", exc)
 
             if not removed:
                 break
+
+            self._wait_betslip_count_change(count_before)
         return self._betslip_selection_count()
 
     def _reload_for_betslip_clear(self) -> None:
@@ -1366,13 +1463,28 @@ class SportyBetDriver:
         except Exception as exc:
             logger.debug("Post-reload betslip prepare skipped: %s", exc)
 
+    def _remove_all_visible(self) -> bool:
+        """True when a Remove All / Clear All control is visible in the slip."""
+        try:
+            loc = self.selectors.locate_remove_all(self.page)
+            if loc.count() <= 0:
+                return False
+            for i in range(min(loc.count(), 6)):
+                try:
+                    if loc.nth(i).is_visible():
+                        return True
+                except Exception:
+                    continue
+        except Exception:
+            return False
+        return False
+
     def clear_betslip(self, *, require_empty: bool = True) -> int:
         """
         Clear every selection from the SportyBet betslip and verify count == 0.
 
-        Handles collapsed drawers, Betslip-tab focus, Accept Changes on
-        Unavailable/suspended rows, Remove All confirmation modals/popovers,
-        per-item × / trash clicks, and a page-reload retry when still stuck.
+        Order: Accept Changes → Remove All **only if visible** → per-row ×
+        inside the betslip panel (never market-panel close icons) → reload retry.
 
         Returns the final selection count (0 on success).
         Raises RuntimeError when ``require_empty`` and the slip cannot be cleared.
@@ -1392,8 +1504,8 @@ class SportyBetDriver:
                 try:
                     self._accept_betslip_changes()
                     self._ensure_betslip_panel_ready()
-                    loc = self.selectors.locate_remove_all(self.page)
-                    if loc.count() > 0:
+                    if self._remove_all_visible():
+                        loc = self.selectors.locate_remove_all(self.page)
                         if not self._click_first_visible(loc, timeout=3000):
                             last_error = "Remove All present but not clickable"
                         else:
@@ -1401,7 +1513,7 @@ class SportyBetDriver:
                             self._confirm_remove_all_dialog()
                             time.sleep(0.35)
                     else:
-                        last_error = "Remove All control not found"
+                        last_error = "Remove All not visible; using per-row ×"
                 except Exception as exc:
                     last_error = f"Remove All click failed: {exc}"
                     logger.info(
@@ -1414,18 +1526,18 @@ class SportyBetDriver:
                 count = self._betslip_selection_count()
                 if count <= 0:
                     logger.info(
-                        "Betslip cleared to 0 (was %s) after Remove All attempt %s (%s)",
+                        "Betslip cleared to 0 (was %s) after attempt %s (%s)",
                         before,
                         attempt + 1,
                         round_label,
                     )
                     return 0
 
-                # Per-item fallback when Remove All leaves stale / Unavailable legs.
+                # Primary clear path on modern SportyBet NG (no Remove All UI).
                 count = self._remove_betslip_legs_individually()
                 if count <= 0:
                     logger.info(
-                        "Betslip cleared to 0 via per-leg remove (was %s) (%s)",
+                        "Betslip cleared to 0 via per-row × (was %s) (%s)",
                         before,
                         round_label,
                     )
@@ -1457,10 +1569,106 @@ class SportyBetDriver:
             f"page.url={self._page_url()!r}"
         )
         logger.error(msg)
-        self.screenshot("clear_betslip_failed")
+        try:
+            self.save_placement_failure_artifacts("clear_betslip_failed")
+        except Exception as exc:
+            logger.debug("clear_betslip failure artifacts skipped: %s", exc)
+            self.screenshot("clear_betslip_failed")
         if require_empty:
             raise RuntimeError(msg)
         return final
+
+    def _normalize_slip_match_text(self, text: str) -> str:
+        return re.sub(r"\s+", " ", (text or "").lower()).strip()
+
+    def _slip_entry_matches_leg(self, slip: dict[str, Any], leg: CleanLeg) -> bool:
+        """True when a betslip row refers to the same match/selection as ``leg``."""
+        raw = self._normalize_slip_match_text(
+            str(slip.get("raw") or slip.get("selection") or "")
+        )
+        if not raw:
+            return False
+        sel = self._normalize_slip_match_text(leg.selection or "")
+        a = self._normalize_slip_match_text(leg.match.player_a or "")
+        b = self._normalize_slip_match_text(leg.match.player_b or "")
+        game_id = (leg.match.game_id or "").strip()
+        if game_id and re.search(rf"\bid\s*:?\s*{re.escape(game_id)}\b", raw):
+            if sel and sel in raw:
+                return True
+            if a and b and a in raw and b in raw:
+                return True
+        if sel and sel in raw:
+            # Prefer rows that also name the opponent / matchup.
+            if (a and a in raw) or (b and b in raw) or (a and b and a in raw and b in raw):
+                return True
+            # Single-name slip lines (selection-only) still count.
+            if a and b:
+                # Reject if the other player's name is present without ours.
+                other = b if sel == a else a if sel == b else ""
+                if other and other in raw and sel not in raw:
+                    return False
+            return True
+        if a and b and a in raw and b in raw:
+            side = self._leg_side_index(leg)
+            if side == 1 and ("away" in raw or b in raw):
+                return True
+            if side == 0 and ("home" in raw or a in raw):
+                return True
+        return False
+
+    def betslip_already_has_legs(self, legs: Sequence[CleanLeg]) -> bool:
+        """
+        True when the open slip already contains exactly these selections.
+
+        Used to skip clear + re-click when a prior attempt left the target leg
+        (e.g. Test Single leftover Baron, Mariusz).
+        """
+        if not legs:
+            return False
+        try:
+            self._ensure_betslip_panel_ready()
+        except Exception:
+            pass
+        slip_legs, _, _ = self.read_betslip()
+        if len(slip_legs) != len(legs):
+            # Badge may count when row parse failed — fall back to badge only
+            # when lengths already disagree.
+            badge = self._betslip_selection_count()
+            if badge != len(legs):
+                return False
+            if not slip_legs:
+                return False
+        remaining = list(slip_legs)
+        for leg in legs:
+            found_i: int | None = None
+            for i, slip in enumerate(remaining):
+                if self._slip_entry_matches_leg(slip, leg):
+                    found_i = i
+                    break
+            if found_i is None:
+                return False
+            remaining.pop(found_i)
+        return True
+
+    def _prepare_betslip_for_legs(self, legs: list[CleanLeg]) -> bool:
+        """
+        Ensure the slip is ready for ``legs``.
+
+        Returns True when existing selections were reused (no clear/re-add).
+        """
+        if self.betslip_already_has_legs(legs):
+            logger.info(
+                "Betslip already has intended selection(s) (%s); "
+                "skipping clear/re-add",
+                len(legs),
+            )
+            return True
+        self.clear_betslip(require_empty=True)
+        for leg in legs:
+            self._click_selection(leg)
+            time.sleep(0.3)
+            self.wait_for_betslip_loading(timeout_s=10.0)
+        return False
 
     def _close_booking_modal(self) -> None:
         """Dismiss the Booking Code modal if it is still open."""
@@ -1491,7 +1699,7 @@ class SportyBetDriver:
     def _betslip_selection_count(self) -> int:
         """Best-effort count of selections currently in the betslip."""
         try:
-            legs = self.page.locator(self.selectors.betslip_leg)
+            legs = self._locate_betslip_leg_rows()
             n = legs.count()
             if n > 0:
                 return n
@@ -1918,17 +2126,33 @@ class SportyBetDriver:
     def read_betslip(self) -> tuple[list[dict[str, Any]], float, float]:
         """Return (legs, total_odds, stake). Best-effort DOM parse."""
         legs: list[dict[str, Any]] = []
-        items = self.page.locator(self.selectors.betslip_leg)
+        items = self._locate_betslip_leg_rows()
         for i in range(items.count()):
             item = items.nth(i)
             try:
                 text = item.inner_text(timeout=2000)
                 odds_m = re.findall(r"\d+\.\d+", text.replace(",", ""))
                 odds = float(odds_m[-1]) if odds_m else 0.0
+                # Prefer a player-like line over Home/Away/Winner labels.
+                selection = ""
+                for line in (text or "").splitlines():
+                    cleaned = line.strip()
+                    if not cleaned:
+                        continue
+                    low = cleaned.lower()
+                    if low in {"home", "away", "winner", "1", "2", "x"}:
+                        continue
+                    if _ODDS_ONLY_RE.match(cleaned.replace(",", "")):
+                        continue
+                    selection = cleaned
+                    if " v " in low or "," in cleaned:
+                        break
+                if not selection and text:
+                    selection = text.splitlines()[0].strip()
                 legs.append(
                     {
                         "match_id": "",  # filled by caller if needed
-                        "selection": text.splitlines()[0] if text else "",
+                        "selection": selection,
                         "odds": odds,
                         "raw": text,
                     }
@@ -1994,11 +2218,7 @@ class SportyBetDriver:
             self.ensure_on_tt_elite_page(force=False)
         self.wait_for_betslip_loading(timeout_s=12.0)
         self.assert_session_ok()
-        self.clear_betslip(require_empty=True)
-        for leg in legs:
-            self._click_selection(leg)
-            time.sleep(0.3)
-            self.wait_for_betslip_loading(timeout_s=10.0)
+        self._prepare_betslip_for_legs(legs)
 
         slip_count = self._betslip_selection_count()
         if slip_count < len(legs):
@@ -2472,12 +2692,8 @@ class SportyBetDriver:
             self.ensure_on_tt_elite_page(force=False)
         self.wait_for_betslip_loading(timeout_s=12.0)
         self.assert_session_ok()
-        self.clear_betslip(require_empty=True)
         try:
-            for leg in legs:
-                self._click_selection(leg)
-                time.sleep(0.3)
-                self.wait_for_betslip_loading(timeout_s=10.0)
+            self._prepare_betslip_for_legs(legs)
         except LegLockedError as exc:
             shot = self.save_placement_failure_artifacts("leg_locked")
             try:
