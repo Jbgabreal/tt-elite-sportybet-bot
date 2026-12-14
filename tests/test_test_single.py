@@ -31,6 +31,7 @@ def test_single_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         mode="live",
         telegram_bot_token="",
         telegram_chat_id="",
+        site_timezone="America/Toronto",
     )
     state: dict = {"driver": None}
 
@@ -62,7 +63,7 @@ def _enable_live(client: TestClient) -> None:
 
 
 def _inject_clean_leg(service: DashboardService, *, odds: float = 1.72) -> CleanLeg:
-    match = make_match("Alice", "Bob", "Alice", odds, mid="m-test|a", start="23:50")
+    match = make_match("Alice", "Bob", "Alice", odds, mid="m-test|a")
     leg = CleanLeg(match=match, reason="h2h strong", h2h_strong=True)
     result = StrategyResult(
         status="PASS",
@@ -165,9 +166,7 @@ def test_test_single_settlement_skips_5r_and_daily_loss(test_single_env) -> None
 def test_test_single_falls_back_to_watch_list(test_single_env) -> None:
     client, service, _, state = test_single_env
     _enable_live(client)
-    watch_match = make_match(
-        "Cara", "Dan", "Cara", 1.55, mid="m-watch|a", start="23:55"
-    )
+    watch_match = make_match("Cara", "Dan", "Cara", 1.55, mid="m-watch|a")
     result = StrategyResult(
         status="PASS",
         reason="watch only",
@@ -212,12 +211,17 @@ def test_watch_list_serializes_start_time(test_single_env) -> None:
 
 def test_test_single_enriches_missing_kickoff_from_candidates(test_single_env) -> None:
     """Watch legs without start_time still place after scrape kickoff lookup."""
+    from dataclasses import replace
+
     client, service, _, state = test_single_env
     _enable_live(client)
-    bare = make_match("Kukawka", "Opp", "Kukawka", 1.59, mid="m-kuk|a", start=None)
+    bare = replace(
+        make_match("Kukawka", "Opp", "Kukawka", 1.59, mid="m-kuk|a"),
+        start_time=None,
+    )
     assert bare.start_time is None
     scraped = make_match(
-        "Kukawka", "Opp", "Kukawka", 1.59, mid="m-kuk|a", start="19:10"
+        "Kukawka", "Opp", "Kukawka", 1.59, mid="m-kuk|a", start="11:40"
     )
     service.inject_scan_result_for_tests(
         StrategyResult(
@@ -239,9 +243,14 @@ def test_test_single_enriches_missing_kickoff_from_candidates(test_single_env) -
 
 
 def test_test_single_lists_no_kickoff_rejection(test_single_env) -> None:
+    from dataclasses import replace
+
     client, service, _, _ = test_single_env
     _enable_live(client)
-    bare = make_match("Kukawka", "Opp", "Kukawka", 1.59, mid="m-kuk|a", start=None)
+    bare = replace(
+        make_match("Kukawka", "Opp", "Kukawka", 1.59, mid="m-kuk|a"),
+        start_time=None,
+    )
     service.inject_scan_result_for_tests(
         StrategyResult(
             status="PASS",
@@ -262,9 +271,7 @@ def test_test_single_lists_no_kickoff_rejection(test_single_env) -> None:
 def test_test_single_uses_serialized_watch_when_raw_cleared(test_single_env) -> None:
     client, service, _, state = test_single_env
     _enable_live(client)
-    watch_match = make_match(
-        "Iwasyszyn", "X", "Iwasyszyn", 1.76, mid="m-iwa|a", start="20:00"
-    )
+    watch_match = make_match("Iwasyszyn", "X", "Iwasyszyn", 1.76, mid="m-iwa|a")
     service.inject_scan_result_for_tests(
         StrategyResult(
             status="PASS",
@@ -302,7 +309,7 @@ def test_test_single_busy_when_browser_locked(test_single_env) -> None:
 def test_test_single_rejects_odds_outside_band(test_single_env) -> None:
     client, service, _, _ = test_single_env
     _enable_live(client)
-    match = make_match("Eve", "Fay", "Eve", 2.10, mid="m-bad|a", start="23:50")
+    match = make_match("Eve", "Fay", "Eve", 2.10, mid="m-bad|a")
     leg = CleanLeg(match=match)
     service.inject_scan_result_for_tests(
         StrategyResult(

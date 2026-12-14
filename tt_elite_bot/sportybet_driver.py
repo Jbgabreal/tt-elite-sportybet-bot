@@ -1689,6 +1689,7 @@ class SportyBetDriver:
         if match_too_close_to_start(
             getattr(leg.match, "start_time", None),
             min_minutes=min_minutes,
+            settings=self.settings,
         ):
             raise LegLockedError(
                 leg,

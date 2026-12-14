@@ -57,10 +57,84 @@ LAGOS_TZ = load_zoneinfo(
 TORONTO_TZ = load_zoneinfo(
     "America/Toronto", fallback_hours=-5, fallback_label="UTC-5 (EST)"
 )
+# SportyBet renders HH:MM in the headed browser's local zone — not Lagos.
+DEFAULT_SITE_TIMEZONE_NAME = "America/Toronto"
+# Half-day window used to roll HH:MM across midnight when only a clock is known.
+_KICKOFF_ROLLOVER_HOURS = 12.0
 CLEAN_LEG_ODDS_RESEND_DELTA = 0.05
 # Default kickoff buffer for clean-leg Telegram alerts (overridden by settings).
 CLEAN_LEG_ALERT_START_BUFFER_MINUTES = 2.0
 _HHMM_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
+
+# Process default from Settings.site_timezone / SITE_TIMEZONE (empty → detect).
+_configured_site_timezone_name: str = ""
+
+
+def configure_site_timezone(name: Optional[str]) -> None:
+    """Remember the preferred IANA site zone from Settings / env."""
+    global _configured_site_timezone_name
+    _configured_site_timezone_name = (name or "").strip()
+
+
+def detect_local_timezone_name() -> str:
+    """
+    Best-effort IANA name for the machine's local zone.
+
+    Prefers ``ZoneInfo.key`` when available; otherwise falls back to
+    ``America/Toronto`` (Bukola's Windows host). ``tzlocal`` is optional.
+    """
+    try:
+        import tzlocal  # type: ignore
+
+        name = str(tzlocal.get_localzone_name() or "").strip()
+        if name:
+            return name
+    except Exception:
+        pass
+    try:
+        local = datetime.now().astimezone().tzinfo
+        key = getattr(local, "key", None)
+        if isinstance(key, str) and key.strip():
+            return key.strip()
+    except Exception:
+        pass
+    return DEFAULT_SITE_TIMEZONE_NAME
+
+
+def resolve_site_timezone(name: Optional[str] = None) -> tzinfo:
+    """Resolve Settings/env/auto-detect site zone to a ``tzinfo``."""
+    key = (name or "").strip() or _configured_site_timezone_name.strip()
+    if not key:
+        key = detect_local_timezone_name()
+    # America/Toronto fallback hours cover EST; EDT still works when tzdata present.
+    fallback_hours = -5 if "Toronto" in key or "New_York" in key else 0
+    fallback_label = f"UTC{fallback_hours:+d} ({key})"
+    if key == "Africa/Lagos":
+        return LAGOS_TZ
+    if key == "America/Toronto":
+        return TORONTO_TZ
+    return load_zoneinfo(key, fallback_hours=fallback_hours, fallback_label=fallback_label)
+
+
+def site_tz_from_settings(settings: Optional[Settings] = None) -> tzinfo:
+    """Site zone from a Settings object, else the process/configured default."""
+    name = ""
+    if settings is not None:
+        name = str(getattr(settings, "site_timezone", "") or "").strip()
+    return resolve_site_timezone(name)
+
+
+def _resolve_kickoff_tz(
+    tz: Optional[tzinfo],
+    now: Optional[datetime],
+    settings: Optional[Settings] = None,
+) -> tzinfo:
+    if tz is not None:
+        return tz
+    # Tests often pin ``now`` in the intended zone — honor that when no tz given.
+    if now is not None and now.tzinfo is not None:
+        return now.tzinfo
+    return site_tz_from_settings(settings)
 
 
 def clean_leg_alert_key(leg: CleanLeg) -> str:
@@ -90,30 +164,71 @@ def _parse_hhmm(value: Optional[str]) -> Optional[tuple[int, int]]:
     return hour, minute
 
 
-def kickoff_in_lagos(
+def kickoff_in_site_tz(
     start_time: Optional[str],
     *,
+    tz: Optional[tzinfo] = None,
+    now: Optional[datetime] = None,
     on_date: Optional[date] = None,
+    settings: Optional[Settings] = None,
 ) -> Optional[datetime]:
-    """Interpret SportyBet HH:MM as Africa/Lagos on the given (or today) date."""
+    """
+    Interpret SportyBet HH:MM as a kickoff in the site/browser timezone.
+
+    SportyBet shows start times in the headed browser's local zone (e.g.
+    America/Toronto on Bukola's PC), not Africa/Lagos.
+
+    When ``on_date`` is omitted, rolls the clock across midnight: if the
+    candidate is more than ~12h in the past relative to ``now``, treat it as
+    tomorrow; if more than ~12h in the future, treat it as yesterday.
+    """
     parsed = _parse_hhmm(start_time)
     if parsed is None:
         return None
     hour, minute = parsed
-    day = on_date or datetime.now(LAGOS_TZ).date()
-    return datetime(day.year, day.month, day.day, hour, minute, tzinfo=LAGOS_TZ)
+    site = _resolve_kickoff_tz(tz, now, settings)
+    current = now.astimezone(site) if now is not None else datetime.now(site)
+    day = on_date or current.date()
+    kickoff = datetime(day.year, day.month, day.day, hour, minute, tzinfo=site)
+    if on_date is not None:
+        return kickoff
+    delta_h = (kickoff - current).total_seconds() / 3600.0
+    if delta_h < -_KICKOFF_ROLLOVER_HOURS:
+        kickoff = kickoff + timedelta(days=1)
+    elif delta_h > _KICKOFF_ROLLOVER_HOURS:
+        kickoff = kickoff - timedelta(days=1)
+    return kickoff
+
+
+def kickoff_in_lagos(
+    start_time: Optional[str],
+    *,
+    on_date: Optional[date] = None,
+    now: Optional[datetime] = None,
+    tz: Optional[tzinfo] = None,
+    settings: Optional[Settings] = None,
+) -> Optional[datetime]:
+    """Backward-compatible alias for :func:`kickoff_in_site_tz`."""
+    return kickoff_in_site_tz(
+        start_time, tz=tz, now=now, on_date=on_date, settings=settings
+    )
 
 
 def match_has_started(
     start_time: Optional[str],
     *,
     now: Optional[datetime] = None,
+    tz: Optional[tzinfo] = None,
+    settings: Optional[Settings] = None,
 ) -> bool:
-    """True when kickoff is known and ``now`` is at/after kickoff (Lagos)."""
-    kickoff = kickoff_in_lagos(start_time)
+    """True when kickoff is known and ``now`` is at/after kickoff (site tz)."""
+    site = _resolve_kickoff_tz(tz, now, settings)
+    kickoff = kickoff_in_site_tz(
+        start_time, tz=site, now=now, settings=settings
+    )
     if kickoff is None:
         return False
-    current = now.astimezone(LAGOS_TZ) if now else datetime.now(LAGOS_TZ)
+    current = now.astimezone(site) if now is not None else datetime.now(site)
     return current >= kickoff
 
 
@@ -121,12 +236,17 @@ def minutes_until_kickoff(
     start_time: Optional[str],
     *,
     now: Optional[datetime] = None,
+    tz: Optional[tzinfo] = None,
+    settings: Optional[Settings] = None,
 ) -> Optional[float]:
-    """Minutes from ``now`` until Lagos kickoff; None when kickoff unknown."""
-    kickoff = kickoff_in_lagos(start_time)
+    """Minutes from ``now`` until site-tz kickoff; None when kickoff unknown."""
+    site = _resolve_kickoff_tz(tz, now, settings)
+    kickoff = kickoff_in_site_tz(
+        start_time, tz=site, now=now, settings=settings
+    )
     if kickoff is None:
         return None
-    current = now.astimezone(LAGOS_TZ) if now else datetime.now(LAGOS_TZ)
+    current = now.astimezone(site) if now is not None else datetime.now(site)
     return (kickoff - current).total_seconds() / 60.0
 
 
@@ -135,6 +255,8 @@ def match_too_close_to_start(
     *,
     min_minutes: float = 5.0,
     now: Optional[datetime] = None,
+    tz: Optional[tzinfo] = None,
+    settings: Optional[Settings] = None,
 ) -> bool:
     """
     True when kickoff is known and is within ``min_minutes`` of now (or past).
@@ -142,24 +264,44 @@ def match_too_close_to_start(
     Unknown kickoffs are treated as far enough away (do not block).
     """
     if min_minutes is None or float(min_minutes) <= 0:
-        return match_has_started(start_time, now=now)
-    remaining = minutes_until_kickoff(start_time, now=now)
+        return match_has_started(
+            start_time, now=now, tz=tz, settings=settings
+        )
+    remaining = minutes_until_kickoff(
+        start_time, now=now, tz=tz, settings=settings
+    )
     if remaining is None:
         return False
     return remaining <= float(min_minutes)
 
 
-def format_kickoff_line(start_time: Optional[str]) -> str:
-    """Phone-friendly kickoff: Lagos plus Toronto when convertible."""
-    kickoff = kickoff_in_lagos(start_time)
+def format_kickoff_line(
+    start_time: Optional[str],
+    *,
+    tz: Optional[tzinfo] = None,
+    now: Optional[datetime] = None,
+    settings: Optional[Settings] = None,
+) -> str:
+    """Phone-friendly kickoff: site/browser time, optional Lagos secondary."""
+    site = _resolve_kickoff_tz(tz, now, settings)
+    kickoff = kickoff_in_site_tz(
+        start_time, tz=site, now=now, settings=settings
+    )
     if kickoff is None:
         raw = (start_time or "").strip()
         return f"Start: {raw}" if raw else "Start: unknown"
-    lagos = kickoff.strftime("%H:%M WAT")
-    toronto = kickoff.astimezone(TORONTO_TZ)
-    # EST/EDT abbreviation from the zone.
-    tor_label = toronto.strftime("%H:%M %Z")
-    return f"Start: {lagos} / {tor_label}"
+    site_label = kickoff.strftime("%H:%M %Z").strip() or kickoff.strftime("%H:%M")
+    # Secondary Lagos conversion when the site zone is not already WAT.
+    try:
+        site_key = getattr(site, "key", "") or ""
+    except Exception:
+        site_key = ""
+    if site_key == "Africa/Lagos":
+        return f"Start: {site_label}"
+    lagos = kickoff.astimezone(LAGOS_TZ).strftime("%H:%M WAT")
+    if lagos[:5] == site_label[:5] and "WAT" in site_label:
+        return f"Start: {site_label}"
+    return f"Start: {site_label} ({lagos})"
 
 
 def format_h2h_summary(leg: CleanLeg) -> str:
@@ -181,11 +323,17 @@ def format_same_day_net(leg: CleanLeg) -> str:
     return f"Same-day net: {leg.same_day_net:+d}"
 
 
-def format_clean_leg_block(leg: CleanLeg) -> str:
+def format_clean_leg_block(
+    leg: CleanLeg,
+    *,
+    settings: Optional[Settings] = None,
+    tz: Optional[tzinfo] = None,
+    now: Optional[datetime] = None,
+) -> str:
     lines = [
         f"• {leg.match.player_a} v {leg.match.player_b}",
         f"  {leg.selection} @ {leg.odds:.2f}",
-        f"  {format_kickoff_line(leg.match.start_time)}",
+        f"  {format_kickoff_line(leg.match.start_time, settings=settings, tz=tz, now=now)}",
         f"  {format_h2h_summary(leg)}",
         f"  {format_same_day_net(leg)}",
     ]
@@ -226,9 +374,15 @@ def format_clean_legs_message(
     reason: str = "",
     booking_codes: Optional[Sequence[str]] = None,
     tickets: Optional[int] = None,
+    settings: Optional[Settings] = None,
+    tz: Optional[tzinfo] = None,
+    now: Optional[datetime] = None,
 ) -> str:
     header = "🤖 Klembet Bot — Clean leg(s)"
-    blocks = [format_clean_leg_block(leg) for leg in legs]
+    blocks = [
+        format_clean_leg_block(leg, settings=settings, tz=tz, now=now)
+        for leg in legs
+    ]
     note = format_scan_ticket_note(
         status=status,
         reason=reason,
@@ -246,6 +400,8 @@ def select_clean_legs_to_alert(
     now: Optional[datetime] = None,
     session_date: Optional[str] = None,
     min_minutes_to_start: Optional[float] = None,
+    settings: Optional[Settings] = None,
+    tz: Optional[tzinfo] = None,
 ) -> list[CleanLeg]:
     """
     New clean legs for Telegram this scan.
@@ -261,10 +417,16 @@ def select_clean_legs_to_alert(
     )
     to_send: list[CleanLeg] = []
     for leg in legs:
-        if match_has_started(leg.match.start_time, now=now):
+        if match_has_started(
+            leg.match.start_time, now=now, tz=tz, settings=settings
+        ):
             continue
         if match_too_close_to_start(
-            leg.match.start_time, min_minutes=buffer, now=now
+            leg.match.start_time,
+            min_minutes=buffer,
+            now=now,
+            tz=tz,
+            settings=settings,
         ):
             continue
         key = clean_leg_alert_key(leg)
@@ -290,6 +452,8 @@ def sync_clean_leg_alert_state(
     now: Optional[datetime] = None,
     session_date: Optional[str] = None,
     min_minutes_to_start: Optional[float] = None,
+    settings: Optional[Settings] = None,
+    tz: Optional[tzinfo] = None,
 ) -> None:
     """
     Keep session alert rows in sync with the current clean set.
@@ -309,10 +473,16 @@ def sync_clean_leg_alert_state(
     }
     current_keys: set[str] = set()
     for leg in legs:
-        if match_has_started(leg.match.start_time, now=now):
+        if match_has_started(
+            leg.match.start_time, now=now, tz=tz, settings=settings
+        ):
             continue
         if match_too_close_to_start(
-            leg.match.start_time, min_minutes=buffer, now=now
+            leg.match.start_time,
+            min_minutes=buffer,
+            now=now,
+            tz=tz,
+            settings=settings,
         ):
             continue
         key = clean_leg_alert_key(leg)
@@ -489,6 +659,7 @@ class TelegramNotifier:
                 now=now,
                 session_date=session_date,
                 min_minutes_to_start=buffer,
+                settings=self.settings,
             )
             sent_legs: list[CleanLeg] = []
             sent_ok = False
@@ -499,6 +670,8 @@ class TelegramNotifier:
                     reason=reason if reason is not None else result.reason,
                     booking_codes=booking_codes,
                     tickets=len(result.tickets or []),
+                    settings=self.settings,
+                    now=now,
                 )
                 sent_ok = self.send(text)
                 if sent_ok:
@@ -515,6 +688,7 @@ class TelegramNotifier:
                 now=now,
                 session_date=session_date,
                 min_minutes_to_start=buffer,
+                settings=self.settings,
             )
             return sent_ok
         except Exception as exc:  # pragma: no cover - defensive
