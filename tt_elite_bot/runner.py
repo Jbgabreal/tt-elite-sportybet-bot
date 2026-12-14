@@ -204,9 +204,11 @@ class Runner:
         ]
         watch = [
             {
+                "match_id": w.match.match_id,
                 "match": f"{w.match.player_a} vs {w.match.player_b}",
                 "selection": w.match.selection,
                 "odds": round(float(w.match.odds), 2),
+                "start_time": w.match.start_time,
                 "reason": w.reason,
                 "h2h_win_rate": w.h2h_win_rate,
                 "h2h_meetings": w.h2h_meetings,

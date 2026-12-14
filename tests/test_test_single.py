@@ -187,6 +187,103 @@ def test_test_single_falls_back_to_watch_list(test_single_env) -> None:
     assert body["booking_code"] == "WATCH1"
 
 
+def test_watch_list_serializes_start_time(test_single_env) -> None:
+    client, service, _, _ = test_single_env
+    watch_match = make_match(
+        "Kukawka", "Opp", "Kukawka", 1.59, mid="m-kuk|a", start="18:40"
+    )
+    service.inject_scan_result_for_tests(
+        StrategyResult(
+            status="PASS",
+            reason="watch",
+            clean_legs=[],
+            tickets=[],
+            watch_list=[WatchItem(match=watch_match, reason="coin-flip")],
+            rejected=[],
+        )
+    )
+    res = client.get("/api/scan/result")
+    assert res.status_code == 200
+    watch = res.json()["watch_list"]
+    assert watch
+    assert watch[0]["selection"] == "Kukawka"
+    assert watch[0]["start_time"] == "18:40"
+
+
+def test_test_single_enriches_missing_kickoff_from_candidates(test_single_env) -> None:
+    """Watch legs without start_time still place after scrape kickoff lookup."""
+    client, service, _, state = test_single_env
+    _enable_live(client)
+    bare = make_match("Kukawka", "Opp", "Kukawka", 1.59, mid="m-kuk|a", start=None)
+    assert bare.start_time is None
+    scraped = make_match(
+        "Kukawka", "Opp", "Kukawka", 1.59, mid="m-kuk|a", start="19:10"
+    )
+    service.inject_scan_result_for_tests(
+        StrategyResult(
+            status="PASS",
+            reason="watch no kickoff on item",
+            clean_legs=[],
+            tickets=[],
+            watch_list=[WatchItem(match=bare, reason="weak H2H")],
+            rejected=[],
+        ),
+        candidates=[scraped],
+    )
+    state["driver"] = FakeDriver(service.effective_settings(), book_code="KICK1")
+    res = client.post("/api/test-single", json={"stake_ngn": 600})
+    body = res.json()
+    assert body["ok"] is True, body
+    assert body["selection"] == "Kukawka"
+    assert body["booking_code"] == "KICK1"
+
+
+def test_test_single_lists_no_kickoff_rejection(test_single_env) -> None:
+    client, service, _, _ = test_single_env
+    _enable_live(client)
+    bare = make_match("Kukawka", "Opp", "Kukawka", 1.59, mid="m-kuk|a", start=None)
+    service.inject_scan_result_for_tests(
+        StrategyResult(
+            status="PASS",
+            reason="watch",
+            clean_legs=[],
+            tickets=[],
+            watch_list=[WatchItem(match=bare, reason="weak H2H")],
+            rejected=[],
+        ),
+        candidates=[],  # no scrape row to enrich from
+    )
+    res = client.post("/api/test-single", json={"stake_ngn": 600})
+    body = res.json()
+    assert body["ok"] is False
+    assert "Kukawka 1.59: no kickoff time" in body["message"]
+
+
+def test_test_single_uses_serialized_watch_when_raw_cleared(test_single_env) -> None:
+    client, service, _, state = test_single_env
+    _enable_live(client)
+    watch_match = make_match(
+        "Iwasyszyn", "X", "Iwasyszyn", 1.76, mid="m-iwa|a", start="20:00"
+    )
+    service.inject_scan_result_for_tests(
+        StrategyResult(
+            status="PASS",
+            reason="watch",
+            clean_legs=[],
+            tickets=[],
+            watch_list=[WatchItem(match=watch_match, reason="coin-flip")],
+            rejected=[],
+        )
+    )
+    # Simulate process state where only the API scan payload remains.
+    service._last_watch_items = []
+    state["driver"] = FakeDriver(service.effective_settings(), book_code="SER1")
+    res = client.post("/api/test-single", json={"stake_ngn": 600})
+    body = res.json()
+    assert body["ok"] is True, body
+    assert body["selection"] == "Iwasyszyn"
+
+
 def test_test_single_busy_when_browser_locked(test_single_env) -> None:
     client, service, _, _ = test_single_env
     _enable_live(client)
@@ -220,7 +317,8 @@ def test_test_single_rejects_odds_outside_band(test_single_env) -> None:
     res = client.post("/api/test-single", json={"stake_ngn": 600})
     body = res.json()
     assert body["ok"] is False
-    assert "placeable" in body["message"].lower() or "odds" in body["message"].lower()
+    assert "Eve 2.10:" in body["message"]
+    assert "odds" in body["message"].lower() or "sweet spot" in body["message"].lower()
 
 
 def test_ledger_get_ticket_mode(tmp_path: Path) -> None:

@@ -6,6 +6,7 @@ import json
 import logging
 import threading
 import uuid
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
@@ -43,6 +44,7 @@ from tt_elite_bot.strategy import (
     AccaTicket,
     CleanLeg,
     MatchCandidate,
+    RejectedItem,
     StrategyResult,
     WatchItem,
     evaluate_window,
@@ -119,6 +121,8 @@ class DashboardService:
         # Raw legs from the latest scan — used by manual Test Single placement.
         self._last_clean_legs: list[CleanLeg] = []
         self._last_watch_items: list[WatchItem] = []
+        # Upcoming scrape rows for kickoff enrichment when watch/clean omit start_time.
+        self._last_candidates: list[MatchCandidate] = []
         self._pending_accas: dict[str, AccaTicket] = {}
         self._pending_stakes: dict[str, float] = {}
         self._confirm_live = False
@@ -861,6 +865,7 @@ class DashboardService:
                     selection=w.match.selection,
                     odds=w.match.odds,
                     reason=w.reason,
+                    start_time=w.match.start_time,
                     h2h_win_rate=w.h2h_win_rate,
                     h2h_meetings=w.h2h_meetings,
                     form_note=w.form_note,
@@ -1530,6 +1535,8 @@ class DashboardService:
 
                 self._set_scan(phase="scrape", message="Scraping TT Elite matches…")
                 candidates = driver.scrape_upcoming_matches()
+                with self._lock:
+                    self._last_candidates = list(candidates)
 
                 # Open-bet legs: best-effort; scan continues if this fails.
                 open_bet_keys: set[str] = set()
@@ -1825,6 +1832,90 @@ class DashboardService:
             fade_cold_opp=bool(item.fade_cold_opp),
         )
 
+    @staticmethod
+    def _watch_out_as_clean_leg(item: WatchOut) -> CleanLeg:
+        """Rebuild a leg from the serialized scan result (API / UI shape)."""
+        match = MatchCandidate(
+            match_id=item.match_id,
+            player_a=item.player_a,
+            player_b=item.player_b,
+            selection=item.selection,
+            odds=float(item.odds),
+            start_time=item.start_time,
+        )
+        return CleanLeg(
+            match=match,
+            reason=item.reason or "watch_list",
+            h2h_win_rate=item.h2h_win_rate,
+            h2h_meetings=int(item.h2h_meetings or 0),
+            form_note=item.form_note or "",
+            opp_same_day_wins=item.opp_same_day_wins,
+            opp_same_day_losses=item.opp_same_day_losses,
+            opp_same_day_net=item.opp_same_day_net,
+            fade_cold_opp=bool(item.fade_cold_opp),
+        )
+
+    def _lookup_kickoff_from_candidates(
+        self,
+        *,
+        match_id: str,
+        selection: str = "",
+    ) -> Optional[str]:
+        """Find HH:MM kickoff on the latest scrape by match_id (or selection)."""
+        want_id = (match_id or "").strip().lower()
+        want_sel = (selection or "").strip().lower()
+        with self._lock:
+            candidates = list(self._last_candidates)
+        for cand in candidates:
+            st = (cand.start_time or "").strip()
+            if not st:
+                continue
+            if want_id and (cand.match_id or "").strip().lower() == want_id:
+                return st
+        if want_sel:
+            for cand in candidates:
+                st = (cand.start_time or "").strip()
+                if not st:
+                    continue
+                if (cand.selection or "").strip().lower() == want_sel:
+                    return st
+        return None
+
+    def _enrich_leg_kickoff(self, leg: CleanLeg) -> CleanLeg:
+        """Attach kickoff from the scrape when the leg is missing start_time."""
+        if (leg.match.start_time or "").strip():
+            return leg
+        found = self._lookup_kickoff_from_candidates(
+            match_id=leg.match_id, selection=leg.selection or ""
+        )
+        if not found:
+            return leg
+        return CleanLeg(
+            match=replace(leg.match, start_time=found),
+            h2h=leg.h2h,
+            reason=leg.reason,
+            session_penalty=leg.session_penalty,
+            h2h_win_rate=leg.h2h_win_rate,
+            h2h_meetings=leg.h2h_meetings,
+            h2h_strong=leg.h2h_strong,
+            h2h_coin_flip=leg.h2h_coin_flip,
+            form_note=leg.form_note,
+            watch_reason=leg.watch_reason,
+            same_day_wins=leg.same_day_wins,
+            same_day_losses=leg.same_day_losses,
+            same_day_net=leg.same_day_net,
+            same_day_status=leg.same_day_status,
+            opp_same_day_wins=leg.opp_same_day_wins,
+            opp_same_day_losses=leg.opp_same_day_losses,
+            opp_same_day_net=leg.opp_same_day_net,
+            opp_same_day_status=leg.opp_same_day_status,
+            fade_cold_opp=leg.fade_cold_opp,
+        )
+
+    @staticmethod
+    def _format_test_single_reject(leg: CleanLeg, reason: str) -> str:
+        return f"{leg.selection} {float(leg.odds):.2f}: {reason}"
+
     def _leg_placeable_for_test_single(
         self, leg: CleanLeg, settings: Settings
     ) -> Optional[str]:
@@ -1834,17 +1925,28 @@ class DashboardService:
         )
         if band:
             return band
+        kickoff = (leg.match.start_time or "").strip()
+        if not kickoff:
+            return "no kickoff time"
         buffer = int(
             getattr(settings, "min_minutes_to_start_for_placement", 2) or 2
         )
-        if match_too_close_to_start(
-            leg.match.start_time, min_minutes=float(buffer)
-        ):
-            return (
-                f"kickoff within {buffer} min "
-                f"(start={leg.match.start_time or 'unknown'})"
-            )
+        if match_too_close_to_start(kickoff, min_minutes=float(buffer)):
+            return f"kickoff within {buffer} min (start={kickoff})"
         return None
+
+    def _test_single_leg_pool(self) -> tuple[list[CleanLeg], list[CleanLeg]]:
+        """Clean + watch legs from the latest scan (raw + serialized fallback)."""
+        with self._lock:
+            clean = list(self._last_clean_legs)
+            watch_items = list(self._last_watch_items)
+            watch_out = list(self._last_result.watch_list or [])
+
+        watch_legs = [self._watch_item_as_clean_leg(w) for w in watch_items]
+        if not watch_legs and watch_out:
+            # Fallback when in-memory WatchItems were cleared but API result remains.
+            watch_legs = [self._watch_out_as_clean_leg(w) for w in watch_out]
+        return clean, watch_legs
 
     def _pick_test_single_leg(
         self,
@@ -1855,49 +1957,58 @@ class DashboardService:
         Resolve the single leg to place.
 
         Explicit match_id/selection wins; otherwise top clean leg, then best
-        watch-list leg (lowest odds still inside the allowed band).
+        watch-list leg (lowest odds still inside the allowed band). Missing
+        kickoff is filled from the latest scrape by match_id when possible.
         """
-        with self._lock:
-            clean = list(self._last_clean_legs)
-            watch = list(self._last_watch_items)
-
+        clean, watch_legs = self._test_single_leg_pool()
         want_id = (req.match_id or "").strip()
         want_sel = (req.selection or "").strip().lower()
 
+        def _evaluate(leg: CleanLeg) -> tuple[CleanLeg, Optional[str]]:
+            enriched = self._enrich_leg_kickoff(leg)
+            return enriched, self._leg_placeable_for_test_single(enriched, settings)
+
         if want_id or want_sel:
-            pool: list[CleanLeg] = list(clean) + [
-                self._watch_item_as_clean_leg(w) for w in watch
-            ]
+            pool = list(clean) + list(watch_legs)
+            matched = False
             for leg in pool:
                 if want_id and leg.match_id != want_id:
                     continue
                 if want_sel and (leg.selection or "").strip().lower() != want_sel:
                     continue
-                reason = self._leg_placeable_for_test_single(leg, settings)
+                matched = True
+                enriched, reason = _evaluate(leg)
                 if reason:
-                    return None, f"Selected leg not placeable: {reason}"
-                return leg, ""
-            return None, "No matching leg in latest scan (clean or watch list)"
+                    return None, (
+                        "Selected leg not placeable: "
+                        + self._format_test_single_reject(enriched, reason)
+                    )
+                return enriched, ""
+            if not matched:
+                return None, "No matching leg in latest scan (clean or watch list)"
 
+        rejections: list[str] = []
         for leg in clean:
-            reason = self._leg_placeable_for_test_single(leg, settings)
+            enriched, reason = _evaluate(leg)
             if reason is None:
-                return leg, ""
-        # Best watch-list: prefer lowest odds still in band / kickoff-ok.
-        candidates: list[CleanLeg] = []
-        for w in watch:
-            leg = self._watch_item_as_clean_leg(w)
-            if self._leg_placeable_for_test_single(leg, settings) is None:
-                candidates.append(leg)
-        if candidates:
-            candidates.sort(key=lambda lg: float(lg.odds))
-            return candidates[0], ""
-        if not clean and not watch:
+                return enriched, ""
+            rejections.append(self._format_test_single_reject(enriched, reason))
+
+        placeable_watch: list[CleanLeg] = []
+        for leg in watch_legs:
+            enriched, reason = _evaluate(leg)
+            if reason is None:
+                placeable_watch.append(enriched)
+            else:
+                rejections.append(self._format_test_single_reject(enriched, reason))
+        if placeable_watch:
+            placeable_watch.sort(key=lambda lg: float(lg.odds))
+            return placeable_watch[0], ""
+
+        if not clean and not watch_legs:
             return None, "No scan result yet — run Scan Now first"
-        return None, (
-            "No placeable clean or watch-list leg "
-            "(need odds 1.45–1.99 and kickoff far enough)"
-        )
+        detail = "; ".join(rejections) if rejections else "no candidates"
+        return None, f"No placeable clean or watch-list leg — {detail}"
 
     def place_test_single(self, req: TestSingleRequest) -> TestSingleResponse:
         """
@@ -2458,6 +2569,7 @@ class DashboardService:
         result: StrategyResult,
         *,
         balance_ngn: float = 10_000.0,
+        candidates: Optional[list[MatchCandidate]] = None,
     ) -> ScanResultOut:
         """Build pending accas from a StrategyResult without Playwright."""
         settings = self.effective_settings()
@@ -2475,12 +2587,32 @@ class DashboardService:
                     ticket, acca_id=acca_id, stake_ngn=plan.stake_ngn
                 )
             )
+        # Default upcoming list = matches already present on the result.
+        if candidates is None:
+            seen: dict[str, MatchCandidate] = {}
+            for leg in result.clean_legs:
+                seen[leg.match_id] = leg.match
+            for w in result.watch_list:
+                seen[w.match.match_id] = w.match
+            for item in result.rejected:
+                try:
+                    rej = item if isinstance(item, RejectedItem) else None
+                    if rej is None and isinstance(item, tuple) and item:
+                        m = item[0]
+                        if isinstance(m, MatchCandidate):
+                            seen[m.match_id] = m
+                    elif rej is not None:
+                        seen[rej.match.match_id] = rej.match
+                except Exception:
+                    pass
+            candidates = list(seen.values())
         with self._lock:
             self._pending_accas = pending
             self._pending_stakes = stakes
             self._balance_ngn = balance_ngn
             self._last_clean_legs = list(result.clean_legs)
             self._last_watch_items = list(result.watch_list)
+            self._last_candidates = list(candidates)
             rejected = [
                 serialize_rejected_dict(item, odds_as_string=True)
                 for item in result.rejected

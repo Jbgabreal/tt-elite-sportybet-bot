@@ -193,7 +193,7 @@
     root.innerHTML = items.map((w) => `
       <div class="watch-card">
         <strong>${escapeHtml(w.selection)}</strong>
-        <div class="meta">${escapeHtml(w.player_a)} vs ${escapeHtml(w.player_b)} @ ${Number(w.odds).toFixed(2)}</div>
+        <div class="meta">${escapeHtml(w.player_a)} vs ${escapeHtml(w.player_b)} @ ${Number(w.odds).toFixed(2)}${w.start_time ? ` · ${escapeHtml(w.start_time)}` : ""}</div>
         <div class="hint">${escapeHtml(w.reason)}</div>
       </div>
     `).join("");
