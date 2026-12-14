@@ -72,6 +72,8 @@ class TestClearBetslipUnit:
         monkeypatch.setattr(driver, "_close_booking_modal", lambda: None)
         monkeypatch.setattr(driver, "_ensure_betslip_panel_ready", lambda: None)
         monkeypatch.setattr(driver, "_confirm_remove_all_dialog", lambda: False)
+        monkeypatch.setattr(driver, "_accept_betslip_changes", lambda: False)
+        monkeypatch.setattr(driver, "_reload_for_betslip_clear", lambda: None)
         monkeypatch.setattr(
             driver, "_remove_betslip_legs_individually", lambda **kwargs: 3
         )
@@ -84,6 +86,46 @@ class TestClearBetslipUnit:
 
         with pytest.raises(RuntimeError, match="Could not clear SportyBet betslip"):
             driver.clear_betslip(require_empty=True)
+
+    def test_clear_betslip_reloads_when_stuck(
+        self, tmp_settings, monkeypatch
+    ) -> None:
+        driver = SportyBetDriver(tmp_settings, headed=False)
+        driver._page = MagicMock()
+        driver.screenshot = lambda label: tmp_settings.artifacts_dir / f"{label}.png"
+        tmp_settings.artifacts_dir.mkdir(parents=True, exist_ok=True)
+
+        # First round stays stuck; after reload, clears to 0.
+        counts = {"n": 0}
+
+        def _count() -> int:
+            counts["n"] += 1
+            # initial before + 3 attempts + per-leg checks, then post-reload zeros
+            return 0 if counts["n"] > 8 else 1
+
+        reloads = {"n": 0}
+
+        def _reload() -> None:
+            reloads["n"] += 1
+
+        monkeypatch.setattr(driver, "_betslip_selection_count", _count)
+        monkeypatch.setattr(driver, "_close_booking_modal", lambda: None)
+        monkeypatch.setattr(driver, "_ensure_betslip_panel_ready", lambda: None)
+        monkeypatch.setattr(driver, "_confirm_remove_all_dialog", lambda: False)
+        monkeypatch.setattr(driver, "_accept_betslip_changes", lambda: True)
+        monkeypatch.setattr(driver, "_reload_for_betslip_clear", _reload)
+        monkeypatch.setattr(
+            driver, "_remove_betslip_legs_individually", lambda **kwargs: 1
+        )
+        remove_loc = MagicMock()
+        remove_loc.count.return_value = 1
+        monkeypatch.setattr(
+            driver.selectors, "locate_remove_all", lambda page: remove_loc
+        )
+        monkeypatch.setattr(driver, "_click_first_visible", lambda loc, **kw: True)
+
+        assert driver.clear_betslip(require_empty=True) == 0
+        assert reloads["n"] == 1
 
     def test_clear_betslip_noop_when_already_empty(
         self, tmp_settings, monkeypatch
@@ -181,6 +223,9 @@ class TrackingFakeDriver:
     ) -> int:
         return 0
 
+    def read_open_bet_legs(self, *, candidates=None, navigate: bool = True):
+        return []
+
     def fetch_url_text(self, url: str, *, timeout_ms: float = 12_000):
         return None
 
@@ -241,8 +286,16 @@ class TrackingFakeDriver:
                 aborted=True,
                 reason="odds-drift abort",
                 drift_reasons=list(drift.reasons) or ["forced"],
+                place_clicked=False,
+                reason_code="ODDS_DRIFT",
             )
-        return PlaceResult(placed=True, aborted=False, reason="submitted")
+        return PlaceResult(
+            placed=True,
+            aborted=False,
+            reason="submitted",
+            place_clicked=True,
+            reason_code="OK",
+        )
 
 
 @pytest.fixture

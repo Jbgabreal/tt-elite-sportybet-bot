@@ -14,6 +14,20 @@ from tt_elite_bot.guardrails import Guardrails
 from tt_elite_bot.h2h import H2HClient
 from tt_elite_bot.ledger import Ledger
 from tt_elite_bot.notifier import TelegramNotifier
+from tt_elite_bot.placement import (
+    REASON_DUPLICATE_LOCK,
+    REASON_LEG_CONFLICT,
+    REASON_PASS_EXCLUDED,
+    REASON_PAUSED,
+    REASON_PREFLIGHT,
+    classify_place_failure,
+    combo_signature,
+    excluded_leg_summary,
+    infra_fingerprint,
+    is_infrastructure_failure,
+    rebuild_tickets,
+    ticket_leg_labels,
+)
 from tt_elite_bot.sportybet_driver import (
     BrowserBusyError,
     SessionWallError,
@@ -26,6 +40,7 @@ from tt_elite_bot.strategy import (
     MatchCandidate,
     StrategyResult,
     evaluate_window,
+    match_key_for,
     serialize_evaluated_legs,
     serialize_rejected_dict,
 )
@@ -37,6 +52,7 @@ from tt_elite_bot.web.schemas import (
     DashboardSettingsUpdate,
     HistoryOut,
     KillSwitchOut,
+    LegBlockOut,
     LegOut,
     MessageOut,
     PlaceBetRequest,
@@ -135,6 +151,7 @@ class DashboardService:
             fade_cold_opp_net_max=s.fade_cold_opp_net_max,
             same_day_form_fail_closed=s.same_day_form_fail_closed,
             max_consecutive_losses=s.max_consecutive_losses,
+            skip_legs_in_open_bets=s.skip_legs_in_open_bets,
         )
 
     def _strategy_update_dict(self, strat: StrategySettingsOut) -> dict:
@@ -167,6 +184,7 @@ class DashboardService:
             "fade_cold_opp_net_max": strat.fade_cold_opp_net_max,
             "same_day_form_fail_closed": strat.same_day_form_fail_closed,
             "max_consecutive_losses": strat.max_consecutive_losses,
+            "skip_legs_in_open_bets": strat.skip_legs_in_open_bets,
         }
 
     def _apply_strategy_to_settings(
@@ -261,6 +279,7 @@ class DashboardService:
             "same_day_form_fail_closed": True,
             "prefer_two_folds": True,
             "stake_pct": 0.025,
+            "skip_legs_in_open_bets": True,
         }
         for key, value in defaults.items():
             if key not in out:
@@ -460,6 +479,17 @@ class DashboardService:
                     )
                 )
             )
+            blocks = [
+                LegBlockOut(
+                    match_key=row["match_key"],
+                    reason=row["reason"],
+                    source=row["source"],
+                    created_at=row.get("created_at") or "",
+                    expires_at=row.get("expires_at"),
+                    session_date=row.get("session_date") or "",
+                )
+                for row in self.ledger.get_leg_blocks()
+            ]
             return StatusOut(
                 session=self._session,
                 kill_switch=KillSwitchOut(
@@ -479,6 +509,9 @@ class DashboardService:
                 auto_scan_next_at=_iso(self._auto_scan_next_at),
                 balance_ngn=self._balance_ngn,
                 next_stake_ngn=self._next_stake(self._balance_ngn),
+                leg_blocklist=blocks,
+                auto_place_paused=self.ledger.is_auto_place_paused(),
+                auto_place_pause_reason=self.ledger.get_auto_place_pause_reason(),
             )
 
     # ------------------------------------------------------------------ login / refresh
@@ -783,6 +816,30 @@ class DashboardService:
             settings.execution_mode == "live" and bool(settings.live_confirmed)
         )
 
+    def _best_effort_clear_slip(self, driver: Any, *, context: str) -> None:
+        try:
+            driver.clear_betslip(require_empty=False)
+        except Exception as exc:
+            logger.warning("Best-effort clear_betslip after %s failed: %s", context, exc)
+
+    def _alert_placement(
+        self,
+        *,
+        reason_code: str,
+        detail: str,
+        legs: Optional[list[str]] = None,
+        next_action: str = "",
+    ) -> None:
+        try:
+            TelegramNotifier(self.effective_settings()).alert_placement_issue(
+                reason_code=reason_code,
+                detail=detail,
+                legs=legs,
+                next_action=next_action,
+            )
+        except Exception as exc:
+            logger.warning("Placement alert failed: %s", exc)
+
     def _process_qualify_ticket(
         self,
         *,
@@ -792,12 +849,16 @@ class DashboardService:
         balance_ngn: float,
         live_auto: bool,
         booking_codes: list[str],
-    ) -> AccaOut:
+    ) -> tuple[AccaOut, dict[str, Any]]:
         """
         Dry-run: generate Booking Code only and persist a paper ticket.
 
-        Live Auto-Place: preflight + duplicate lock → booking code → Place Bet
-        → Confirm (with live odds band/drift re-check) → persist LIVE ticket.
+        Live Auto-Place: preflight (no lock) → booking code → acquire lock →
+        Place Bet → Confirm → persist LIVE ticket. Locks are released on every
+        non-placed outcome unless Place Bet was already clicked.
+
+        Returns ``(AccaOut, place_meta)`` where place_meta has reason_code,
+        place_clicked, conflict_match_keys, combo_signature.
         """
         plan = guards.size_stake(balance_ngn, share=ticket.stake_share)
         acca_id = str(uuid.uuid4())
@@ -808,6 +869,19 @@ class DashboardService:
         ticket_id: Optional[str] = None
         place_mode = "live" if live_auto else "paper"
         place_message = ""
+        reason_code = ""
+        place_clicked = False
+        conflict_keys: list[str] = []
+        lock_acquired = False
+        sig = combo_signature(ticket)
+
+        def _meta() -> dict[str, Any]:
+            return {
+                "reason_code": reason_code,
+                "place_clicked": place_clicked,
+                "conflict_match_keys": list(conflict_keys),
+                "combo_signature": sig,
+            }
 
         if live_auto:
             ticket_id = str(uuid.uuid4())
@@ -817,23 +891,38 @@ class DashboardService:
                 confirm_live=True,
                 ticket_id=ticket_id,
                 require_live=True,
+                acquire_lock=False,
             )
             if not pre.allowed or pre.stake is None:
                 place_message = "; ".join(pre.reasons) or "preflight denied"
+                reason_code = (
+                    REASON_DUPLICATE_LOCK
+                    if any("Duplicate" in r for r in pre.reasons)
+                    else REASON_PREFLIGHT
+                )
                 self.ledger.log_activity(
                     f"Live auto-place skipped for {ticket.label}: {place_message}",
                     level="warning",
                     category="place",
                 )
-                return self._serialize_ticket(
-                    ticket,
-                    acca_id=acca_id,
-                    stake_ngn=plan.stake_ngn,
-                    booking_code=None,
-                    placed=False,
-                    ticket_id=None,
-                    place_mode="live",
-                    place_message=place_message,
+                self._alert_placement(
+                    reason_code=reason_code,
+                    detail=place_message,
+                    legs=ticket_leg_labels(ticket),
+                    next_action="rebuild or skip",
+                )
+                return (
+                    self._serialize_ticket(
+                        ticket,
+                        acca_id=acca_id,
+                        stake_ngn=plan.stake_ngn,
+                        booking_code=None,
+                        placed=False,
+                        ticket_id=None,
+                        place_mode="live",
+                        place_message=place_message,
+                    ),
+                    _meta(),
                 )
             plan = pre.stake
 
@@ -862,16 +951,50 @@ class DashboardService:
                     mode="paper",
                 )
                 place_message = f"Booking code {code} captured (dry-run)"
-                return self._serialize_ticket(
-                    ticket,
-                    acca_id=acca_id,
-                    stake_ngn=plan.stake_ngn,
-                    booking_code=code,
-                    placed=False,
-                    ticket_id=ticket_id,
-                    place_mode="paper",
-                    place_message=place_message,
+                return (
+                    self._serialize_ticket(
+                        ticket,
+                        acca_id=acca_id,
+                        stake_ngn=plan.stake_ngn,
+                        booking_code=code,
+                        placed=False,
+                        ticket_id=ticket_id,
+                        place_mode="paper",
+                        place_message=place_message,
+                    ),
+                    _meta(),
                 )
+
+            # Acquire duplicate lock only immediately before Place Bet.
+            assert ticket_id is not None
+            lock = guards.check_and_lock_ticket(ticket, ticket_id=ticket_id)
+            if not lock.allowed:
+                place_message = "; ".join(lock.reasons) or "duplicate lock denied"
+                reason_code = REASON_DUPLICATE_LOCK
+                self._best_effort_clear_slip(driver, context="duplicate-lock deny")
+                self.ledger.log_activity(
+                    place_message, level="warning", category="place"
+                )
+                self._alert_placement(
+                    reason_code=reason_code,
+                    detail=place_message,
+                    legs=ticket_leg_labels(ticket),
+                    next_action="rebuild with exclusions",
+                )
+                return (
+                    self._serialize_ticket(
+                        ticket,
+                        acca_id=acca_id,
+                        stake_ngn=plan.stake_ngn,
+                        booking_code=code,
+                        placed=False,
+                        ticket_id=None,
+                        place_mode="live",
+                        place_message=place_message,
+                    ),
+                    _meta(),
+                )
+            lock_acquired = True
 
             def _drift(expected_legs, **kwargs):
                 return guards.check_odds_drift(expected_legs, **kwargs)
@@ -883,6 +1006,13 @@ class DashboardService:
                 expected_total_odds=ticket.total_odds,
                 navigate=False,
             )
+            place_clicked = bool(getattr(place, "place_clicked", False))
+            reason_code = (
+                getattr(place, "reason_code", None)
+                or classify_place_failure(place.reason or "")
+            )
+            conflict_keys = list(getattr(place, "conflict_match_keys", None) or [])
+
             if place.aborted or not place.placed:
                 place_message = f"Live place aborted: {place.reason}"
                 if place.drift_reasons:
@@ -890,6 +1020,11 @@ class DashboardService:
                 self.ledger.log_activity(
                     place_message, level="warning", category="place"
                 )
+                # Release lock only when Place was never clicked.
+                if lock_acquired and not place_clicked:
+                    guards.release_ticket_lock(ticket_id)
+                    lock_acquired = False
+                self._best_effort_clear_slip(driver, context="place abort")
                 # Still keep the booking code row as paper so the scan audit
                 # retains evidence; do not mark as LIVE.
                 paper_id = str(uuid.uuid4())
@@ -903,18 +1038,20 @@ class DashboardService:
                     booking_odds=booking_odds,
                     mode="paper",
                 )
-                return self._serialize_ticket(
-                    ticket,
-                    acca_id=acca_id,
-                    stake_ngn=plan.stake_ngn,
-                    booking_code=code,
-                    placed=False,
-                    ticket_id=paper_id,
-                    place_mode="live",
-                    place_message=place_message,
+                return (
+                    self._serialize_ticket(
+                        ticket,
+                        acca_id=acca_id,
+                        stake_ngn=plan.stake_ngn,
+                        booking_code=code,
+                        placed=False,
+                        ticket_id=paper_id,
+                        place_mode="live",
+                        place_message=place_message,
+                    ),
+                    _meta(),
                 )
 
-            assert ticket_id is not None
             self.ledger.record_open_ticket(
                 ticket_id,
                 booking_code=code,
@@ -926,7 +1063,9 @@ class DashboardService:
                 mode="live",
             )
             self.ledger.increment_daily_bet(plan.stake_ngn)
+            self.ledger.reset_infra_failure_streak()
             placed = True
+            reason_code = "OK"
             place_message = f"LIVE placed — code {code}"
             try:
                 TelegramNotifier(self.effective_settings()).alert_booking(
@@ -944,15 +1083,18 @@ class DashboardService:
                 level="warning",
                 category="place",
             )
-            return self._serialize_ticket(
-                ticket,
-                acca_id=acca_id,
-                stake_ngn=plan.stake_ngn,
-                booking_code=code,
-                placed=placed,
-                ticket_id=ticket_id,
-                place_mode="live",
-                place_message=place_message,
+            return (
+                self._serialize_ticket(
+                    ticket,
+                    acca_id=acca_id,
+                    stake_ngn=plan.stake_ngn,
+                    booking_code=code,
+                    placed=placed,
+                    ticket_id=ticket_id,
+                    place_mode="live",
+                    place_message=place_message,
+                ),
+                _meta(),
             )
         except Exception as exc:
             logger.warning(
@@ -962,6 +1104,11 @@ class DashboardService:
                 exc,
             )
             place_message = str(exc)
+            reason_code = classify_place_failure(place_message)
+            if lock_acquired and not place_clicked:
+                guards.release_ticket_lock(ticket_id)
+                lock_acquired = False
+            self._best_effort_clear_slip(driver, context="qualify exception")
             self.ledger.log_activity(
                 (
                     f"{'Live auto-place' if live_auto else 'Booking code'} "
@@ -970,16 +1117,205 @@ class DashboardService:
                 level="warning",
                 category="scan",
             )
-            return self._serialize_ticket(
-                ticket,
-                acca_id=acca_id,
-                stake_ngn=plan.stake_ngn,
-                booking_code=code,
-                placed=False,
-                ticket_id=ticket_id if live_auto else None,
-                place_mode=place_mode,
-                place_message=place_message,
+            return (
+                self._serialize_ticket(
+                    ticket,
+                    acca_id=acca_id,
+                    stake_ngn=plan.stake_ngn,
+                    booking_code=code,
+                    placed=False,
+                    ticket_id=ticket_id if live_auto and place_clicked else None,
+                    place_mode=place_mode,
+                    place_message=place_message,
+                ),
+                _meta(),
             )
+
+    def _live_rebuild_place_loop(
+        self,
+        *,
+        driver: Any,
+        guards: Guardrails,
+        settings: Settings,
+        clean_legs: list[CleanLeg],
+        balance_ngn: float,
+        open_bet_keys: set[str],
+        booking_codes: list[str],
+    ) -> tuple[
+        list[AccaOut],
+        dict[str, AccaTicket],
+        dict[str, float],
+        list[str],
+        str,
+        str,
+    ]:
+        """
+        Up to 3 live placement attempts per scan.
+
+        Each attempt rebuilds from clean legs after excluding blocklist ∪ open-bet
+        legs ∪ conflicts found in this scan. Prefer 2-fold ≥3.00, else 3-fold.
+        """
+        accas: list[AccaOut] = []
+        pending: dict[str, AccaTicket] = {}
+        stakes: dict[str, float] = {}
+        scan_conflicts: set[str] = set()
+        skip_open = bool(getattr(settings, "skip_legs_in_open_bets", True))
+        max_attempts = 3
+        last_reason = "No qualifying combo after rebuilds"
+        status = "PASS"
+
+        for attempt in range(1, max_attempts + 1):
+            if self.ledger.is_auto_place_paused():
+                last_reason = (
+                    "Auto-placement paused: "
+                    + (self.ledger.get_auto_place_pause_reason() or "infra backoff")
+                )
+                status = "PASS"
+                break
+
+            exclude = set(self.ledger.get_blocked_match_keys())
+            exclude |= scan_conflicts
+            if skip_open:
+                exclude |= set(open_bet_keys)
+            failed_sigs = self.ledger.get_failed_combo_signatures()
+
+            # Fresh balance for 2.5% stake sizing each attempt.
+            try:
+                bal = driver.read_balance_and_bets(navigate=False)
+                balance_ngn = float(bal.available_ngn or balance_ngn)
+                with self._lock:
+                    self._balance_ngn = balance_ngn
+            except Exception as exc:
+                logger.warning("Balance re-read before attempt %s failed: %s", attempt, exc)
+
+            tickets, available, _ = rebuild_tickets(
+                clean_legs,
+                settings,
+                exclude_keys=exclude,
+                failed_combo_sigs=failed_sigs,
+            )
+            excluded_labels = excluded_leg_summary(clean_legs, exclude)
+            if not tickets:
+                last_reason = (
+                    f"PASS_EXCLUDED: no clean 2/3-fold ≥{settings.min_acca_odds:.2f} "
+                    f"from {len(available)} available legs "
+                    f"(excluded={len(exclude)}: {', '.join(excluded_labels[:8]) or 'none'})"
+                )
+                self.ledger.log_activity(
+                    f"Attempt {attempt}: {last_reason}",
+                    level="info",
+                    category="place",
+                )
+                self._alert_placement(
+                    reason_code=REASON_PASS_EXCLUDED,
+                    detail=last_reason,
+                    next_action="wait for next scan",
+                )
+                status = "PASS"
+                break
+
+            # Place the first rebuilt ticket this attempt (rebuild again on failure).
+            ticket = tickets[0]
+            sig = combo_signature(ticket)
+            self.ledger.log_activity(
+                (
+                    f"Attempt {attempt}: rebuild combo={ticket.label} "
+                    f"legs={ticket_leg_labels(ticket)} odds={ticket.total_odds:.2f} "
+                    f"excluded={sorted(exclude)[:12]}"
+                ),
+                level="info",
+                category="place",
+            )
+
+            acca_out, meta = self._process_qualify_ticket(
+                driver=driver,
+                guards=guards,
+                ticket=ticket,
+                balance_ngn=balance_ngn,
+                live_auto=True,
+                booking_codes=booking_codes,
+            )
+            pending[acca_out.id] = ticket
+            stakes[acca_out.id] = acca_out.stake_ngn
+            accas.append(acca_out)
+
+            reason_code = str(meta.get("reason_code") or "")
+            if acca_out.placed:
+                status = "QUALIFY"
+                last_reason = (
+                    f"LIVE placed attempt {attempt}: {acca_out.place_message}"
+                )
+                break
+
+            # Non-placed outcome — alert and decide rebuild vs pause.
+            next_action = "rebuild"
+            detail = acca_out.place_message or reason_code or "placement failed"
+            self.ledger.log_activity(
+                f"Attempt {attempt} failed [{reason_code}]: {detail}",
+                level="warning",
+                category="place",
+            )
+
+            if reason_code == REASON_LEG_CONFLICT or (
+                meta.get("conflict_match_keys")
+            ):
+                for key in meta.get("conflict_match_keys") or [
+                    leg.match_key for leg in ticket.legs
+                ]:
+                    scan_conflicts.add(key)
+                    self.ledger.add_leg_block(
+                        key,
+                        reason=detail[:200],
+                        source="leg_conflict",
+                    )
+                self.ledger.remember_failed_combo(sig, reason=reason_code)
+                next_action = "block conflicting legs and rebuild"
+            elif is_infrastructure_failure(reason_code):
+                fp = infra_fingerprint(reason_code, detail)
+                count, newly_paused = self.ledger.note_infra_failure(fp)
+                next_action = (
+                    f"infra failure {count}/2 — "
+                    + ("pause auto-place" if newly_paused else "retry rebuild")
+                )
+                if newly_paused:
+                    self._alert_placement(
+                        reason_code=REASON_PAUSED,
+                        detail=(
+                            f"Paused after consecutive infrastructure failures: {detail}"
+                        ),
+                        legs=ticket_leg_labels(ticket),
+                        next_action="manual clear / resume next session",
+                    )
+                    status = "PASS"
+                    last_reason = self.ledger.get_auto_place_pause_reason() or detail
+                    break
+                # Do NOT blocklist legs on infrastructure failures.
+                self.ledger.remember_failed_combo(sig, reason=reason_code)
+            else:
+                # Other failures: remember combo so it is not re-tried this session.
+                self.ledger.remember_failed_combo(sig, reason=reason_code or detail)
+                # Optionally block legs only for explicit place_failed_leg cases
+                # that are not infrastructure (e.g. permanent selection issues).
+                if reason_code not in {REASON_PREFLIGHT, REASON_DUPLICATE_LOCK}:
+                    for leg in ticket.legs:
+                        # Keep open for rebuild unless conflict/infra — do not
+                        # blanket-block every odds-drift abort.
+                        pass
+                next_action = "remember failed combo and rebuild"
+
+            self._alert_placement(
+                reason_code=reason_code or "PLACE_FAILED",
+                detail=detail,
+                legs=ticket_leg_labels(ticket),
+                next_action=next_action,
+            )
+            last_reason = f"Attempt {attempt} [{reason_code}]: {detail}"
+            status = "PASS"
+        else:
+            last_reason = last_reason or "Exhausted 3 live placement attempts"
+            status = "PASS"
+
+        return accas, pending, stakes, booking_codes, status, last_reason
 
     def _run_scan_pipeline(self) -> ScanResultOut:
         settings = self.effective_settings()
@@ -1070,6 +1406,54 @@ class DashboardService:
                 self._set_scan(phase="scrape", message="Scraping TT Elite matches…")
                 candidates = driver.scrape_upcoming_matches()
 
+                # Open-bet legs: best-effort; scan continues if this fails.
+                open_bet_keys: set[str] = set()
+                try:
+                    self._set_scan(
+                        phase="open_bets", message="Reading open/unsettled bets…"
+                    )
+                    open_legs = driver.read_open_bet_legs(
+                        candidates=candidates, navigate=True
+                    )
+                    for ob in open_legs:
+                        key = ob.match_key
+                        if not key and ob.selection:
+                            # Fallback pair key when unmatched to a scan candidate.
+                            if ob.player_a and ob.player_b:
+                                key = match_key_for(
+                                    MatchCandidate(
+                                        match_id=f"open:{ob.selection}",
+                                        player_a=ob.player_a,
+                                        player_b=ob.player_b,
+                                        selection=ob.selection,
+                                        odds=0.0,
+                                        start_time=ob.start_time,
+                                    )
+                                )
+                        if key:
+                            open_bet_keys.add(key)
+                            expires = None
+                            if ob.start_time:
+                                expires = f"{datetime.now().date().isoformat()}T{ob.start_time}:00"
+                            self.ledger.add_leg_block(
+                                key,
+                                reason=f"Open bet: {ob.selection}",
+                                source="open_bet",
+                                expires_at=expires,
+                            )
+                    driver.goto_tournament()
+                except Exception as exc:
+                    logger.warning("read_open_bet_legs failed; continuing scan: %s", exc)
+                    self.ledger.log_activity(
+                        f"Open-bet leg read failed (scan continues): {exc}",
+                        level="warning",
+                        category="scan",
+                    )
+                    try:
+                        driver.goto_tournament()
+                    except Exception:
+                        pass
+
                 self._set_scan(phase="strategy", message="Evaluating strategy window…")
                 result = evaluate_window(
                     candidates,
@@ -1082,22 +1466,46 @@ class DashboardService:
                 booking_codes: list[str] = []
                 pending: dict[str, AccaTicket] = {}
                 stakes: dict[str, float] = {}
+                status = result.status
+                reason = result.reason
 
                 live_auto = self._is_live_auto_place()
-                if result.status == "QUALIFY":
-                    phase_msg = (
-                        "Live Auto-Place: placing qualifying accas…"
-                        if live_auto
-                        else "Building booking codes…"
+                if live_auto and self.ledger.is_auto_place_paused():
+                    pause_reason = self.ledger.get_auto_place_pause_reason()
+                    status = "PASS"
+                    reason = (
+                        f"Auto-placement paused for this session: {pause_reason}"
                     )
+                    self.ledger.log_activity(
+                        reason, level="warning", category="place"
+                    )
+                elif live_auto and result.clean_legs:
+                    phase_msg = "Live Auto-Place: rebuild & place (up to 3 attempts)…"
+                    self._set_scan(phase="book", message=phase_msg)
+                    accas, pending, stakes, booking_codes, status, reason = (
+                        self._live_rebuild_place_loop(
+                            driver=driver,
+                            guards=guards,
+                            settings=settings,
+                            clean_legs=result.clean_legs,
+                            balance_ngn=bal.available_ngn,
+                            open_bet_keys=open_bet_keys,
+                            booking_codes=booking_codes,
+                        )
+                    )
+                    with self._lock:
+                        self._pending_accas = pending
+                        self._pending_stakes = stakes
+                elif result.status == "QUALIFY":
+                    phase_msg = "Building booking codes…"
                     self._set_scan(phase="book", message=phase_msg)
                     for ticket in result.tickets:
-                        acca_out = self._process_qualify_ticket(
+                        acca_out, _meta = self._process_qualify_ticket(
                             driver=driver,
                             guards=guards,
                             ticket=ticket,
                             balance_ngn=bal.available_ngn,
-                            live_auto=live_auto,
+                            live_auto=False,
                             booking_codes=booking_codes,
                         )
                         pending[acca_out.id] = ticket
@@ -1115,8 +1523,8 @@ class DashboardService:
                     for item in result.rejected
                 ]
                 out = ScanResultOut(
-                    status=result.status,
-                    reason=result.reason,
+                    status=status,
+                    reason=reason,
                     clean_legs=clean_legs,
                     accas=accas,
                     watch_list=watch,
@@ -1314,12 +1722,15 @@ class DashboardService:
             confirm_live=confirm_live,
             ticket_id=ticket_id,
             require_live=live_mode,
+            acquire_lock=False,
         )
         if not pre.allowed or pre.stake is None:
             msg = "; ".join(pre.reasons) or "preflight denied"
             return PlaceBetResponse(ok=False, dry_run=dry_run, message=msg)
 
         stake = pre.stake.stake_ngn
+        lock_acquired = False
+        place_clicked = False
 
         if not self._browser_lock.acquire(blocking=False):
             return PlaceBetResponse(
@@ -1369,6 +1780,21 @@ class DashboardService:
                         ticket_id=ticket_id,
                     )
 
+                lock = guards.check_and_lock_ticket(ticket, ticket_id=ticket_id)
+                if not lock.allowed:
+                    self._best_effort_clear_slip(driver, context="manual place lock")
+                    msg = "; ".join(lock.reasons) or "duplicate lock denied"
+                    self._alert_placement(
+                        reason_code=REASON_DUPLICATE_LOCK,
+                        detail=msg,
+                        legs=ticket_leg_labels(ticket),
+                        next_action="choose a different combo",
+                    )
+                    return PlaceBetResponse(
+                        ok=False, dry_run=False, message=msg
+                    )
+                lock_acquired = True
+
                 def _drift(expected_legs, **kwargs):
                     return guards.check_odds_drift(expected_legs, **kwargs)
 
@@ -1379,9 +1805,21 @@ class DashboardService:
                     expected_total_odds=ticket.total_odds,
                     navigate=False,  # already on tournament page from book_bet
                 )
+                place_clicked = bool(getattr(place, "place_clicked", False))
                 if place.aborted:
                     msg = f"Live place aborted: {place.reason}"
+                    if lock_acquired and not place_clicked:
+                        guards.release_ticket_lock(ticket_id)
+                        lock_acquired = False
+                    self._best_effort_clear_slip(driver, context="manual place abort")
                     self.ledger.log_activity(msg, level="warning", category="place")
+                    self._alert_placement(
+                        reason_code=getattr(place, "reason_code", None)
+                        or classify_place_failure(place.reason or ""),
+                        detail=msg,
+                        legs=ticket_leg_labels(ticket),
+                        next_action="review slip / retry",
+                    )
                     return PlaceBetResponse(
                         ok=False,
                         dry_run=False,
@@ -1420,11 +1858,15 @@ class DashboardService:
                     ticket_id=ticket_id,
                 )
         except SessionWallError as exc:
+            if lock_acquired and not place_clicked:
+                guards.release_ticket_lock(ticket_id)
             return PlaceBetResponse(
                 ok=False, dry_run=dry_run, message=f"Session wall: {exc}"
             )
         except Exception as exc:
             logger.exception("Place bet failed")
+            if lock_acquired and not place_clicked:
+                guards.release_ticket_lock(ticket_id)
             return PlaceBetResponse(
                 ok=False,
                 dry_run=dry_run,

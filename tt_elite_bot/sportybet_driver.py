@@ -11,8 +11,21 @@ from pathlib import Path
 from typing import Any, Optional
 
 from tt_elite_bot.config import Settings
+from tt_elite_bot.placement import (
+    REASON_INFRA_BUTTON,
+    REASON_INFRA_LEG_COUNT,
+    REASON_LEG_CONFLICT,
+    REASON_ODDS_DRIFT,
+    REASON_OK,
+    match_decline_text,
+)
 from tt_elite_bot.selectors import DEFAULT_SELECTORS, SportyBetSelectors
-from tt_elite_bot.strategy import CleanLeg, MatchCandidate, live_odds_rejection_reason
+from tt_elite_bot.strategy import (
+    CleanLeg,
+    MatchCandidate,
+    live_odds_rejection_reason,
+    match_key_for,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -215,6 +228,24 @@ class PlaceResult:
     reason: str
     screenshot_path: Optional[Path] = None
     drift_reasons: list[str] | None = None
+    # True once the Place Bet control was clicked (lock must be kept).
+    place_clicked: bool = False
+    # Machine reason code: LEG_CONFLICT / INFRA_* / ODDS_DRIFT / …
+    reason_code: str = ""
+    # match_keys implicated in a LEG_CONFLICT when identifiable.
+    conflict_match_keys: list[str] | None = None
+
+
+@dataclass
+class OpenBetLeg:
+    """One selection scraped from an open/unsettled SportyBet ticket."""
+
+    selection: str
+    player_a: str = ""
+    player_b: str = ""
+    start_time: Optional[str] = None
+    match_key: Optional[str] = None
+    raw_text: str = ""
 
 
 class SportyBetDriver:
@@ -792,9 +823,38 @@ class SportyBetDriver:
             logger.debug("Remove-all confirm skipped: %s", exc)
             return False
 
+    def _accept_betslip_changes(self) -> bool:
+        """Click Accept Changes when Unavailable/suspended rows show it."""
+        try:
+            loc = self.page.get_by_text(
+                re.compile(r"^Accept Changes$|^Accept$|^Update Selections$", re.I)
+            )
+            if loc.count() == 0:
+                return False
+            clicked = self._click_first_visible(loc, timeout=2000)
+            if clicked:
+                time.sleep(0.35)
+                logger.info("Clicked Accept Changes on betslip")
+            return clicked
+        except Exception as exc:
+            logger.debug("Accept Changes skipped: %s", exc)
+            return False
+
+    def _leg_looks_unavailable(self, leg_locator) -> bool:
+        try:
+            text = (leg_locator.inner_text(timeout=1000) or "").lower()
+        except Exception:
+            return False
+        return any(
+            token in text
+            for token in ("unavailable", "suspended", "not available", "accept changes")
+        )
+
     def _remove_betslip_legs_individually(self, *, max_rounds: int = 12) -> int:
         """
         Click per-leg × / trash buttons until the slip is empty or stuck.
+
+        Handles Unavailable / suspended rows by clicking Accept Changes first.
 
         Returns the remaining selection count.
         """
@@ -802,7 +862,18 @@ class SportyBetDriver:
             count = self._betslip_selection_count()
             if count <= 0:
                 return 0
+
+            # Stuck Unavailable rows often need Accept Changes before × works.
+            self._accept_betslip_changes()
+
             removed = False
+            try:
+                legs = self.page.locator(self.selectors.betslip_leg)
+                if legs.count() > 0 and self._leg_looks_unavailable(legs.first):
+                    self._accept_betslip_changes()
+            except Exception as exc:
+                logger.debug("Unavailable-leg probe skipped: %s", exc)
+
             try:
                 removers = self.selectors.locate_betslip_leg_remove(self.page)
                 if removers.count() > 0 and self._click_first_visible(
@@ -833,12 +904,30 @@ class SportyBetDriver:
                 break
         return self._betslip_selection_count()
 
+    def _reload_for_betslip_clear(self) -> None:
+        """Reload current page (or tournament) then re-open the betslip panel."""
+        try:
+            self.page.reload(wait_until="domcontentloaded")
+            time.sleep(1.0)
+        except Exception as exc:
+            logger.info("Betslip clear reload failed (%s); trying tournament", exc)
+            try:
+                self.goto_tournament()
+            except Exception as exc2:
+                logger.warning("Tournament re-nav after clear reload failed: %s", exc2)
+        try:
+            self._close_booking_modal()
+            self._ensure_betslip_panel_ready()
+        except Exception as exc:
+            logger.debug("Post-reload betslip prepare skipped: %s", exc)
+
     def clear_betslip(self, *, require_empty: bool = True) -> int:
         """
         Clear every selection from the SportyBet betslip and verify count == 0.
 
-        Handles collapsed drawers, Betslip-tab focus, Remove All confirmation
-        modals/popovers, and falls back to per-item × / trash clicks.
+        Handles collapsed drawers, Betslip-tab focus, Accept Changes on
+        Unavailable/suspended rows, Remove All confirmation modals/popovers,
+        per-item × / trash clicks, and a page-reload retry when still stuck.
 
         Returns the final selection count (0 on success).
         Raises RuntimeError when ``require_empty`` and the slip cannot be cleared.
@@ -851,48 +940,72 @@ class SportyBetDriver:
             return 0
 
         last_error = ""
-        for attempt in range(3):
-            try:
-                self._ensure_betslip_panel_ready()
-                loc = self.selectors.locate_remove_all(self.page)
-                if loc.count() > 0:
-                    if not self._click_first_visible(loc, timeout=3000):
-                        last_error = "Remove All present but not clickable"
+
+        def _clear_rounds(round_label: str) -> int:
+            nonlocal last_error
+            for attempt in range(3):
+                try:
+                    self._accept_betslip_changes()
+                    self._ensure_betslip_panel_ready()
+                    loc = self.selectors.locate_remove_all(self.page)
+                    if loc.count() > 0:
+                        if not self._click_first_visible(loc, timeout=3000):
+                            last_error = "Remove All present but not clickable"
+                        else:
+                            time.sleep(0.35)
+                            self._confirm_remove_all_dialog()
+                            time.sleep(0.35)
                     else:
-                        time.sleep(0.35)
-                        self._confirm_remove_all_dialog()
-                        time.sleep(0.35)
-                else:
-                    last_error = "Remove All control not found"
-            except Exception as exc:
-                last_error = f"Remove All click failed: {exc}"
-                logger.info("clear_betslip Remove All attempt %s: %s", attempt + 1, exc)
+                        last_error = "Remove All control not found"
+                except Exception as exc:
+                    last_error = f"Remove All click failed: {exc}"
+                    logger.info(
+                        "clear_betslip Remove All attempt %s (%s): %s",
+                        attempt + 1,
+                        round_label,
+                        exc,
+                    )
 
-            count = self._betslip_selection_count()
-            if count <= 0:
-                logger.info(
-                    "Betslip cleared to 0 (was %s) after Remove All attempt %s",
-                    before,
-                    attempt + 1,
+                count = self._betslip_selection_count()
+                if count <= 0:
+                    logger.info(
+                        "Betslip cleared to 0 (was %s) after Remove All attempt %s (%s)",
+                        before,
+                        attempt + 1,
+                        round_label,
+                    )
+                    return 0
+
+                # Per-item fallback when Remove All leaves stale / Unavailable legs.
+                count = self._remove_betslip_legs_individually()
+                if count <= 0:
+                    logger.info(
+                        "Betslip cleared to 0 via per-leg remove (was %s) (%s)",
+                        before,
+                        round_label,
+                    )
+                    return 0
+                last_error = (
+                    f"after attempt {attempt + 1} ({round_label}) betslip still has "
+                    f"{count} selection(s) (started with {before})"
                 )
-                return 0
+                logger.warning("clear_betslip incomplete: %s", last_error)
+            return self._betslip_selection_count()
 
-            # Per-item fallback when Remove All leaves stale legs.
-            count = self._remove_betslip_legs_individually()
-            if count <= 0:
-                logger.info(
-                    "Betslip cleared to 0 via per-leg remove (was %s)", before
-                )
-                return 0
-            last_error = (
-                f"after attempt {attempt + 1} betslip still has {count} "
-                f"selection(s) (started with {before})"
-            )
-            logger.warning("clear_betslip incomplete: %s", last_error)
-
-        final = self._betslip_selection_count()
+        final = _clear_rounds("initial")
         if final <= 0:
             return 0
+
+        # Reload + one more clear cycle for sticky Unavailable rows.
+        logger.warning(
+            "Betslip still has %s selection(s); reloading page and retrying clear",
+            final,
+        )
+        self._reload_for_betslip_clear()
+        final = _clear_rounds("post-reload")
+        if final <= 0:
+            return 0
+
         msg = (
             f"Could not clear SportyBet betslip to 0 "
             f"(remaining={final}, started={before}); {last_error}; "
@@ -1519,6 +1632,166 @@ class SportyBetDriver:
         results = self.read_bet_history_results(limit=limit, navigate=navigate)
         return consecutive_loss_streak_from_results(results)
 
+    def read_open_bet_legs(
+        self,
+        *,
+        candidates: Optional[list[MatchCandidate]] = None,
+        navigate: bool = True,
+    ) -> list[OpenBetLeg]:
+        """
+        Read open/unsettled bets from Bet History and return their selections.
+
+        When ``candidates`` is provided, match selections to scan legs by player
+        names and kickoff time, stamping ``match_key`` on each hit.
+        """
+        history_url = getattr(self.settings, "bet_history_url", None) or _BET_HISTORY_URL
+        if navigate:
+            try:
+                # Prefer Unsettled / Open filter when SportyBet exposes it.
+                self.page.goto(history_url, wait_until="domcontentloaded")
+                time.sleep(1.5)
+                for label in ("Unsettled", "Open", "Running", "Pending"):
+                    try:
+                        tab = self.page.get_by_text(
+                            re.compile(rf"^{label}$", re.I)
+                        )
+                        if tab.count() > 0 and self._click_first_visible(
+                            tab, timeout=1500
+                        ):
+                            time.sleep(0.8)
+                            break
+                    except Exception:
+                        continue
+            except Exception as exc:
+                logger.warning("Open-bet history navigate failed: %s", exc)
+                raise
+        self.assert_session_ok()
+
+        raw_blocks: list[str] = []
+        try:
+            cards = self.page.locator(
+                "[class*='bet-item'], [class*='BetItem'], [class*='ticket'], "
+                "[class*='order'], [class*='bet-card'], [class*='betCard']"
+            )
+            if cards.count() > 0:
+                for i in range(min(cards.count(), 40)):
+                    try:
+                        t = cards.nth(i).inner_text(timeout=1500).strip()
+                        if t:
+                            raw_blocks.append(t)
+                    except Exception:
+                        continue
+            if not raw_blocks:
+                body = self.page.locator("body").inner_text(timeout=5000)
+                # Split loosely on Open/Pending markers.
+                parts = re.split(
+                    r"\b(?:Open|Pending|Unsettled|Running)\b", body, flags=re.I
+                )
+                raw_blocks = [p.strip() for p in parts[1:] if p.strip()]
+                if not raw_blocks and body.strip():
+                    raw_blocks = [body]
+        except Exception as exc:
+            logger.info("Open bet scrape failed: %s", exc)
+            return []
+
+        open_legs: list[OpenBetLeg] = []
+        seen: set[str] = set()
+        time_re = re.compile(r"\b(\d{1,2}:\d{2})(?:\s*[AP]M)?\b", re.I)
+        # SportyBet TT names often look like "Last, First"
+        name_re = re.compile(
+            r"\b([A-Z][A-Za-z'’\-]+,\s*[A-Z][A-Za-z'’\-]+)\b"
+        )
+
+        for block in raw_blocks:
+            lower = block.lower()
+            # Skip clearly settled cards when the list is mixed.
+            if re.search(r"\b(won|lost|void|settled)\b", lower) and not re.search(
+                r"\b(open|pending|unsettled|running)\b", lower
+            ):
+                continue
+            times = time_re.findall(block)
+            start_time = times[0] if times else None
+            names = [_clean_player_name(m) for m in name_re.findall(block)]
+            # Deduplicate while preserving order.
+            uniq_names: list[str] = []
+            for n in names:
+                if n not in uniq_names:
+                    uniq_names.append(n)
+            if len(uniq_names) >= 2:
+                # Pair consecutive names as match participants; selection is each name.
+                for i in range(0, len(uniq_names) - 1, 2):
+                    a, b = uniq_names[i], uniq_names[i + 1]
+                    for selection in (a, b):
+                        key = f"{selection.lower()}|{start_time or ''}"
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        open_legs.append(
+                            OpenBetLeg(
+                                selection=selection,
+                                player_a=a,
+                                player_b=b,
+                                start_time=start_time,
+                                raw_text=block[:400],
+                            )
+                        )
+            else:
+                for selection in uniq_names:
+                    key = f"{selection.lower()}|{start_time or ''}"
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    open_legs.append(
+                        OpenBetLeg(
+                            selection=selection,
+                            start_time=start_time,
+                            raw_text=block[:400],
+                        )
+                    )
+
+        if candidates:
+            self._match_open_legs_to_candidates(open_legs, candidates)
+        return open_legs
+
+    @staticmethod
+    def _norm_name(value: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "", (value or "").lower())
+
+    def _match_open_legs_to_candidates(
+        self,
+        open_legs: list[OpenBetLeg],
+        candidates: list[MatchCandidate],
+    ) -> None:
+        """Stamp match_key onto open legs that match scan candidates."""
+        for leg in open_legs:
+            sel_n = self._norm_name(leg.selection)
+            if not sel_n:
+                continue
+            best: Optional[MatchCandidate] = None
+            for cand in candidates:
+                names = {
+                    self._norm_name(cand.player_a),
+                    self._norm_name(cand.player_b),
+                    self._norm_name(cand.selection),
+                }
+                if sel_n not in names:
+                    continue
+                # Prefer kickoff-time agreement when both sides have a time.
+                if leg.start_time and cand.start_time:
+                    if leg.start_time.strip()[:5] != str(cand.start_time).strip()[:5]:
+                        # Soft mismatch — keep as candidate but prefer exact later.
+                        if best is None:
+                            best = cand
+                        continue
+                best = cand
+                break
+            if best is not None:
+                leg.match_key = match_key_for(best)
+                if not leg.player_a:
+                    leg.player_a = best.player_a
+                if not leg.player_b:
+                    leg.player_b = best.player_b
+
     def _read_booking_code(self) -> str:
         # Prefer dedicated node
         try:
@@ -1602,6 +1875,8 @@ class SportyBetDriver:
                     f"expected={len(legs)}"
                 ),
                 screenshot_path=shot,
+                reason_code=REASON_INFRA_LEG_COUNT,
+                place_clicked=False,
             )
 
         drift = drift_checker(
@@ -1620,6 +1895,8 @@ class SportyBetDriver:
                 reason="odds-drift abort",
                 screenshot_path=shot,
                 drift_reasons=list(drift.reasons),
+                reason_code=REASON_ODDS_DRIFT,
+                place_clicked=False,
             )
 
         # Confirm / Place Bet
@@ -1636,6 +1913,8 @@ class SportyBetDriver:
                     f"betslip_count={self._betslip_selection_count()}"
                 ),
                 screenshot_path=shot,
+                reason_code=REASON_INFRA_BUTTON,
+                place_clicked=False,
             )
 
         try:
@@ -1646,6 +1925,7 @@ class SportyBetDriver:
             place.first.click(timeout=5000)
         except Exception:
             place.first.click(timeout=5000, force=True)
+        place_clicked = True
         time.sleep(0.8)
         # Optional second confirm
         try:
@@ -1667,12 +1947,15 @@ class SportyBetDriver:
                 if not drift2.ok:
                     shot = self.screenshot("odds_drift_abort_preconfirm")
                     self.clear_betslip(require_empty=False)
+                    # Place was already clicked once — keep lock.
                     return PlaceResult(
                         placed=False,
                         aborted=True,
                         reason="odds-drift abort (pre-confirm)",
                         screenshot_path=shot,
                         drift_reasons=list(drift2.reasons),
+                        reason_code=REASON_ODDS_DRIFT,
+                        place_clicked=True,
                     )
                 try:
                     confirm.first.click(timeout=5000)
@@ -1680,6 +1963,15 @@ class SportyBetDriver:
                     confirm.first.click(timeout=5000, force=True)
         except Exception as exc:
             logger.debug("Second confirm skipped: %s", exc)
+
+        conflict = self._detect_place_conflict(legs)
+        if conflict is not None:
+            shot = self.screenshot("place_bet_leg_conflict")
+            try:
+                self.clear_betslip(require_empty=False)
+            except Exception as exc:
+                logger.debug("Post-conflict clear_betslip skipped: %s", exc)
+            return conflict
 
         shot = self.screenshot("place_bet_done")
         try:
@@ -1691,4 +1983,79 @@ class SportyBetDriver:
             aborted=False,
             reason="submitted",
             screenshot_path=shot,
+            reason_code=REASON_OK,
+            place_clicked=place_clicked,
+        )
+
+    def _read_place_feedback_text(self) -> str:
+        """Best-effort toast / error / modal text after Place Bet."""
+        chunks: list[str] = []
+        try:
+            toast = self.page.locator(self.selectors.success_toast)
+            if toast.count() > 0:
+                for i in range(min(toast.count(), 4)):
+                    try:
+                        t = toast.nth(i).inner_text(timeout=800).strip()
+                        if t:
+                            chunks.append(t)
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        try:
+            err = self.page.locator(
+                "[class*='toast'], [class*='Toast'], [class*='error'], "
+                "[class*='Error'], [class*='message'], [role='alert']"
+            )
+            for i in range(min(err.count(), 8)):
+                try:
+                    t = err.nth(i).inner_text(timeout=600).strip()
+                    if t and t not in chunks:
+                        chunks.append(t)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return "\n".join(chunks)
+
+    def _detect_place_conflict(
+        self, legs: list[CleanLeg]
+    ) -> Optional[PlaceResult]:
+        """
+        After Place click, inspect toast/error text for decline patterns.
+
+        Patterns are configurable via Settings.place_decline_patterns.
+        Returns a LEG_CONFLICT PlaceResult when matched; else None.
+        """
+        feedback = self._read_place_feedback_text()
+        patterns = self.settings.decline_patterns_list()
+        if not match_decline_text(feedback, patterns=patterns or None):
+            return None
+
+        conflict_keys: list[str] = []
+        lower = feedback.lower()
+        for leg in legs:
+            sel = (leg.selection or "").strip().lower()
+            if sel and sel in lower:
+                conflict_keys.append(leg.match_key)
+            else:
+                # Also match either player name appearing in the decline text.
+                for name in (leg.match.player_a, leg.match.player_b):
+                    token = (name or "").strip().lower()
+                    if token and token in lower:
+                        conflict_keys.append(leg.match_key)
+                        break
+        # If we cannot identify which leg, treat all ticket legs as conflicting.
+        if not conflict_keys:
+            conflict_keys = [leg.match_key for leg in legs]
+
+        reason = f"LEG_CONFLICT: {feedback.strip()[:240] or 'decline toast'}"
+        logger.warning("Place Bet declined with conflict: %s", reason)
+        return PlaceResult(
+            placed=False,
+            aborted=True,
+            reason=reason,
+            reason_code=REASON_LEG_CONFLICT,
+            place_clicked=True,
+            conflict_match_keys=list(dict.fromkeys(conflict_keys)),
         )
