@@ -162,7 +162,7 @@ class DashboardService:
             max_consecutive_losses=s.max_consecutive_losses,
             skip_legs_in_open_bets=s.skip_legs_in_open_bets,
             min_minutes_to_start_for_placement=int(
-                getattr(s, "min_minutes_to_start_for_placement", 5) or 5
+                getattr(s, "min_minutes_to_start_for_placement", 2) or 2
             ),
         )
 
@@ -198,7 +198,7 @@ class DashboardService:
             "max_consecutive_losses": strat.max_consecutive_losses,
             "skip_legs_in_open_bets": strat.skip_legs_in_open_bets,
             "min_minutes_to_start_for_placement": int(
-                getattr(strat, "min_minutes_to_start_for_placement", 5) or 5
+                getattr(strat, "min_minutes_to_start_for_placement", 2) or 2
             ),
         }
 
@@ -242,6 +242,8 @@ class DashboardService:
         - Clamp ``max_leg_odds`` above 1.99 back to 1.99
         - Disable retired 1.67–1.79 mid-band exclusion (forensic audit v2)
         - Migrate old default stake_pct 0.10 → 0.025 when still at that default
+        - Migrate old default min_minutes_to_start_for_placement 5 → 2 when
+          still exactly at that previous default
         - Fill missing forensic-v2 knobs with current defaults
         """
         out = dict(data)
@@ -284,6 +286,17 @@ class DashboardService:
             out["stake_pct"] = 0.025
             changed = True
 
+        # Only rewrite kickoff buffer when still exactly the old 5-minute default.
+        try:
+            buffer_mins = int(out.get("min_minutes_to_start_for_placement", 2))
+        except (TypeError, ValueError):
+            buffer_mins = 2
+            out["min_minutes_to_start_for_placement"] = 2
+            changed = True
+        if buffer_mins == 5:
+            out["min_minutes_to_start_for_placement"] = 2
+            changed = True
+
         defaults = {
             "excluded_odds_min": 0.0,
             "excluded_odds_max": -1.0,
@@ -297,6 +310,7 @@ class DashboardService:
             "prefer_two_folds": True,
             "stake_pct": 0.025,
             "skip_legs_in_open_bets": True,
+            "min_minutes_to_start_for_placement": 2,
         }
         for key, value in defaults.items():
             if key not in out:

@@ -1,0 +1,43 @@
+<!doctype html>
+<html>
+<head><title>SportyBet — odds changed Accept Changes</title></head>
+<body>
+  <div class="wallet-balance" data-op="balance">NGN 20,000.00</div>
+  <div id="betslip" class="betslip bet-slip">
+    <div class="bs-item selection" id="leg-1">
+      <span class="sel-name">Pelka, Bartosz</span>
+      <span class="odds" id="odd-1">1.55</span>
+    </div>
+    <div class="bs-item selection" id="leg-2">
+      <span class="sel-name">Lamer, Jakub</span>
+      <span class="odds" id="odd-2">1.95</span>
+    </div>
+    <div class="bs-count" data-op="betslipCount">2</div>
+    <div id="total-odds">Total Odds <span id="total-val">3.02</span></div>
+    <input class="stake" placeholder="Stake" value="100" />
+    <div id="odds-change-banner" class="odds-change">
+      Odds have changed
+      <button type="button" id="accept-changes">Accept Changes</button>
+    </div>
+    <button type="button" id="place-bet" class="place-bet">Place Bet</button>
+  </div>
+  <script>
+    let placeClicks = 0;
+    document.getElementById('accept-changes').addEventListener('click', () => {
+      document.getElementById('odd-1').textContent = '1.58';
+      document.getElementById('odd-2').textContent = '1.92';
+      document.getElementById('total-val').textContent = '3.03';
+      document.getElementById('odds-change-banner').style.display = 'none';
+      document.body.dataset.accepted = '1';
+    });
+    document.getElementById('place-bet').addEventListener('click', () => {
+      placeClicks += 1;
+      document.body.dataset.placeClicks = String(placeClicks);
+      // After first Place, show odds-changed again unless already accepted once.
+      if (placeClicks === 1 && document.body.dataset.accepted !== '1') {
+        document.getElementById('odds-change-banner').style.display = 'block';
+      }
+    });
+  </script>
+</body>
+</html>

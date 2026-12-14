@@ -2071,7 +2071,7 @@ def evaluate_window(
             watch_list=watch_list,
             reason=(
                 f"Fewer than 2 clean legs outside the "
-                f"{int(getattr(settings, 'min_minutes_to_start_for_placement', 5) or 5)}"
+                f"{int(getattr(settings, 'min_minutes_to_start_for_placement', 2) or 2)}"
                 f"-minute kickoff buffer "
                 f"({len(placeable)} placeable of {len(clean)} clean)"
             ),

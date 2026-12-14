@@ -1118,12 +1118,45 @@ class SportyBetDriver:
             logger.debug("Remove-all confirm skipped: %s", exc)
             return False
 
-    def _accept_betslip_changes(self) -> bool:
-        """Click Accept Changes when Unavailable/suspended rows show it."""
+    def _accept_changes_locator(self):
+        """SportyBet NG: Accept Changes / Accept / Update Selections."""
+        return self.page.get_by_text(
+            re.compile(r"^Accept Changes$|^Accept$|^Update Selections$", re.I)
+        )
+
+    def _odds_change_prompt_visible(self) -> bool:
+        """True when an odds-changed Accept control (or similar prompt) is shown."""
         try:
-            loc = self.page.get_by_text(
-                re.compile(r"^Accept Changes$|^Accept$|^Update Selections$", re.I)
+            loc = self._accept_changes_locator()
+            if loc.count() > 0:
+                try:
+                    if loc.first.is_visible():
+                        return True
+                except Exception:
+                    return True
+        except Exception:
+            pass
+        try:
+            prompt = self.page.get_by_text(
+                re.compile(
+                    r"odds?\s+(have\s+)?changed|odds\s+change|price\s+changed|"
+                    r"accept\s+changes",
+                    re.I,
+                )
             )
+            if prompt.count() > 0:
+                try:
+                    return prompt.first.is_visible()
+                except Exception:
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _accept_betslip_changes(self) -> bool:
+        """Click Accept Changes when Unavailable/suspended/odds-changed rows show it."""
+        try:
+            loc = self._accept_changes_locator()
             if loc.count() == 0:
                 return False
             clicked = self._click_first_visible(loc, timeout=2000)
@@ -1134,6 +1167,109 @@ class SportyBetDriver:
         except Exception as exc:
             logger.debug("Accept Changes skipped: %s", exc)
             return False
+
+    def _validate_slip_bands_for_accept(
+        self,
+        legs: list[CleanLeg],
+        slip_legs: list[dict[str, Any]],
+        slip_total: float,
+    ) -> list[str]:
+        """
+        Accept-Changes gate: every live leg in 1.45–1.99 (hard 2.00+ cap)
+        and combined total ≥ min_acca_odds. Does not apply scanned drift here —
+        that remains the separate pre-confirm drift check.
+        """
+        reasons: list[str] = []
+        min_total = float(getattr(self.settings, "min_acca_odds", 3.0) or 3.0)
+        expected_by_sel = {
+            (leg.selection or "").strip().lower(): leg for leg in legs
+        }
+        expected_by_id = {leg.match_id: leg for leg in legs}
+        for slip in slip_legs:
+            odds = float(slip.get("odds") or 0)
+            selection = str(slip.get("selection") or "")
+            match_id = str(slip.get("match_id") or "")
+            expected = expected_by_id.get(match_id) or expected_by_sel.get(
+                selection.strip().lower()
+            )
+            label = selection or (
+                expected.selection if expected is not None else "?"
+            )
+            # Band / hard-cap only (no scanned-drift gate for Accept).
+            band_reason = live_odds_rejection_reason(
+                odds, self.settings, scanned_odds=None
+            )
+            if band_reason:
+                reasons.append(f"{label}: {band_reason}")
+        if float(slip_total or 0) < min_total:
+            reasons.append(
+                f"total odds {float(slip_total or 0):.2f} < min_acca_odds {min_total:.2f}"
+            )
+        return reasons
+
+    def try_accept_odds_changes(
+        self, legs: list[CleanLeg]
+    ) -> tuple[bool, Optional[PlaceResult]]:
+        """
+        Handle SportyBet odds-changed / Accept Changes during placement.
+
+        Returns ``(accepted, abort)``:
+        - ``(False, None)`` — no prompt visible
+        - ``(True, None)`` — accepted; caller should continue / retry Place once
+        - ``(False, PlaceResult)`` — prompt visible but live odds left the
+          allowed band or total < 3.00; abort cleanly (not a success path)
+
+        PR #20 wired Accept Changes into clear_betslip only; this path is for
+        book/place.
+        """
+        if not self._odds_change_prompt_visible():
+            return False, None
+
+        slip_legs, slip_total, _slip_stake = self.read_betslip()
+        for i, leg in enumerate(legs):
+            if i < len(slip_legs):
+                slip_legs[i]["match_id"] = leg.match_id
+                if not slip_legs[i].get("selection"):
+                    slip_legs[i]["selection"] = leg.selection
+
+        reasons = self._validate_slip_bands_for_accept(
+            legs, slip_legs, float(slip_total or 0)
+        )
+        if reasons:
+            shot = self.save_placement_failure_artifacts("odds_change_reject")
+            try:
+                self.clear_betslip(require_empty=False)
+            except Exception:
+                pass
+            return False, PlaceResult(
+                placed=False,
+                aborted=True,
+                reason="odds-change abort: live odds no longer placeable",
+                screenshot_path=shot,
+                drift_reasons=reasons,
+                reason_code=REASON_ODDS_DRIFT,
+                place_clicked=False,
+            )
+
+        if not self._accept_betslip_changes():
+            # Prompt text visible but click failed — treat as infra, not accept.
+            shot = self.save_placement_failure_artifacts("odds_change_accept_failed")
+            return False, PlaceResult(
+                placed=False,
+                aborted=True,
+                reason="Accept Changes visible but could not click",
+                screenshot_path=shot,
+                reason_code=REASON_INFRA_BUTTON,
+                place_clicked=False,
+            )
+
+        self.wait_for_betslip_loading(timeout_s=8.0)
+        logger.info(
+            "Accepted odds changes; legs still inside allowed band "
+            "(total=%.2f)",
+            float(slip_total or 0),
+        )
+        return True, None
 
     def _leg_looks_unavailable(self, leg_locator) -> bool:
         try:
@@ -1534,7 +1670,7 @@ class SportyBetDriver:
     def _assert_leg_far_enough_from_kickoff(self, leg: CleanLeg) -> None:
         """Re-check kickoff buffer immediately before clicking a leg."""
         min_minutes = int(
-            getattr(self.settings, "min_minutes_to_start_for_placement", 5) or 0
+            getattr(self.settings, "min_minutes_to_start_for_placement", 2) or 0
         )
         if match_too_close_to_start(
             getattr(leg.match, "start_time", None),
@@ -2342,6 +2478,14 @@ class SportyBetDriver:
         time.sleep(0.4)
         self.wait_for_betslip_loading(timeout_s=12.0)
 
+        # Odds may have changed while the slip was building — Accept when still
+        # inside the allowed band / min total (PR #20 only covered clear_betslip).
+        accepted_pre, abort_pre = self.try_accept_odds_changes(legs)
+        if abort_pre is not None:
+            return abort_pre
+        if accepted_pre:
+            time.sleep(0.3)
+
         slip_legs, slip_total, slip_stake = self.read_betslip()
         # Stamp expected match_ids onto slip legs by order / selection name
         for i, leg in enumerate(legs):
@@ -2394,9 +2538,22 @@ class SportyBetDriver:
                 place_clicked=False,
             )
 
+        def _click_place_control() -> bool:
+            place = self._locate_place_bet()
+            if place.count() == 0:
+                return False
+            try:
+                place.first.scroll_into_view_if_needed(timeout=2000)
+            except Exception:
+                pass
+            try:
+                place.first.click(timeout=5000)
+            except Exception:
+                place.first.click(timeout=5000, force=True)
+            return True
+
         # Confirm / Place Bet
-        place = self._locate_place_bet()
-        if place.count() == 0:
+        if not _click_place_control():
             shot = self.save_placement_failure_artifacts("place_bet_missing")
             self.clear_betslip(require_empty=False)
             return PlaceResult(
@@ -2412,16 +2569,38 @@ class SportyBetDriver:
                 place_clicked=False,
             )
 
-        try:
-            place.first.scroll_into_view_if_needed(timeout=2000)
-        except Exception:
-            pass
-        try:
-            place.first.click(timeout=5000)
-        except Exception:
-            place.first.click(timeout=5000, force=True)
         place_clicked = True
         time.sleep(0.8)
+
+        # Post-Place odds-changed prompt: Accept (if still placeable) and retry
+        # Place Bet once — never treat a successful Accept as failure.
+        accepted_post, abort_post = self.try_accept_odds_changes(legs)
+        if abort_post is not None:
+            abort_post.place_clicked = True
+            return abort_post
+        if accepted_post:
+            time.sleep(0.4)
+            if not _click_place_control():
+                shot = self.save_placement_failure_artifacts(
+                    "place_bet_missing_after_accept"
+                )
+                try:
+                    self.clear_betslip(require_empty=False)
+                except Exception:
+                    pass
+                return PlaceResult(
+                    placed=False,
+                    aborted=True,
+                    reason=(
+                        "Place/Confirm button not found after Accept Changes; "
+                        f"page.url={self._page_url()!r}"
+                    ),
+                    screenshot_path=shot,
+                    reason_code=REASON_INFRA_BUTTON,
+                    place_clicked=True,
+                )
+            time.sleep(0.8)
+
         # Optional second confirm
         try:
             confirm = self.page.locator(self.selectors.confirm_bet)
@@ -2432,6 +2611,17 @@ class SportyBetDriver:
                     if i < len(slip_legs2):
                         slip_legs2[i]["match_id"] = leg.match_id
                         slip_legs2[i]["selection"] = leg.selection
+                # Accept Changes may appear again on the confirm step.
+                accepted_confirm, abort_confirm = self.try_accept_odds_changes(legs)
+                if abort_confirm is not None:
+                    abort_confirm.place_clicked = True
+                    return abort_confirm
+                if accepted_confirm:
+                    slip_legs2, slip_total2, slip_stake2 = self.read_betslip()
+                    for i, leg in enumerate(legs):
+                        if i < len(slip_legs2):
+                            slip_legs2[i]["match_id"] = leg.match_id
+                            slip_legs2[i]["selection"] = leg.selection
                 drift2 = drift_checker(
                     legs,
                     slip_legs=slip_legs2 or slip_legs,
@@ -2440,7 +2630,9 @@ class SportyBetDriver:
                     planned_stake=stake_ngn,
                 )
                 if not drift2.ok:
-                    shot = self.screenshot("odds_drift_abort_preconfirm")
+                    shot = self.save_placement_failure_artifacts(
+                        "odds_drift_abort_preconfirm"
+                    )
                     self.clear_betslip(require_empty=False)
                     # Place was already clicked once — keep lock.
                     return PlaceResult(

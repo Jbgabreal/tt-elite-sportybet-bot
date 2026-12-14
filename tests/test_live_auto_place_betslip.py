@@ -353,7 +353,7 @@ def _two_leg_ticket() -> AccaTicket:
                     "Lukaszewski, Mikolaj",
                     1.90,
                     mid="m2",
-                    start="12:30",
+                    start="23:30",
                     game_id="11733",
                 ),
                 reason="ok",

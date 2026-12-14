@@ -52,7 +52,8 @@ def make_match(
     selection: str,
     odds: float,
     *,
-    start: str = "12:00",
+    # Late default so kickoff-buffer filters do not flake on wall-clock time.
+    start: str = "23:59",
     mid: str | None = None,
     game_id: str | None = None,
     side_index: int | None = None,

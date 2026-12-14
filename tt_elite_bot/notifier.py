@@ -59,7 +59,7 @@ TORONTO_TZ = load_zoneinfo(
 )
 CLEAN_LEG_ODDS_RESEND_DELTA = 0.05
 # Default kickoff buffer for clean-leg Telegram alerts (overridden by settings).
-CLEAN_LEG_ALERT_START_BUFFER_MINUTES = 5.0
+CLEAN_LEG_ALERT_START_BUFFER_MINUTES = 2.0
 _HHMM_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 
 

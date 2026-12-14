@@ -65,25 +65,25 @@ class TestKickoffPlacementBuffer:
         assert minutes_until_kickoff("15:50", now=now) == pytest.approx(-10.0)
         assert minutes_until_kickoff(None, now=now) is None
 
-    def test_too_close_within_default_five_minutes(self) -> None:
+    def test_too_close_within_default_two_minutes(self) -> None:
         now = datetime(2026, 12, 14, 16, 1, tzinfo=LAGOS_TZ)
-        assert match_too_close_to_start("16:05", min_minutes=5, now=now) is True
-        assert match_too_close_to_start("16:10", min_minutes=5, now=now) is False
+        assert match_too_close_to_start("16:02", min_minutes=2, now=now) is True
+        assert match_too_close_to_start("16:05", min_minutes=2, now=now) is False
         assert match_has_started("16:00", now=now) is True
-        assert match_too_close_to_start("16:00", min_minutes=5, now=now) is True
+        assert match_too_close_to_start("16:00", min_minutes=2, now=now) is True
 
     def test_unknown_kickoff_not_blocked(self) -> None:
         now = datetime(2026, 12, 14, 16, 0, tzinfo=LAGOS_TZ)
-        assert match_too_close_to_start(None, min_minutes=5, now=now) is False
+        assert match_too_close_to_start(None, min_minutes=2, now=now) is False
 
     def test_filter_legs_ready_for_placement(
         self, tmp_settings: Settings
     ) -> None:
         settings = tmp_settings.model_copy(
-            update={"min_minutes_to_start_for_placement": 5}
+            update={"min_minutes_to_start_for_placement": 2}
         )
         now = datetime(2026, 12, 14, 16, 0, tzinfo=LAGOS_TZ)
-        close = _leg("A", "B", "A", 1.60, mid="m1", gid="1", start="16:03")
+        close = _leg("A", "B", "A", 1.60, mid="m1", gid="1", start="16:01")
         far = _leg("C", "D", "C", 1.90, mid="m2", gid="2", start="17:00")
         far2 = _leg("E", "F", "E", 1.80, mid="m3", gid="3", start="18:00")
         out = filter_legs_ready_for_placement(
@@ -93,11 +93,11 @@ class TestKickoffPlacementBuffer:
 
     def test_rebuild_skips_buffer_legs(self, tmp_settings: Settings) -> None:
         settings = tmp_settings.model_copy(
-            update={"min_minutes_to_start_for_placement": 5}
+            update={"min_minutes_to_start_for_placement": 2}
         )
         now = datetime(2026, 12, 14, 16, 0, tzinfo=LAGOS_TZ)
         legs = [
-            _leg("A", "B", "A", 1.80, mid="m1", gid="1", start="16:02"),
+            _leg("A", "B", "A", 1.80, mid="m1", gid="1", start="16:01"),
             _leg("C", "D", "C", 1.90, mid="m2", gid="2", start="17:00"),
             _leg("E", "F", "E", 1.85, mid="m3", gid="3", start="18:00"),
         ]
@@ -113,13 +113,13 @@ class TestKickoffPlacementBuffer:
         self, tmp_settings: Settings, ledger: Ledger
     ) -> None:
         now = datetime(2026, 12, 14, 16, 0, tzinfo=LAGOS_TZ)
-        close = _leg("A", "B", "A", 1.70, mid="m1", gid="10", start="16:03")
+        close = _leg("A", "B", "A", 1.70, mid="m1", gid="10", start="16:01")
         far = _leg("C", "D", "C", 1.70, mid="m2", gid="11", start="18:00")
         to_send = select_clean_legs_to_alert(
             [close, far],
             ledger,
             now=now,
-            min_minutes_to_start=5,
+            min_minutes_to_start=2,
         )
         assert len(to_send) == 1
         assert to_send[0].match.game_id == "11"
@@ -142,7 +142,7 @@ class TestLegLockedClassification:
     def test_classify_too_close(self) -> None:
         assert (
             classify_place_failure(
-                "TOO_CLOSE_TO_START: start_time='16:02' within 5-minute placement buffer"
+                "TOO_CLOSE_TO_START: start_time='16:01' within 2-minute placement buffer"
             )
             == REASON_TOO_CLOSE
         )

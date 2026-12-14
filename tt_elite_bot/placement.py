@@ -158,7 +158,7 @@ def filter_legs_ready_for_placement(
 
     Used by ticket builders, booking-code selection, and the live place loop.
     """
-    min_minutes = int(getattr(settings, "min_minutes_to_start_for_placement", 5) or 0)
+    min_minutes = int(getattr(settings, "min_minutes_to_start_for_placement", 2) or 0)
     blocked = set(exclude_keys or ())
     out: list[CleanLeg] = []
     for leg in clean_legs:
