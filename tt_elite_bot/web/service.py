@@ -13,7 +13,7 @@ from tt_elite_bot.config import ExecutionMode, Settings, load_settings
 from tt_elite_bot.guardrails import Guardrails
 from tt_elite_bot.h2h import H2HClient
 from tt_elite_bot.ledger import Ledger
-from tt_elite_bot.notifier import TelegramNotifier
+from tt_elite_bot.notifier import TelegramNotifier, match_too_close_to_start
 from tt_elite_bot.telegram_commands import TelegramCommandPoller
 from tt_elite_bot.placement import (
     REASON_DUPLICATE_LOCK,
@@ -44,13 +44,16 @@ from tt_elite_bot.strategy import (
     CleanLeg,
     MatchCandidate,
     StrategyResult,
+    WatchItem,
     evaluate_window,
+    live_odds_rejection_reason,
     match_key_for,
     serialize_evaluated_legs,
     serialize_rejected_dict,
 )
 from tt_elite_bot.web.schemas import (
     LIVE_CONFIRM_PHRASE,
+    TEST_SINGLE_KIND,
     AccaOut,
     ActivityOut,
     DashboardSettingsOut,
@@ -68,6 +71,8 @@ from tt_elite_bot.web.schemas import (
     StatusOut,
     StrategySettingsOut,
     TelegramStatusOut,
+    TestSingleRequest,
+    TestSingleResponse,
     WatchOut,
 )
 
@@ -111,6 +116,9 @@ class DashboardService:
         self._balance_ngn: Optional[float] = None
         self._scan = ScanStatusOut(running=False, phase="idle", message="Ready")
         self._last_result = ScanResultOut(status="IDLE", reason="No scan yet")
+        # Raw legs from the latest scan — used by manual Test Single placement.
+        self._last_clean_legs: list[CleanLeg] = []
+        self._last_watch_items: list[WatchItem] = []
         self._pending_accas: dict[str, AccaTicket] = {}
         self._pending_stakes: dict[str, float] = {}
         self._confirm_live = False
@@ -1648,6 +1656,9 @@ class DashboardService:
                     rejected=rejected,
                     booking_codes=booking_codes,
                 )
+                with self._lock:
+                    self._last_clean_legs = list(result.clean_legs)
+                    self._last_watch_items = list(result.watch_list)
                 evaluated = serialize_evaluated_legs(result)
                 self.ledger.record_scan(
                     status=out.status,
@@ -1799,6 +1810,296 @@ class DashboardService:
         return self.get_scan_status()
 
     # ------------------------------------------------------------------ place bet
+
+    @staticmethod
+    def _watch_item_as_clean_leg(item: WatchItem) -> CleanLeg:
+        return CleanLeg(
+            match=item.match,
+            reason=item.reason or "watch_list",
+            h2h_win_rate=item.h2h_win_rate,
+            h2h_meetings=int(item.h2h_meetings or 0),
+            form_note=item.form_note or "",
+            opp_same_day_wins=item.opp_same_day_wins,
+            opp_same_day_losses=item.opp_same_day_losses,
+            opp_same_day_net=item.opp_same_day_net,
+            fade_cold_opp=bool(item.fade_cold_opp),
+        )
+
+    def _leg_placeable_for_test_single(
+        self, leg: CleanLeg, settings: Settings
+    ) -> Optional[str]:
+        """Return a rejection reason, or None when the leg may be placed."""
+        band = live_odds_rejection_reason(
+            float(leg.odds), settings, scanned_odds=None
+        )
+        if band:
+            return band
+        buffer = int(
+            getattr(settings, "min_minutes_to_start_for_placement", 2) or 2
+        )
+        if match_too_close_to_start(
+            leg.match.start_time, min_minutes=float(buffer)
+        ):
+            return (
+                f"kickoff within {buffer} min "
+                f"(start={leg.match.start_time or 'unknown'})"
+            )
+        return None
+
+    def _pick_test_single_leg(
+        self,
+        req: TestSingleRequest,
+        settings: Settings,
+    ) -> tuple[Optional[CleanLeg], str]:
+        """
+        Resolve the single leg to place.
+
+        Explicit match_id/selection wins; otherwise top clean leg, then best
+        watch-list leg (lowest odds still inside the allowed band).
+        """
+        with self._lock:
+            clean = list(self._last_clean_legs)
+            watch = list(self._last_watch_items)
+
+        want_id = (req.match_id or "").strip()
+        want_sel = (req.selection or "").strip().lower()
+
+        if want_id or want_sel:
+            pool: list[CleanLeg] = list(clean) + [
+                self._watch_item_as_clean_leg(w) for w in watch
+            ]
+            for leg in pool:
+                if want_id and leg.match_id != want_id:
+                    continue
+                if want_sel and (leg.selection or "").strip().lower() != want_sel:
+                    continue
+                reason = self._leg_placeable_for_test_single(leg, settings)
+                if reason:
+                    return None, f"Selected leg not placeable: {reason}"
+                return leg, ""
+            return None, "No matching leg in latest scan (clean or watch list)"
+
+        for leg in clean:
+            reason = self._leg_placeable_for_test_single(leg, settings)
+            if reason is None:
+                return leg, ""
+        # Best watch-list: prefer lowest odds still in band / kickoff-ok.
+        candidates: list[CleanLeg] = []
+        for w in watch:
+            leg = self._watch_item_as_clean_leg(w)
+            if self._leg_placeable_for_test_single(leg, settings) is None:
+                candidates.append(leg)
+        if candidates:
+            candidates.sort(key=lambda lg: float(lg.odds))
+            return candidates[0], ""
+        if not clean and not watch:
+            return None, "No scan result yet — run Scan Now first"
+        return None, (
+            "No placeable clean or watch-list leg "
+            "(need odds 1.45–1.99 and kickoff far enough)"
+        )
+
+    def place_test_single(self, req: TestSingleRequest) -> TestSingleResponse:
+        """
+        Manual one-leg live placement to prove click → Place Bet → confirm.
+
+        Requires dashboard Live Auto-Place (execution_mode=live + confirmed).
+        Reuses the shared browser lock / ``driver.place_bet`` path. Does **not**
+        size stake via stake_pct, increment daily bets, or feed 5R / daily loss.
+        """
+        settings_view = self.get_settings()
+        live_mode = (
+            settings_view.execution_mode == "live"
+            and bool(settings_view.live_confirmed)
+        )
+        if not live_mode:
+            return TestSingleResponse(
+                ok=False,
+                message=(
+                    "Test Single only runs when Live Auto-Place is on "
+                    "(execution_mode=live + confirmed). Nothing was placed."
+                ),
+                stake_ngn=float(req.stake_ngn),
+            )
+
+        if self._scan.running or self._scan_lock.locked():
+            return TestSingleResponse(
+                ok=False,
+                busy=True,
+                message="Scan is running — wait for it to finish, then retry.",
+                stake_ngn=float(req.stake_ngn),
+            )
+
+        settings = self.effective_settings()
+        # Force live MODE for the driver session (dashboard gate already checked).
+        settings = settings.model_copy(update={"mode": ExecutionMode.LIVE})
+        leg, pick_err = self._pick_test_single_leg(req, settings)
+        if leg is None:
+            return TestSingleResponse(
+                ok=False,
+                message=pick_err or "No placeable leg",
+                stake_ngn=float(req.stake_ngn),
+            )
+
+        stake = float(req.stake_ngn)
+        ticket = AccaTicket(
+            legs=[leg],
+            total_odds=float(leg.odds),
+            stake_share=1.0,
+            label=f"TEST SINGLE · {leg.selection} @ {leg.odds:.2f}",
+        )
+        ticket_id = str(uuid.uuid4())
+        guards = Guardrails(settings, self.ledger)
+        # Single-leg totals cannot clear min_acca_odds (3.00) — override floor.
+        min_total = 1.0
+
+        if not self._browser_lock.acquire(blocking=False):
+            return TestSingleResponse(
+                ok=False,
+                busy=True,
+                message=self._browser_busy_message(),
+                stake_ngn=stake,
+                match_id=leg.match_id,
+                selection=leg.selection,
+                odds=float(leg.odds),
+            )
+
+        lock_acquired = False
+        place_clicked = False
+        try:
+            with self._driver_factory(settings, headed=True) as driver:
+                book = driver.generate_booking_code(
+                    ticket.legs, stake, navigate=True
+                )
+                legs_payload = self._legs_payload_with_booking(
+                    ticket, list(book.legs or [])
+                )
+                booking_odds = float(book.total_odds or ticket.total_odds)
+
+                lock = guards.check_and_lock_ticket(ticket, ticket_id=ticket_id)
+                if not lock.allowed:
+                    self._best_effort_clear_slip(
+                        driver, context="test single lock"
+                    )
+                    msg = "; ".join(lock.reasons) or "duplicate lock denied"
+                    return TestSingleResponse(
+                        ok=False,
+                        message=msg,
+                        booking_code=book.booking_code,
+                        stake_ngn=stake,
+                        match_id=leg.match_id,
+                        selection=leg.selection,
+                        odds=float(leg.odds),
+                    )
+                lock_acquired = True
+
+                def _drift(expected_legs, **kwargs):
+                    kwargs.setdefault("min_total_odds", min_total)
+                    return guards.check_odds_drift(expected_legs, **kwargs)
+
+                place = driver.place_bet(
+                    ticket.legs,
+                    stake,
+                    drift_checker=_drift,
+                    expected_total_odds=ticket.total_odds,
+                    navigate=False,
+                    min_total_odds=min_total,
+                )
+                place_clicked = bool(getattr(place, "place_clicked", False))
+                if place.aborted:
+                    msg = f"Test Single aborted: {place.reason}"
+                    if lock_acquired and not place_clicked:
+                        guards.release_ticket_lock(ticket_id)
+                        lock_acquired = False
+                    self._best_effort_clear_slip(
+                        driver, context="test single abort"
+                    )
+                    self.ledger.log_activity(
+                        msg, level="warning", category="place"
+                    )
+                    self._alert_placement(
+                        reason_code=getattr(place, "reason_code", None)
+                        or classify_place_failure(place.reason or ""),
+                        detail=msg,
+                        legs=ticket_leg_labels(ticket),
+                        next_action="retry Test Single",
+                    )
+                    return TestSingleResponse(
+                        ok=False,
+                        message=msg,
+                        booking_code=book.booking_code,
+                        stake_ngn=stake,
+                        match_id=leg.match_id,
+                        selection=leg.selection,
+                        odds=float(leg.odds),
+                    )
+
+                # Record as test_single — visible in /api/history, settles for
+                # P&L, but does NOT increment daily bets or feed 5R / daily loss.
+                self.ledger.record_open_ticket(
+                    ticket_id,
+                    booking_code=book.booking_code,
+                    total_odds=ticket.total_odds,
+                    stake_ngn=stake,
+                    legs=legs_payload,
+                    scan_odds=ticket.total_odds,
+                    booking_odds=booking_odds,
+                    mode=TEST_SINGLE_KIND,
+                )
+                TelegramNotifier(settings).alert_booking(
+                    booking_code=book.booking_code,
+                    stake_ngn=stake,
+                    ticket=ticket,
+                    mode=TEST_SINGLE_KIND,
+                    dry_run=False,
+                    kind=TEST_SINGLE_KIND,
+                )
+                self.ledger.log_activity(
+                    (
+                        f"TEST SINGLE placed {book.booking_code} "
+                        f"stake=₦{stake:.2f} {leg.selection} @ {leg.odds:.2f}"
+                    ),
+                    level="warning",
+                    category="place",
+                )
+                return TestSingleResponse(
+                    ok=True,
+                    message=(
+                        f"TEST SINGLE placed — code {book.booking_code} "
+                        f"₦{stake:.0f} on {leg.selection} @ {leg.odds:.2f}"
+                    ),
+                    booking_code=book.booking_code,
+                    ticket_id=ticket_id,
+                    stake_ngn=stake,
+                    match_id=leg.match_id,
+                    selection=leg.selection,
+                    odds=float(leg.odds),
+                )
+        except SessionWallError as exc:
+            if lock_acquired and not place_clicked:
+                guards.release_ticket_lock(ticket_id)
+            return TestSingleResponse(
+                ok=False,
+                message=f"Session wall: {exc}",
+                stake_ngn=stake,
+                match_id=leg.match_id,
+                selection=leg.selection,
+                odds=float(leg.odds),
+            )
+        except Exception as exc:
+            logger.exception("Test Single place failed")
+            if lock_acquired and not place_clicked:
+                guards.release_ticket_lock(ticket_id)
+            return TestSingleResponse(
+                ok=False,
+                message=humanize_playwright_error(exc),
+                stake_ngn=stake,
+                match_id=leg.match_id,
+                selection=leg.selection,
+                odds=float(leg.odds),
+            )
+        finally:
+            self._browser_lock.release()
 
     def place_bet(self, acca_id: str, req: PlaceBetRequest) -> PlaceBetResponse:
         if not req.confirmed:
@@ -2178,6 +2479,8 @@ class DashboardService:
             self._pending_accas = pending
             self._pending_stakes = stakes
             self._balance_ngn = balance_ngn
+            self._last_clean_legs = list(result.clean_legs)
+            self._last_watch_items = list(result.watch_list)
             rejected = [
                 serialize_rejected_dict(item, odds_as_string=True)
                 for item in result.rejected

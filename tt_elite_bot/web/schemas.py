@@ -194,6 +194,37 @@ class PlaceBetResponse(BaseModel):
     blocked_by_kill_switch: bool = False
 
 
+# Manual one-leg placement to prove live click → Place Bet → confirm.
+TEST_SINGLE_STAKE_MIN_NGN = 100.0
+TEST_SINGLE_STAKE_MAX_NGN = 2000.0
+TEST_SINGLE_DEFAULT_STAKE_NGN = 600.0
+TEST_SINGLE_KIND = "test_single"
+
+
+class TestSingleRequest(BaseModel):
+    stake_ngn: float = Field(
+        ...,
+        ge=TEST_SINGLE_STAKE_MIN_NGN,
+        le=TEST_SINGLE_STAKE_MAX_NGN,
+        description="Required stake; hard-capped 100–2000 NGN",
+    )
+    match_id: Optional[str] = None
+    selection: Optional[str] = None
+
+
+class TestSingleResponse(BaseModel):
+    ok: bool
+    message: str
+    booking_code: Optional[str] = None
+    ticket_id: Optional[str] = None
+    kind: str = TEST_SINGLE_KIND
+    selection: Optional[str] = None
+    odds: Optional[float] = None
+    stake_ngn: Optional[float] = None
+    match_id: Optional[str] = None
+    busy: bool = False
+
+
 class StatusOut(BaseModel):
     session: SessionStatusOut
     kill_switch: KillSwitchOut

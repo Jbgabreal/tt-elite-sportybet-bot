@@ -26,6 +26,8 @@ from tt_elite_bot.web.schemas import (
     SessionStatusOut,
     SettleTicketRequest,
     StatusOut,
+    TestSingleRequest,
+    TestSingleResponse,
 )
 from tt_elite_bot.web.service import DashboardService
 
@@ -128,6 +130,10 @@ def create_app(
     @app.post("/api/accas/{acca_id}/place", response_model=PlaceBetResponse)
     def api_place(acca_id: str, body: PlaceBetRequest) -> PlaceBetResponse:
         return svc.place_bet(acca_id, body)
+
+    @app.post("/api/test-single", response_model=TestSingleResponse)
+    def api_test_single(body: TestSingleRequest) -> TestSingleResponse:
+        return svc.place_test_single(body)
 
     @app.post("/api/kill-switch/reset", response_model=MessageOut)
     def api_reset_kill() -> MessageOut:

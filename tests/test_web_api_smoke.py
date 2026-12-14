@@ -135,9 +135,13 @@ class FakeDriver:
         drift_checker,
         expected_total_odds: float,
         navigate: bool = True,
+        min_total_odds: float | None = None,
     ) -> PlaceResult:
         if navigate:
             self.navigated = True
+        self.last_min_total_odds = min_total_odds
+        self.last_place_stake = stake_ngn
+        self.last_place_legs = list(legs)
         if self.place_aborted:
             return PlaceResult(
                 placed=False,

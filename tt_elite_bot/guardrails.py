@@ -84,7 +84,16 @@ class Guardrails:
         return GuardDecision(allowed=True)
 
     def on_ticket_settled(self, ticket_id: str, result: str) -> tuple[int, bool]:
+        """
+        Settle a ticket and update streak / daily loss.
+
+        ``mode=test_single`` tickets settle for P&L/history but do **not**
+        feed the 5R streak or daily loss cap used by auto-place.
+        """
+        mode = self.ledger.get_ticket_mode(ticket_id) or ""
         settled = self.ledger.settle_ticket(ticket_id, result)
+        if mode == "test_single":
+            return self.ledger.get_consecutive_losses(), False
         if result == "loss":
             self.ledger.add_daily_loss(settled.stake_ngn)
         streak, tripped = self.ledger.apply_settlement_to_streak(
@@ -211,6 +220,7 @@ class Guardrails:
         slip_total_odds: float,
         slip_stake: float,
         planned_stake: float,
+        min_total_odds: Optional[float] = None,
     ) -> DriftCheckResult:
         """
         Abort without placing if:
@@ -218,13 +228,20 @@ class Guardrails:
           or hit a configured mid-band exclusion / banned short / ≥2.00
         - any leg drifted ≥ max_negative_drift vs the scanned qualified price
         - any leg odds <= banned_short_odds (1.35)
-        - total odds < min_acca_odds (3.00)
+        - total odds < min_total_odds (default min_acca_odds 3.00)
         - stake mismatches planned stake
         - unexpected legs present / missing expected legs
+
+        Pass ``min_total_odds`` (e.g. 1.0) for single-leg test placements that
+        cannot clear the multi-leg acca floor.
         """
         reasons: list[str] = []
         banned = self.settings.banned_short_odds
-        min_total = self.settings.min_acca_odds
+        min_total = (
+            float(min_total_odds)
+            if min_total_odds is not None
+            else float(self.settings.min_acca_odds)
+        )
 
         expected_ids = {leg.match_id for leg in expected_legs}
         slip_ids = {str(leg.get("match_id", "")) for leg in slip_legs}

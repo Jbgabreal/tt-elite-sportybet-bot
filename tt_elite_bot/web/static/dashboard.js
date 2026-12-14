@@ -430,6 +430,7 @@
         })()}
       `;
     }
+    const testPnl = pnl.test_single || {};
     $("pnl-row").innerHTML = `
       <span class="badge muted">Open ${pnl.open_tickets ?? 0}</span>
       <span class="badge ok">W ${pnl.wins ?? 0}</span>
@@ -437,12 +438,17 @@
       <span class="badge muted">Void ${pnl.voids ?? 0}</span>
       <span class="badge muted">Staked ${naira(pnl.staked_ngn)}</span>
       <span class="badge ${(pnl.pnl_ngn || 0) >= 0 ? "ok" : "danger"}">P&amp;L ${naira(pnl.pnl_ngn)}</span>
+      <span class="badge muted">Test singles ${testPnl.open_tickets ?? 0} open · P&amp;L ${naira(testPnl.pnl_ngn)}</span>
     `;
     const root = $("ticket-list");
     if (!hist.tickets || !hist.tickets.length) {
       root.innerHTML = `<div class="empty">No tickets yet.</div>`;
     } else {
       root.innerHTML = hist.tickets.slice(0, 12).map((t) => {
+        const kind = t.kind || t.mode || "";
+        const kindBadge = kind === "test_single"
+          ? `<span class="badge muted">TEST SINGLE</span> `
+          : "";
         const legs = (t.legs || []).map((leg) => {
           const score = hist.scorelines.find((s) => s.match_id === leg.match_id);
           let scoreNote = "";
@@ -457,7 +463,7 @@
           <div class="ticket-card">
             <div class="acca-head">
               <div>
-                <div class="code">${escapeHtml(t.booking_code || "————")}</div>
+                <div class="code">${kindBadge}${escapeHtml(t.booking_code || "————")}</div>
                 <div class="meta">${escapeHtml(t.status)} · ${escapeHtml(t.result || "open")} · ${naira(t.stake_ngn)} @ ${Number(t.total_odds).toFixed(2)}</div>
               </div>
               ${t.status === "open" ? `
@@ -586,6 +592,43 @@
       }
     } catch (err) {
       toast(err.message);
+    }
+  });
+
+  $("btn-test-single").addEventListener("click", async () => {
+    const stakeEl = $("test-single-stake");
+    const resultEl = $("test-single-result");
+    const stake = Number(stakeEl && stakeEl.value ? stakeEl.value : 600);
+    if (!Number.isFinite(stake) || stake < 100 || stake > 2000) {
+      const msg = "Stake must be between ₦100 and ₦2000";
+      if (resultEl) resultEl.textContent = msg;
+      toast(msg);
+      return;
+    }
+    const ok = window.confirm(
+      `Place a LIVE TEST SINGLE for ₦${stake.toFixed(0)}?\n\n` +
+        "Uses the top clean leg from the latest scan (or best watch-list leg).\n" +
+        "Real money will be placed if Live Auto-Place is confirmed."
+    );
+    if (!ok) return;
+    if (resultEl) resultEl.textContent = "Placing test single…";
+    try {
+      const out = await api("/api/test-single", {
+        method: "POST",
+        body: JSON.stringify({ stake_ngn: stake }),
+      });
+      const msg = out.message || (out.ok ? "Test single placed" : "Test single failed");
+      if (resultEl) {
+        resultEl.textContent = out.ok
+          ? `${msg}${out.booking_code ? ` · ${out.booking_code}` : ""}`
+          : msg;
+      }
+      toast(msg);
+      await refreshAll();
+    } catch (err) {
+      const msg = err.message || "Test single failed";
+      if (resultEl) resultEl.textContent = msg;
+      toast(msg);
     }
   });
 

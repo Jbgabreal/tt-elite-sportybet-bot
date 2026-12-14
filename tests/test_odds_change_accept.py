@@ -254,7 +254,7 @@ class TestPlaceBetAcceptsOddsChange:
         # First call (pre-Place): no prompt. Second (post-Place): accept once.
         accept_calls = {"n": 0}
 
-        def _try_accept(legs_arg):
+        def _try_accept(legs_arg, *, min_total_odds=None):
             accept_calls["n"] += 1
             if accept_calls["n"] == 2:
                 return True, None
