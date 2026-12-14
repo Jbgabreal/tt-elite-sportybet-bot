@@ -217,9 +217,10 @@ class TestFilterCleanLegs:
 
 
 class TestProcessQualifyReleasesLock:
-    def test_aborted_place_releases_lock(self, tmp_path) -> None:
+    """Locks must clear on every non-placed outcome; keep only when placed."""
+
+    def _live_service(self, tmp_path):
         from tt_elite_bot.config import ExecutionMode, load_settings
-        from tt_elite_bot.sportybet_driver import PlaceResult
         from tt_elite_bot.web.service import DashboardService
 
         settings = load_settings(
@@ -233,6 +234,20 @@ class TestProcessQualifyReleasesLock:
         service = DashboardService(settings)
         service.ledger.set_dashboard_setting("execution_mode", "live")
         service._confirm_live = True
+        guards = Guardrails(
+            settings.model_copy(update={"mode": ExecutionMode.LIVE}),
+            service.ledger,
+        )
+        ticket = _ticket_from_legs(
+            _leg("A", "B", "A", 1.80, mid="m1", gid="401"),
+            _leg("C", "D", "C", 1.90, mid="m2", gid="402"),
+        )
+        return service, guards, ticket
+
+    def test_aborted_place_releases_lock(self, tmp_path) -> None:
+        from tt_elite_bot.sportybet_driver import PlaceResult
+
+        service, guards, ticket = self._live_service(tmp_path)
 
         class _Drv:
             def ensure_on_tt_elite_page(self, *, force: bool = False) -> None:
@@ -253,16 +268,6 @@ class TestProcessQualifyReleasesLock:
             def clear_betslip(self, *, require_empty: bool = True) -> int:
                 return 0
 
-        ticket = _ticket_from_legs(
-            _leg("A", "B", "A", 1.80, mid="m1", gid="401"),
-            _leg("C", "D", "C", 1.90, mid="m2", gid="402"),
-        )
-        from tt_elite_bot.guardrails import Guardrails
-
-        guards = Guardrails(
-            settings.model_copy(update={"mode": ExecutionMode.LIVE}),
-            service.ledger,
-        )
         out, meta = service._process_qualify_ticket(
             driver=_Drv(),
             guards=guards,
@@ -273,5 +278,110 @@ class TestProcessQualifyReleasesLock:
         )
         assert out.placed is False
         assert meta["place_clicked"] is False
-        # Lock must be released so the same combo can be retried later.
+        assert guards.check_and_lock_ticket(ticket, ticket_id="retry").allowed
+
+    def test_preconfirm_drift_abort_releases_lock_even_if_place_clicked(
+        self, tmp_path
+    ) -> None:
+        """Real bug: Place clicked → pre-confirm drift → locks stuck forever."""
+        from tt_elite_bot.sportybet_driver import PlaceResult
+
+        service, guards, ticket = self._live_service(tmp_path)
+
+        class _Drv:
+            def ensure_on_tt_elite_page(self, *, force: bool = False) -> None:
+                return None
+
+            def generate_booking_code(self, legs, stake_ngn, **kwargs):
+                raise AssertionError("Live path must not call Book Bet")
+
+            def place_bet(self, legs, stake_ngn, **kwargs):
+                return PlaceResult(
+                    placed=False,
+                    aborted=True,
+                    reason="odds-drift abort (pre-confirm)",
+                    reason_code="ODDS_DRIFT",
+                    place_clicked=True,
+                    drift_reasons=["Unexpected legs on slip"],
+                )
+
+            def clear_betslip(self, *, require_empty: bool = True) -> int:
+                return 0
+
+        out, meta = service._process_qualify_ticket(
+            driver=_Drv(),
+            guards=guards,
+            ticket=ticket,
+            balance_ngn=20_000,
+            live_auto=True,
+            booking_codes=[],
+        )
+        assert out.placed is False
+        assert meta["place_clicked"] is True
+        # Same combo must be retryable (locks released despite place_clicked).
+        assert guards.check_and_lock_ticket(ticket, ticket_id="retry").allowed
+
+    def test_successful_place_keeps_lock(self, tmp_path) -> None:
+        from tt_elite_bot.sportybet_driver import PlaceResult
+
+        service, guards, ticket = self._live_service(tmp_path)
+
+        class _Drv:
+            def ensure_on_tt_elite_page(self, *, force: bool = False) -> None:
+                return None
+
+            def generate_booking_code(self, legs, stake_ngn, **kwargs):
+                raise AssertionError("Live path must not call Book Bet")
+
+            def place_bet(self, legs, stake_ngn, **kwargs):
+                return PlaceResult(
+                    placed=True,
+                    aborted=False,
+                    reason="submitted",
+                    reason_code="OK",
+                    place_clicked=True,
+                    booking_code="LV99A1",
+                )
+
+            def clear_betslip(self, *, require_empty: bool = True) -> int:
+                return 0
+
+        out, _meta = service._process_qualify_ticket(
+            driver=_Drv(),
+            guards=guards,
+            ticket=ticket,
+            balance_ngn=20_000,
+            live_auto=True,
+            booking_codes=[],
+        )
+        assert out.placed is True
+        denied = guards.check_and_lock_ticket(ticket, ticket_id="dup")
+        assert denied.allowed is False
+        assert any("Duplicate-bet lock" in r for r in denied.reasons)
+
+    def test_exception_after_lock_releases_lock(self, tmp_path) -> None:
+        service, guards, ticket = self._live_service(tmp_path)
+
+        class _Drv:
+            def ensure_on_tt_elite_page(self, *, force: bool = False) -> None:
+                return None
+
+            def generate_booking_code(self, legs, stake_ngn, **kwargs):
+                raise AssertionError("Live path must not call Book Bet")
+
+            def place_bet(self, legs, stake_ngn, **kwargs):
+                raise RuntimeError("browser crashed mid-confirm")
+
+            def clear_betslip(self, *, require_empty: bool = True) -> int:
+                return 0
+
+        out, _meta = service._process_qualify_ticket(
+            driver=_Drv(),
+            guards=guards,
+            ticket=ticket,
+            balance_ngn=20_000,
+            live_auto=True,
+            booking_codes=[],
+        )
+        assert out.placed is False
         assert guards.check_and_lock_ticket(ticket, ticket_id="retry").allowed

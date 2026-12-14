@@ -278,7 +278,7 @@ class Runner:
 
         stake = decision.stake.stake_ngn
         lock_acquired = False
-        place_clicked = False
+        placed_ok = False
 
         def _legs_payload(book_legs: list) -> list[dict]:
             payload: list[dict] = []
@@ -370,13 +370,9 @@ class Runner:
                     drift_checker=_drift,
                     expected_total_odds=ticket.total_odds,
                 )
-                place_clicked = bool(getattr(place, "place_clicked", False))
-                if place.aborted:
+                if place.aborted or not place.placed:
                     msg = f"Live place aborted: {place.reason} {place.drift_reasons}"
                     messages.append(msg)
-                    if lock_acquired and not place_clicked:
-                        self.guardrails.release_ticket_lock(ticket_id)
-                        lock_acquired = False
                     try:
                         driver.clear_betslip(require_empty=False)
                     except Exception:
@@ -403,6 +399,7 @@ class Runner:
                     booking_odds=booking_odds,
                     mode="live",
                 )
+                placed_ok = True
                 self.ledger.increment_daily_bet(stake)
                 self.notifier.alert_booking(
                     booking_code=code_display,
@@ -416,8 +413,6 @@ class Runner:
                     f"stake=₦{stake:.2f}"
                 )
         except SessionWallError as exc:
-            if lock_acquired and not place_clicked:
-                self.guardrails.release_ticket_lock(ticket_id)
             try:
                 driver.clear_betslip(require_empty=False)
             except Exception:
@@ -426,14 +421,23 @@ class Runner:
             return RunReport(status="ABORT_SESSION", messages=[str(exc)], booking_codes=codes)
         except Exception as exc:
             logger.exception("Ticket handling failed")
-            if lock_acquired and not place_clicked:
-                self.guardrails.release_ticket_lock(ticket_id)
             try:
                 driver.clear_betslip(require_empty=False)
             except Exception:
                 pass
             self.notifier.alert_error("Ticket error", str(exc))
             return RunReport(status="ERROR", messages=[str(exc)], booking_codes=codes)
+        finally:
+            # Keep locks only when the bet was confirmed placed.
+            if lock_acquired and not placed_ok:
+                try:
+                    self.guardrails.release_ticket_lock(ticket_id)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to release duplicate lock for %s: %s",
+                        ticket_id,
+                        exc,
+                    )
 
         return RunReport(status="OK", messages=messages, booking_codes=codes)
 
