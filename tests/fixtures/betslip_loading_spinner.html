@@ -1,0 +1,36 @@
+<!doctype html>
+<html>
+<head><title>SportyBet — betslip Loading spinner</title></head>
+<body>
+  <!--
+    Signed-in header (balance visible) while betslip is greyed with Loading…
+    Must NOT be classified as LOGOUT / signed_out.
+  -->
+  <header class="site-header">
+    <div class="wallet-balance" data-op="balance">NGN 25,000.00</div>
+  </header>
+  <div id="betslip" class="betslip bet-slip is-loading">
+    <div class="m-loading spinner" aria-busy="true">Loading...</div>
+    <div class="bs-item selection" style="opacity:0.4">
+      <span>Piecowski</span><span>1.45</span>
+    </div>
+    <div class="bs-item selection" style="opacity:0.4">
+      <span>Slawinski</span><span>1.65</span>
+    </div>
+    <div class="bs-item selection" style="opacity:0.4">
+      <span>Przewlocki</span><span>1.74</span>
+    </div>
+    <div class="bs-count" data-op="betslipCount">3</div>
+  </div>
+  <script>
+    // Clear Loading after a short delay (simulates slip hydration).
+    setTimeout(() => {
+      const slip = document.getElementById('betslip');
+      slip.classList.remove('is-loading');
+      const loading = slip.querySelector('.m-loading');
+      if (loading) loading.remove();
+      slip.dataset.ready = '1';
+    }, 400);
+  </script>
+</body>
+</html>

@@ -11,12 +11,15 @@ from pathlib import Path
 from typing import Any, Optional
 
 from tt_elite_bot.config import Settings
+from tt_elite_bot.notifier import match_too_close_to_start
 from tt_elite_bot.placement import (
     REASON_INFRA_BUTTON,
     REASON_INFRA_LEG_COUNT,
     REASON_LEG_CONFLICT,
+    REASON_LEG_LOCKED,
     REASON_ODDS_DRIFT,
     REASON_OK,
+    REASON_TOO_CLOSE,
     match_decline_text,
 )
 from tt_elite_bot.selectors import DEFAULT_SELECTORS, SportyBetSelectors
@@ -166,6 +169,27 @@ class SessionWallError(RuntimeError):
     def __init__(self, kind: str, detail: str = "") -> None:
         self.kind = kind
         super().__init__(f"Session wall ({kind}): {detail}")
+
+
+class LegLockedError(RuntimeError):
+    """Raised when a matched Winner row is locked / padlocked (betting closed)."""
+
+    def __init__(
+        self,
+        leg: CleanLeg,
+        detail: str = "",
+        *,
+        reason_code: str = REASON_LEG_LOCKED,
+    ) -> None:
+        self.leg = leg
+        self.match_key = getattr(leg, "match_key", "") or ""
+        self.reason_code = reason_code
+        selection = getattr(leg, "selection", "") or "leg"
+        prefix = reason_code or REASON_LEG_LOCKED
+        msg = detail or f"{prefix}: locked selection for {selection}"
+        if not msg.upper().startswith(prefix):
+            msg = f"{prefix}: {msg}"
+        super().__init__(msg)
 
 
 class BrowserBusyError(RuntimeError):
@@ -452,6 +476,49 @@ class SportyBetDriver:
             logger.warning("Could not write betslip HTML artifact: %s", exc)
             return None
 
+    def dump_element_outer_html(
+        self, locator: Any, label: str, *, suffix: str = "_row"
+    ) -> Optional[Path]:
+        """Persist a single element's outerHTML (DOM text only; no credentials)."""
+        path = self._artifact_stamp(label, f"{suffix}.html")
+        try:
+            html = locator.evaluate("el => el.outerHTML") or ""
+        except Exception as exc:
+            logger.debug("Element outerHTML capture skipped (%s): %s", label, exc)
+            return None
+        if not html:
+            return None
+        try:
+            path.write_text(html, encoding="utf-8")
+            logger.info("Saved element HTML diagnostic: %s", path)
+            return path
+        except Exception as exc:
+            logger.warning("Could not write element HTML artifact: %s", exc)
+            return None
+
+    def save_placement_failure_artifacts(
+        self,
+        label: str,
+        *,
+        matched_row: Any = None,
+    ) -> Path:
+        """
+        On any placement failure: screenshot + matched-row outerHTML + betslip HTML.
+
+        Text/DOM only — never cookies, localStorage, or credentials.
+        """
+        shot = self.screenshot(label)
+        if matched_row is not None:
+            try:
+                self.dump_element_outer_html(matched_row, label, suffix="_row")
+            except Exception as exc:
+                logger.debug("Matched-row HTML dump failed: %s", exc)
+        try:
+            self.dump_betslip_html(label)
+        except Exception as exc:
+            logger.debug("Betslip HTML dump failed: %s", exc)
+        return shot
+
     def _save_book_bet_missing_artifacts(self) -> Path:
         """Screenshot + betslip HTML when the Book control cannot be resolved."""
         shot = self.screenshot("book_bet_missing")
@@ -494,8 +561,117 @@ class SportyBetDriver:
 
     # --- session walls ---
 
+    def _betslip_is_loading(self) -> bool:
+        """True when the betslip panel shows a Loading spinner/overlay."""
+        try:
+            panel = self.page.locator(self.selectors.betslip_panel)
+            if panel.count() == 0:
+                # Also probe page-level Loading near betslip chrome.
+                page_loading = self.page.get_by_text(
+                    re.compile(r"^Loading\.?\.?\.?$", re.I)
+                )
+                if page_loading.count() > 0:
+                    try:
+                        return page_loading.first.is_visible()
+                    except Exception:
+                        return True
+                return False
+            first = panel.first
+            try:
+                text = (first.inner_text(timeout=800) or "").strip()
+            except Exception:
+                text = ""
+            if re.search(r"\bloading\b", text, flags=re.I):
+                return True
+            spinner = first.locator(
+                "[class*='loading'], [class*='Loading'], "
+                "[class*='spinner'], [class*='Spinner'], "
+                "[class*='m-loading'], [aria-busy='true']"
+            )
+            try:
+                if spinner.count() > 0 and spinner.first.is_visible():
+                    return True
+            except Exception:
+                if spinner.count() > 0:
+                    return True
+        except Exception as exc:
+            logger.debug("Betslip loading probe skipped: %s", exc)
+        return False
+
+    def wait_for_betslip_loading(
+        self, *, timeout_s: float = 12.0
+    ) -> bool:
+        """
+        Wait until the betslip 'Loading...' spinner/overlay disappears.
+
+        Returns True when ready (or no spinner seen); False on timeout.
+        """
+        deadline = time.time() + max(1.0, float(timeout_s))
+        saw_loading = False
+        while time.time() < deadline:
+            loading = self._betslip_is_loading()
+            if loading:
+                saw_loading = True
+                time.sleep(0.35)
+                continue
+            if saw_loading:
+                # Brief settle after spinner clears.
+                time.sleep(0.2)
+            return True
+        logger.warning(
+            "Betslip still showing Loading after %.1fs; continuing cautiously",
+            timeout_s,
+        )
+        return False
+
+    def _header_looks_logged_out(self) -> bool:
+        """
+        True only when the header shows logged-out CTAs and no balance.
+
+        Requires Login and/or Register visible with no balance node — never
+        treat a greyed Loading betslip alone as signed out.
+        """
+        sel = self.selectors
+        try:
+            balance_visible = False
+            try:
+                bal = sel.locate_balance(self.page)
+                if bal.count() > 0:
+                    try:
+                        balance_visible = bal.first.is_visible()
+                    except Exception:
+                        balance_visible = True
+            except Exception:
+                balance_visible = False
+            if balance_visible:
+                return False
+
+            login_visible = False
+            try:
+                login = self.page.locator(sel.login_button)
+                login_visible = login.count() > 0 and login.first.is_visible()
+            except Exception:
+                login_visible = False
+
+            register_visible = False
+            try:
+                reg = self.page.get_by_text(
+                    re.compile(r"^Register$|^Sign Up$", re.I)
+                )
+                register_visible = (
+                    reg.count() > 0 and reg.first.is_visible()
+                )
+            except Exception:
+                register_visible = False
+
+            return bool(login_visible or register_visible) and not balance_visible
+        except Exception:
+            return False
+
     def detect_session_wall(self) -> Optional[str]:
         """Return wall kind if signed out / captcha / OTP, else None."""
+        # Never classify logout while the slip is still hydrating.
+        self.wait_for_betslip_loading(timeout_s=12.0)
         sel = self.selectors
         try:
             if self.page.locator(sel.captcha_wall).count() > 0:
@@ -509,23 +685,54 @@ class SportyBetDriver:
                     return "otp"
         except Exception:
             pass
-        # Login CTA visible while balance missing → signed out
+        # Login/Register CTAs visible while balance missing → signed out
         try:
-            login_visible = (
-                self.page.locator(sel.login_button).count() > 0
-                and self.page.locator(sel.login_button).first.is_visible()
-            )
-            balance_visible = sel.locate_balance(self.page).count() > 0
-            if login_visible and not balance_visible:
+            if self._header_looks_logged_out():
                 return "signed_out"
         except Exception:
             pass
         return None
 
     def assert_session_ok(self) -> None:
+        """
+        Abort on captcha/OTP/signed-out after the betslip finishes loading.
+
+        On a signed-out signal, reload once and re-check the header before
+        declaring LOGOUT. A Loading betslip alone must never count as logout.
+        """
         wall = self.detect_session_wall()
+        if wall == "signed_out":
+            logger.warning(
+                "Possible signed-out state; reloading once before confirming LOGOUT"
+            )
+            try:
+                self.page.reload(wait_until="domcontentloaded", timeout=20000)
+                time.sleep(1.0)
+            except Exception as exc:
+                logger.debug("Session re-check reload failed: %s", exc)
+            self.wait_for_betslip_loading(timeout_s=12.0)
+            # After reload: confirm logout only from header Login/Register + no balance.
+            # Still abort on captcha/OTP if those appear.
+            wall = None
+            sel = self.selectors
+            try:
+                if self.page.locator(sel.captcha_wall).count() > 0:
+                    if self.page.locator(sel.captcha_wall).first.is_visible():
+                        wall = "captcha"
+            except Exception:
+                pass
+            if wall is None:
+                try:
+                    if self.page.locator(sel.otp_wall).count() > 0:
+                        if self.page.locator(sel.otp_wall).first.is_visible():
+                            wall = "otp"
+                except Exception:
+                    pass
+            if wall is None and self._header_looks_logged_out():
+                wall = "signed_out"
         if wall:
-            self.screenshot(f"session_wall_{wall}")
+            label = "LOGOUT" if wall == "signed_out" else f"session_wall_{wall}"
+            self.screenshot(label)
             raise SessionWallError(wall, "Re-authenticate with --login")
 
     # --- login (manual only) ---
@@ -1244,8 +1451,27 @@ class SportyBetDriver:
                 return False
             if any(
                 token in cls
-                for token in ("locked", "disabled", "suspend", "unavailable")
+                for token in (
+                    "locked",
+                    "disabled",
+                    "suspend",
+                    "unavailable",
+                    "is-lock",
+                    "m-lock",
+                    "closed",
+                )
             ):
+                return False
+        except Exception:
+            pass
+        try:
+            # Padlock / lock icon inside the outcome cell.
+            lock_icon = btn.locator(
+                "[class*='lock'], [class*='Lock'], "
+                "svg[class*='lock'], i[class*='lock'], "
+                "[data-icon*='lock' i], [aria-label*='lock' i]"
+            )
+            if lock_icon.count() > 0:
                 return False
         except Exception:
             pass
@@ -1255,6 +1481,73 @@ class SportyBetDriver:
         except Exception:
             pass
         return True
+
+    def _row_looks_locked(self, row) -> bool:
+        """
+        True when a matched match row has locked/suspended Winner cells.
+
+        Detects padlock icons, locked/disabled/suspended classes, and greyed
+        outcome cells with zero clickable odds buttons.
+        """
+        try:
+            html = (row.evaluate("el => el.outerHTML") or "").lower()
+        except Exception:
+            try:
+                html = (row.inner_html(timeout=1000) or "").lower()
+            except Exception:
+                html = ""
+        lock_tokens = (
+            "icon-lock",
+            "icon_lock",
+            "padlock",
+            "m-lock",
+            "is-locked",
+            "is-lock",
+            "locked",
+            "suspend",
+            "unavailable",
+            "data-icon=\"lock\"",
+            "aria-label=\"lock",
+            "aria-label='lock",
+        )
+        has_lock_marker = any(token in html for token in lock_tokens)
+        clickable = self._collect_clickable_outcomes(row)
+        if len(clickable) == 0 and has_lock_marker:
+            return True
+        if len(clickable) == 0:
+            # All outcome nodes disabled / greyed even without an explicit icon.
+            try:
+                outcomes = self._outcome_buttons(row)
+                total = outcomes.count()
+            except Exception:
+                total = 0
+            if total >= 2:
+                disabled_n = 0
+                for j in range(min(total, 6)):
+                    btn = outcomes.nth(j)
+                    if not self._outcome_button_is_clickable(btn):
+                        disabled_n += 1
+                if disabled_n >= 2:
+                    return True
+        return False
+
+    def _assert_leg_far_enough_from_kickoff(self, leg: CleanLeg) -> None:
+        """Re-check kickoff buffer immediately before clicking a leg."""
+        min_minutes = int(
+            getattr(self.settings, "min_minutes_to_start_for_placement", 5) or 0
+        )
+        if match_too_close_to_start(
+            getattr(leg.match, "start_time", None),
+            min_minutes=min_minutes,
+        ):
+            raise LegLockedError(
+                leg,
+                (
+                    f"start_time={getattr(leg.match, 'start_time', None)!r} "
+                    f"within {min_minutes}-minute placement buffer"
+                ),
+                reason_code=REASON_TOO_CLOSE,
+            )
 
     def _collect_clickable_outcomes(self, row) -> list[tuple[int, Any, float]]:
         """
@@ -1316,8 +1609,12 @@ class SportyBetDriver:
         the Winner button. Ticks outside the allowed 1.45–1.99 band,
         into a configured mid-band exclusion, or ≥ +0.08 vs the scanned
         price abort the click.
+
+        Locked / padlocked rows raise ``LegLockedError`` (not a generic
+        selector failure). Kickoff buffer is re-checked immediately before click.
         """
         self.ensure_on_tt_elite_page()
+        self._assert_leg_far_enough_from_kickoff(leg)
         side = self._leg_side_index(leg)
         before_count = self._betslip_selection_count()
 
@@ -1330,6 +1627,8 @@ class SportyBetDriver:
         found_row = False
         odds_found = 0
         last_click_error: Optional[str] = None
+        matched_row: Any = None
+        locked_matched = False
 
         for i in range(min(row_count, 80)):
             row = rows.nth(i)
@@ -1341,6 +1640,7 @@ class SportyBetDriver:
             if not self._row_matches_leg(text, leg):
                 continue
             found_row = True
+            matched_row = row
             try:
                 row.scroll_into_view_if_needed(timeout=3000)
             except Exception as exc:
@@ -1349,6 +1649,13 @@ class SportyBetDriver:
             outcomes = self._collect_clickable_outcomes(row)
             odds_found = len(outcomes)
             if odds_found < 2:
+                if self._row_looks_locked(row):
+                    locked_matched = True
+                    last_click_error = (
+                        f"row matched game_id={leg.match.game_id!r} but Winner "
+                        f"cells are locked/padlocked (clickable={odds_found})"
+                    )
+                    break
                 last_click_error = (
                     f"row matched game_id={leg.match.game_id!r} but only "
                     f"{odds_found} clickable odds button(s)"
@@ -1365,6 +1672,9 @@ class SportyBetDriver:
                 scanned_odds=leg.odds,
             )
             if band_reason:
+                self.save_placement_failure_artifacts(
+                    "place_odds_band_reject", matched_row=row
+                )
                 raise RuntimeError(
                     f"Live odds re-validation failed for {leg.selection} "
                     f"@ scanned {leg.odds:.2f} → live {float(live_odds):.2f} "
@@ -1436,6 +1746,22 @@ class SportyBetDriver:
         )
         if last_click_error:
             detail += f"; last_error={last_click_error}"
+
+        if locked_matched or (found_row and odds_found == 0):
+            # Matched row with zero clickable odds → treat as LEG_LOCKED when
+            # lock markers present, or when the only match has no open buttons
+            # (SportyBet greys padlocks right before kickoff).
+            if locked_matched or (
+                matched_row is not None and self._row_looks_locked(matched_row)
+            ):
+                self.save_placement_failure_artifacts(
+                    "leg_locked", matched_row=matched_row
+                )
+                raise LegLockedError(leg, detail, reason_code=REASON_LEG_LOCKED)
+
+        self.save_placement_failure_artifacts(
+            "place_click_failed", matched_row=matched_row
+        )
         raise RuntimeError(detail)
 
     def read_betslip(self) -> tuple[list[dict[str, Any]], float, float]:
@@ -1515,14 +1841,17 @@ class SportyBetDriver:
             self.ensure_on_tt_elite_page(force=True)
         else:
             self.ensure_on_tt_elite_page(force=False)
+        self.wait_for_betslip_loading(timeout_s=12.0)
         self.assert_session_ok()
         self.clear_betslip(require_empty=True)
         for leg in legs:
             self._click_selection(leg)
             time.sleep(0.3)
+            self.wait_for_betslip_loading(timeout_s=10.0)
 
         slip_count = self._betslip_selection_count()
         if slip_count < len(legs):
+            self.save_placement_failure_artifacts("booking_leg_count_mismatch")
             raise RuntimeError(
                 f"Betslip has {slip_count} selection(s) after clicking "
                 f"{len(legs)} leg(s); page.url={self._page_url()!r}"
@@ -1532,6 +1861,7 @@ class SportyBetDriver:
             self.set_stake(stake_ngn)
             time.sleep(0.3)
 
+        self.wait_for_betslip_loading(timeout_s=12.0)
         # Click Book Bet / Book a Bet (NEVER Place Bet; no stake required for codes)
         book_btn = self._locate_book_a_bet()
         visible = False
@@ -1985,13 +2315,32 @@ class SportyBetDriver:
             self.ensure_on_tt_elite_page(force=True)
         else:
             self.ensure_on_tt_elite_page(force=False)
+        self.wait_for_betslip_loading(timeout_s=12.0)
         self.assert_session_ok()
         self.clear_betslip(require_empty=True)
-        for leg in legs:
-            self._click_selection(leg)
-            time.sleep(0.3)
+        try:
+            for leg in legs:
+                self._click_selection(leg)
+                time.sleep(0.3)
+                self.wait_for_betslip_loading(timeout_s=10.0)
+        except LegLockedError as exc:
+            shot = self.save_placement_failure_artifacts("leg_locked")
+            try:
+                self.clear_betslip(require_empty=False)
+            except Exception:
+                pass
+            return PlaceResult(
+                placed=False,
+                aborted=True,
+                reason=str(exc),
+                screenshot_path=shot,
+                reason_code=getattr(exc, "reason_code", None) or REASON_LEG_LOCKED,
+                place_clicked=False,
+                conflict_match_keys=[exc.match_key] if exc.match_key else None,
+            )
         self.set_stake(stake_ngn)
         time.sleep(0.4)
+        self.wait_for_betslip_loading(timeout_s=12.0)
 
         slip_legs, slip_total, slip_stake = self.read_betslip()
         # Stamp expected match_ids onto slip legs by order / selection name
@@ -2011,7 +2360,7 @@ class SportyBetDriver:
                     matched["odds"] = leg.odds
 
         if len(slip_legs) != len(legs):
-            shot = self.screenshot("place_bet_leg_count_mismatch")
+            shot = self.save_placement_failure_artifacts("place_bet_leg_count_mismatch")
             self.clear_betslip(require_empty=False)
             return PlaceResult(
                 placed=False,
@@ -2033,7 +2382,7 @@ class SportyBetDriver:
             planned_stake=stake_ngn,
         )
         if not drift.ok:
-            shot = self.screenshot("odds_drift_abort")
+            shot = self.save_placement_failure_artifacts("odds_drift_abort")
             self.clear_betslip(require_empty=False)
             return PlaceResult(
                 placed=False,
@@ -2048,7 +2397,7 @@ class SportyBetDriver:
         # Confirm / Place Bet
         place = self._locate_place_bet()
         if place.count() == 0:
-            shot = self.screenshot("place_bet_missing")
+            shot = self.save_placement_failure_artifacts("place_bet_missing")
             self.clear_betslip(require_empty=False)
             return PlaceResult(
                 placed=False,
@@ -2112,7 +2461,8 @@ class SportyBetDriver:
 
         conflict = self._detect_place_conflict(legs)
         if conflict is not None:
-            shot = self.screenshot("place_bet_leg_conflict")
+            shot = self.save_placement_failure_artifacts("place_bet_leg_conflict")
+            conflict.screenshot_path = shot
             try:
                 self.clear_betslip(require_empty=False)
             except Exception as exc:

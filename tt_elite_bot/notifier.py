@@ -58,6 +58,8 @@ TORONTO_TZ = load_zoneinfo(
     "America/Toronto", fallback_hours=-5, fallback_label="UTC-5 (EST)"
 )
 CLEAN_LEG_ODDS_RESEND_DELTA = 0.05
+# Default kickoff buffer for clean-leg Telegram alerts (overridden by settings).
+CLEAN_LEG_ALERT_START_BUFFER_MINUTES = 5.0
 _HHMM_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 
 
@@ -113,6 +115,38 @@ def match_has_started(
         return False
     current = now.astimezone(LAGOS_TZ) if now else datetime.now(LAGOS_TZ)
     return current >= kickoff
+
+
+def minutes_until_kickoff(
+    start_time: Optional[str],
+    *,
+    now: Optional[datetime] = None,
+) -> Optional[float]:
+    """Minutes from ``now`` until Lagos kickoff; None when kickoff unknown."""
+    kickoff = kickoff_in_lagos(start_time)
+    if kickoff is None:
+        return None
+    current = now.astimezone(LAGOS_TZ) if now else datetime.now(LAGOS_TZ)
+    return (kickoff - current).total_seconds() / 60.0
+
+
+def match_too_close_to_start(
+    start_time: Optional[str],
+    *,
+    min_minutes: float = 5.0,
+    now: Optional[datetime] = None,
+) -> bool:
+    """
+    True when kickoff is known and is within ``min_minutes`` of now (or past).
+
+    Unknown kickoffs are treated as far enough away (do not block).
+    """
+    if min_minutes is None or float(min_minutes) <= 0:
+        return match_has_started(start_time, now=now)
+    remaining = minutes_until_kickoff(start_time, now=now)
+    if remaining is None:
+        return False
+    return remaining <= float(min_minutes)
 
 
 def format_kickoff_line(start_time: Optional[str]) -> str:
@@ -211,16 +245,27 @@ def select_clean_legs_to_alert(
     odds_delta: float = CLEAN_LEG_ODDS_RESEND_DELTA,
     now: Optional[datetime] = None,
     session_date: Optional[str] = None,
+    min_minutes_to_start: Optional[float] = None,
 ) -> list[CleanLeg]:
     """
     New clean legs for Telegram this scan.
 
-    Skips started matches. Sends when never alerted this session, previously
-    dropped out of clean (inactive), or odds moved by ``odds_delta``+.
+    Skips started matches and legs within the placement kickoff buffer.
+    Sends when never alerted this session, previously dropped out of clean
+    (inactive), or odds moved by ``odds_delta``+.
     """
+    buffer = (
+        CLEAN_LEG_ALERT_START_BUFFER_MINUTES
+        if min_minutes_to_start is None
+        else float(min_minutes_to_start)
+    )
     to_send: list[CleanLeg] = []
     for leg in legs:
         if match_has_started(leg.match.start_time, now=now):
+            continue
+        if match_too_close_to_start(
+            leg.match.start_time, min_minutes=buffer, now=now
+        ):
             continue
         key = clean_leg_alert_key(leg)
         prior = ledger.get_clean_leg_alert(key, session_date=session_date)
@@ -244,6 +289,7 @@ def sync_clean_leg_alert_state(
     sent_legs: Optional[Sequence[CleanLeg]] = None,
     now: Optional[datetime] = None,
     session_date: Optional[str] = None,
+    min_minutes_to_start: Optional[float] = None,
 ) -> None:
     """
     Keep session alert rows in sync with the current clean set.
@@ -253,12 +299,21 @@ def sync_clean_leg_alert_state(
     - Legs that left the clean set: deactivate so a later re-clean resends.
     - Never mark a failed/unsent new leg as alerted.
     """
+    buffer = (
+        CLEAN_LEG_ALERT_START_BUFFER_MINUTES
+        if min_minutes_to_start is None
+        else float(min_minutes_to_start)
+    )
     sent_by_key = {
         clean_leg_alert_key(leg): leg for leg in (sent_legs or [])
     }
     current_keys: set[str] = set()
     for leg in legs:
         if match_has_started(leg.match.start_time, now=now):
+            continue
+        if match_too_close_to_start(
+            leg.match.start_time, min_minutes=buffer, now=now
+        ):
             continue
         key = clean_leg_alert_key(leg)
         current_keys.add(key)
@@ -398,8 +453,20 @@ class TelegramNotifier:
             if not getattr(self.settings, "telegram_clean_leg_alerts", True):
                 return False
             legs = list(result.clean_legs or [])
+            buffer = float(
+                getattr(
+                    self.settings,
+                    "min_minutes_to_start_for_placement",
+                    CLEAN_LEG_ALERT_START_BUFFER_MINUTES,
+                )
+                or CLEAN_LEG_ALERT_START_BUFFER_MINUTES
+            )
             to_send = select_clean_legs_to_alert(
-                legs, ledger, now=now, session_date=session_date
+                legs,
+                ledger,
+                now=now,
+                session_date=session_date,
+                min_minutes_to_start=buffer,
             )
             sent_legs: list[CleanLeg] = []
             sent_ok = False
@@ -425,6 +492,7 @@ class TelegramNotifier:
                 sent_legs=sent_legs,
                 now=now,
                 session_date=session_date,
+                min_minutes_to_start=buffer,
             )
             return sent_ok
         except Exception as exc:  # pragma: no cover - defensive

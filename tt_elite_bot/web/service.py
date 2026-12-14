@@ -18,12 +18,15 @@ from tt_elite_bot.telegram_commands import TelegramCommandPoller
 from tt_elite_bot.placement import (
     REASON_DUPLICATE_LOCK,
     REASON_LEG_CONFLICT,
+    REASON_LEG_LOCKED,
     REASON_PASS_EXCLUDED,
     REASON_PAUSED,
     REASON_PREFLIGHT,
+    REASON_TOO_CLOSE,
     classify_place_failure,
     combo_signature,
     excluded_leg_summary,
+    format_locked_leg_alert,
     infra_fingerprint,
     is_infrastructure_failure,
     rebuild_tickets,
@@ -31,6 +34,7 @@ from tt_elite_bot.placement import (
 )
 from tt_elite_bot.sportybet_driver import (
     BrowserBusyError,
+    LegLockedError,
     SessionWallError,
     SportyBetDriver,
     humanize_playwright_error,
@@ -157,6 +161,9 @@ class DashboardService:
             same_day_form_fail_closed=s.same_day_form_fail_closed,
             max_consecutive_losses=s.max_consecutive_losses,
             skip_legs_in_open_bets=s.skip_legs_in_open_bets,
+            min_minutes_to_start_for_placement=int(
+                getattr(s, "min_minutes_to_start_for_placement", 5) or 5
+            ),
         )
 
     def _strategy_update_dict(self, strat: StrategySettingsOut) -> dict:
@@ -190,6 +197,9 @@ class DashboardService:
             "same_day_form_fail_closed": strat.same_day_form_fail_closed,
             "max_consecutive_losses": strat.max_consecutive_losses,
             "skip_legs_in_open_bets": strat.skip_legs_in_open_bets,
+            "min_minutes_to_start_for_placement": int(
+                getattr(strat, "min_minutes_to_start_for_placement", 5) or 5
+            ),
         }
 
     def _apply_strategy_to_settings(
@@ -1126,6 +1136,42 @@ class DashboardService:
                 ),
                 _meta(),
             )
+        except LegLockedError as exc:
+            logger.warning(
+                "Locked/too-close leg during %s for %s: %s",
+                "live auto-place" if live_auto else "booking",
+                ticket.label,
+                exc,
+            )
+            place_message = str(exc)
+            reason_code = (
+                getattr(exc, "reason_code", None)
+                or classify_place_failure(place_message)
+            )
+            if exc.match_key:
+                conflict_keys = [exc.match_key]
+            if lock_acquired and not place_clicked:
+                guards.release_ticket_lock(ticket_id)
+                lock_acquired = False
+            self._best_effort_clear_slip(driver, context="leg locked")
+            self.ledger.log_activity(
+                f"LEG_LOCKED for {ticket.label}: {exc}",
+                level="warning",
+                category="place",
+            )
+            return (
+                self._serialize_ticket(
+                    ticket,
+                    acca_id=acca_id,
+                    stake_ngn=plan.stake_ngn,
+                    booking_code=code,
+                    placed=False,
+                    ticket_id=None,
+                    place_mode=place_mode,
+                    place_message=place_message,
+                ),
+                _meta(),
+            )
         except Exception as exc:
             logger.warning(
                 "%s during scan failed for %s: %s",
@@ -1286,7 +1332,34 @@ class DashboardService:
                 category="place",
             )
 
-            if reason_code == REASON_LEG_CONFLICT or (
+            if reason_code in {REASON_LEG_LOCKED, REASON_TOO_CLOSE}:
+                locked_keys = list(
+                    meta.get("conflict_match_keys")
+                    or [leg.match_key for leg in ticket.legs]
+                )
+                dropped_name = ""
+                for leg in ticket.legs:
+                    if leg.match_key in locked_keys:
+                        dropped_name = leg.selection
+                        break
+                if not dropped_name and ticket.legs:
+                    dropped_name = ticket.legs[0].selection
+                for key in locked_keys:
+                    scan_conflicts.add(key)
+                    self.ledger.add_leg_block(
+                        key,
+                        reason=detail[:200],
+                        source="leg_locked",
+                    )
+                self.ledger.remember_failed_combo(sig, reason=reason_code)
+                next_action = "drop locked/too-close leg and rebuild"
+                detail = format_locked_leg_alert(
+                    selection=dropped_name,
+                    reason_code=reason_code,
+                    next_action="rebuilding",
+                )
+                # Never counts toward the 2-identical-infra-failure backoff.
+            elif reason_code == REASON_LEG_CONFLICT or (
                 meta.get("conflict_match_keys")
             ):
                 for key in meta.get("conflict_match_keys") or [
