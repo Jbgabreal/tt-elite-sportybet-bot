@@ -220,9 +220,8 @@ def test_test_single_enriches_missing_kickoff_from_candidates(test_single_env) -
         start_time=None,
     )
     assert bare.start_time is None
-    scraped = make_match(
-        "Kukawka", "Opp", "Kukawka", 1.59, mid="m-kuk|a", start="11:40"
-    )
+    # Use default site-tz kickoff (not a fixed clock time) so CI isn't flaky.
+    scraped = make_match("Kukawka", "Opp", "Kukawka", 1.59, mid="m-kuk|a")
     service.inject_scan_result_for_tests(
         StrategyResult(
             status="PASS",

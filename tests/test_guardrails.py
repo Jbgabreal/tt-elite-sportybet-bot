@@ -45,8 +45,9 @@ class TestStakeSizing:
     ) -> None:
         g = Guardrails(tmp_settings, ledger)
         plan = g.size_stake(100_000)
-        assert plan.stake_ngn == 2_500  # 2.5% default
+        assert plan.stake_ngn == 2_500  # 2.5% default, already ₦100 multiple
         assert not plan.capped
+        assert not plan.floored
 
     def test_hard_ceiling(self, tmp_settings: Settings, ledger: Ledger) -> None:
         g = Guardrails(tmp_settings, ledger)
@@ -54,16 +55,87 @@ class TestStakeSizing:
         assert plan.stake_ngn == 50_000
         assert plan.capped
 
-    def test_floor(self, tmp_settings: Settings, ledger: Ledger) -> None:
-        g = Guardrails(tmp_settings, ledger)
-        plan = g.size_stake(500)  # 2.5% = 12.5 → floor 100
-        assert plan.stake_ngn == 100
-        assert plan.floored
+    def test_round_down_to_nearest_100_bukola_example(
+        self, tmp_settings: Settings, ledger: Ledger
+    ) -> None:
+        # 5% of ₦207,367.49 = ₦10,368.37 → ₦10,300
+        settings = tmp_settings.model_copy(update={"stake_pct": 0.05})
+        g = Guardrails(settings, ledger)
+        plan = g.size_stake(207_367.49)
+        assert plan.raw_stake_ngn == 10_368.37
+        assert plan.stake_ngn == 10_300
+        assert not plan.floored
 
-    def test_share_split(self, tmp_settings: Settings, ledger: Ledger) -> None:
+    def test_exact_multiple_unchanged(
+        self, tmp_settings: Settings, ledger: Ledger
+    ) -> None:
+        settings = tmp_settings.model_copy(update={"stake_pct": 0.05})
+        g = Guardrails(settings, ledger)
+        plan = g.size_stake(200_000)  # 5% = 10_000 exactly
+        assert plan.stake_ngn == 10_000
+        assert not plan.floored
+
+    def test_below_100_after_round_down_does_not_bump(
+        self, tmp_settings: Settings, ledger: Ledger
+    ) -> None:
+        settings = tmp_settings.model_copy(update={"stake_pct": 0.05})
+        g = Guardrails(settings, ledger)
+        plan = g.size_stake(1_000)  # 5% = 50 → ₦0 after floor-to-100
+        assert plan.stake_ngn == 0
+        assert plan.floored
+        reason = g.below_min_stake_reason(plan)
+        assert reason is not None
+        assert "below minimum" in reason.lower()
+
+    def test_float_edge_exact_multiple_not_truncated(
+        self, tmp_settings: Settings, ledger: Ledger
+    ) -> None:
+        """0.05*200000 must stay ₦10,000 even if float is 9999.999…"""
+        from tt_elite_bot.guardrails import floor_percent_stake_to_100
+
+        # Simulate under-represented float near an exact ₦100 boundary.
+        assert floor_percent_stake_to_100(9999.999999999998) == 10_000
+        assert floor_percent_stake_to_100(0.05 * 200_000) == 10_000
+        settings = tmp_settings.model_copy(update={"stake_pct": 0.05})
+        g = Guardrails(settings, ledger)
+        plan = g.size_stake(200_000)
+        assert plan.stake_ngn == 10_000
+
+    def test_share_split_rounds_down(
+        self, tmp_settings: Settings, ledger: Ledger
+    ) -> None:
         g = Guardrails(tmp_settings, ledger)
-        plan = g.size_stake(100_000, share=0.5)
-        assert plan.stake_ngn == 1_250
+        plan = g.size_stake(100_000, share=0.5)  # 2.5% * 0.5 = 1250 → 1200
+        assert plan.stake_ngn == 1_200
+
+    def test_preflight_skips_when_rounded_stake_below_100(
+        self, tmp_settings: Settings, ledger: Ledger
+    ) -> None:
+        from tt_elite_bot.config import ExecutionMode
+        from tt_elite_bot.strategy import AccaTicket, CleanLeg
+        from tests.conftest import make_match
+
+        settings = tmp_settings.model_copy(
+            update={"stake_pct": 0.05, "mode": ExecutionMode.LIVE}
+        )
+        g = Guardrails(settings, ledger)
+        leg = CleanLeg(
+            match=make_match("A", "B", "A", 1.80, mid="m1", start="18:00"),
+            reason="ok",
+        )
+        ticket = AccaTicket(
+            legs=[leg], total_odds=1.80, stake_share=1.0, label="tiny"
+        )
+        pre = g.preflight(
+            balance_ngn=1_000,
+            ticket=ticket,
+            confirm_live=True,
+            ticket_id="t-tiny",
+            require_live=False,
+            acquire_lock=False,
+        )
+        assert pre.allowed is False
+        assert any("below minimum" in r.lower() for r in pre.reasons)
 
 
 class TestKillSwitch:

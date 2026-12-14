@@ -960,6 +960,29 @@ class DashboardService:
                 "combo_signature": sig,
             }
 
+        below_min = guards.below_min_stake_reason(plan)
+        if below_min:
+            place_message = below_min
+            reason_code = REASON_PREFLIGHT
+            self.ledger.log_activity(
+                f"Skipped {ticket.label}: {place_message}",
+                level="warning",
+                category="place",
+            )
+            return (
+                self._serialize_ticket(
+                    ticket,
+                    acca_id=acca_id,
+                    stake_ngn=plan.stake_ngn,
+                    booking_code=None,
+                    placed=False,
+                    ticket_id=None,
+                    place_mode=place_mode,
+                    place_message=place_message,
+                ),
+                _meta(),
+            )
+
         if live_auto:
             ticket_id = str(uuid.uuid4())
             pre = guards.preflight(
