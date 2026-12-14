@@ -202,8 +202,10 @@ class Guardrails:
 
     def release_ticket_lock(self, ticket_id: Optional[str]) -> int:
         """
-        Release duplicate locks for a ticket that was never Place-clicked.
+        Release every duplicate_locks row for ``ticket_id``.
 
+        Call on every non-placed outcome (abort, drift, confirm failure,
+        exception). Keep locks only when the bet is confirmed placed.
         Safe no-op when ``ticket_id`` is empty or no rows exist.
         """
         if not ticket_id:

@@ -931,7 +931,8 @@ class DashboardService:
         Live Auto-Place: preflight (no lock) → acquire lock → add legs →
         set stake → Place Bet → Confirm → read booking/share code from the
         success modal → persist LIVE ticket. Book Bet is never used live.
-        Locks are released on every non-placed outcome unless Place was clicked.
+        Duplicate locks are released on every non-placed outcome (abort,
+        drift, failure, exception) and kept only when the bet is placed.
 
         Returns ``(AccaOut, place_meta)`` where place_meta has reason_code,
         place_clicked, conflict_match_keys, combo_signature.
@@ -1102,10 +1103,7 @@ class DashboardService:
                 self.ledger.log_activity(
                     place_message, level="warning", category="place"
                 )
-                # Release lock only when Place was never clicked.
-                if lock_acquired and not place_clicked:
-                    guards.release_ticket_lock(ticket_id)
-                    lock_acquired = False
+                # Lock release is handled in finally (even if Place was clicked).
                 self._best_effort_clear_slip(driver, context="place abort")
                 return (
                     self._serialize_ticket(
@@ -1185,9 +1183,6 @@ class DashboardService:
             )
             if exc.match_key:
                 conflict_keys = [exc.match_key]
-            if lock_acquired and not place_clicked:
-                guards.release_ticket_lock(ticket_id)
-                lock_acquired = False
             self._best_effort_clear_slip(driver, context="leg locked")
             self.ledger.log_activity(
                 f"LEG_LOCKED for {ticket.label}: {exc}",
@@ -1216,9 +1211,6 @@ class DashboardService:
             )
             place_message = str(exc)
             reason_code = classify_place_failure(place_message)
-            if lock_acquired and not place_clicked:
-                guards.release_ticket_lock(ticket_id)
-                lock_acquired = False
             self._best_effort_clear_slip(driver, context="qualify exception")
             self.ledger.log_activity(
                 (
@@ -1235,12 +1227,23 @@ class DashboardService:
                     stake_ngn=plan.stake_ngn,
                     booking_code=code,
                     placed=False,
-                    ticket_id=ticket_id if live_auto and place_clicked else None,
+                    ticket_id=None,
                     place_mode=place_mode,
                     place_message=place_message,
                 ),
                 _meta(),
             )
+        finally:
+            # Keep locks only when the bet was confirmed placed.
+            if lock_acquired and not placed and ticket_id:
+                try:
+                    guards.release_ticket_lock(ticket_id)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to release duplicate lock for %s: %s",
+                        ticket_id,
+                        exc,
+                    )
 
     def _live_rebuild_place_loop(
         self,
@@ -2088,7 +2091,7 @@ class DashboardService:
             )
 
         lock_acquired = False
-        place_clicked = False
+        placed_ok = False
         try:
             with self._driver_factory(settings, headed=True) as driver:
                 # LIVE test single: no Book Bet — Place → Confirm → success modal.
@@ -2123,15 +2126,11 @@ class DashboardService:
                     navigate=True,
                     min_total_odds=min_total,
                 )
-                place_clicked = bool(getattr(place, "place_clicked", False))
-                if place.aborted:
+                if place.aborted or not place.placed:
                     drift_reasons = list(getattr(place, "drift_reasons", None) or [])
                     msg = f"Test Single aborted: {place.reason}"
                     if drift_reasons:
                         msg += f" ({'; '.join(drift_reasons)})"
-                    if lock_acquired and not place_clicked:
-                        guards.release_ticket_lock(ticket_id)
-                        lock_acquired = False
                     self._best_effort_clear_slip(
                         driver, context="test single abort"
                     )
@@ -2172,6 +2171,7 @@ class DashboardService:
                     booking_odds=booking_odds,
                     mode=TEST_SINGLE_KIND,
                 )
+                placed_ok = True
                 TelegramNotifier(settings).alert_booking(
                     booking_code=code_display,
                     stake_ngn=stake,
@@ -2202,8 +2202,6 @@ class DashboardService:
                     odds=float(leg.odds),
                 )
         except SessionWallError as exc:
-            if lock_acquired and not place_clicked:
-                guards.release_ticket_lock(ticket_id)
             return TestSingleResponse(
                 ok=False,
                 message=f"Session wall: {exc}",
@@ -2214,8 +2212,6 @@ class DashboardService:
             )
         except Exception as exc:
             logger.exception("Test Single place failed")
-            if lock_acquired and not place_clicked:
-                guards.release_ticket_lock(ticket_id)
             return TestSingleResponse(
                 ok=False,
                 message=humanize_playwright_error(exc),
@@ -2225,6 +2221,15 @@ class DashboardService:
                 odds=float(leg.odds),
             )
         finally:
+            if lock_acquired and not placed_ok:
+                try:
+                    guards.release_ticket_lock(ticket_id)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to release duplicate lock for %s: %s",
+                        ticket_id,
+                        exc,
+                    )
             self._browser_lock.release()
 
     def place_bet(self, acca_id: str, req: PlaceBetRequest) -> PlaceBetResponse:
@@ -2300,7 +2305,7 @@ class DashboardService:
 
         stake = pre.stake.stake_ngn
         lock_acquired = False
-        place_clicked = False
+        placed_ok = False
 
         if not self._browser_lock.acquire(blocking=False):
             return PlaceBetResponse(
@@ -2383,15 +2388,11 @@ class DashboardService:
                     expected_total_odds=ticket.total_odds,
                     navigate=True,
                 )
-                place_clicked = bool(getattr(place, "place_clicked", False))
-                if place.aborted:
+                if place.aborted or not place.placed:
                     drift_reasons = list(getattr(place, "drift_reasons", None) or [])
                     msg = f"Live place aborted: {place.reason}"
                     if drift_reasons:
                         msg += f" ({'; '.join(drift_reasons)})"
-                    if lock_acquired and not place_clicked:
-                        guards.release_ticket_lock(ticket_id)
-                        lock_acquired = False
                     self._best_effort_clear_slip(driver, context="manual place abort")
                     self.ledger.log_activity(msg, level="warning", category="place")
                     self._alert_placement(
@@ -2422,6 +2423,7 @@ class DashboardService:
                     booking_odds=booking_odds,
                     mode="live",
                 )
+                placed_ok = True
                 self.ledger.increment_daily_bet(stake)
                 TelegramNotifier(settings).alert_booking(
                     booking_code=code_display,
@@ -2443,21 +2445,26 @@ class DashboardService:
                     ticket_id=ticket_id,
                 )
         except SessionWallError as exc:
-            if lock_acquired and not place_clicked:
-                guards.release_ticket_lock(ticket_id)
             return PlaceBetResponse(
                 ok=False, dry_run=dry_run, message=f"Session wall: {exc}"
             )
         except Exception as exc:
             logger.exception("Place bet failed")
-            if lock_acquired and not place_clicked:
-                guards.release_ticket_lock(ticket_id)
             return PlaceBetResponse(
                 ok=False,
                 dry_run=dry_run,
                 message=humanize_playwright_error(exc),
             )
         finally:
+            if lock_acquired and not placed_ok:
+                try:
+                    guards.release_ticket_lock(ticket_id)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to release duplicate lock for %s: %s",
+                        ticket_id,
+                        exc,
+                    )
             self._browser_lock.release()
 
     # ------------------------------------------------------------------ misc actions

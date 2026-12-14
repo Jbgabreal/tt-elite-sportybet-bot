@@ -371,3 +371,72 @@ def test_check_odds_drift_min_total_override(tmp_settings, ledger) -> None:
         min_total_odds=1.0,
     )
     assert ok.ok is True
+
+
+def test_test_single_abort_releases_duplicate_lock(test_single_env) -> None:
+    """Pre-confirm abort (place_clicked) must not block the next Test Single."""
+    from tt_elite_bot.sportybet_driver import PlaceResult
+
+    client, service, settings, state = test_single_env
+    _enable_live(client)
+    leg = _inject_clean_leg(service)
+
+    class _AbortDriver(FakeDriver):
+        def place_bet(self, legs, stake_ngn, **kwargs):
+            return PlaceResult(
+                placed=False,
+                aborted=True,
+                reason="odds-drift abort (pre-confirm)",
+                reason_code="ODDS_DRIFT",
+                place_clicked=True,
+                drift_reasons=["Unexpected legs on slip"],
+            )
+
+    state["driver"] = _AbortDriver(service.effective_settings())
+    res = client.post("/api/test-single", json={"stake_ngn": 600})
+    body = res.json()
+    assert body["ok"] is False
+    assert "aborted" in body["message"].lower()
+
+    # Same selection must be lockable again.
+    guards = Guardrails(service.effective_settings(), service.ledger)
+    ticket = AccaTicket(
+        legs=[leg], total_odds=float(leg.odds), stake_share=1.0, label="retry"
+    )
+    assert guards.check_and_lock_ticket(ticket, ticket_id="retry-ts").allowed
+
+
+def test_test_single_success_keeps_duplicate_lock(test_single_env) -> None:
+    client, service, _, state = test_single_env
+    _enable_live(client)
+    leg = _inject_clean_leg(service)
+    state["driver"] = FakeDriver(service.effective_settings(), book_code="KEEP01")
+    res = client.post("/api/test-single", json={"stake_ngn": 600})
+    assert res.json()["ok"] is True
+
+    guards = Guardrails(service.effective_settings(), service.ledger)
+    ticket = AccaTicket(
+        legs=[leg], total_odds=float(leg.odds), stake_share=1.0, label="dup"
+    )
+    denied = guards.check_and_lock_ticket(ticket, ticket_id="dup-ts")
+    assert denied.allowed is False
+
+
+def test_test_single_exception_releases_duplicate_lock(test_single_env) -> None:
+    client, service, _, state = test_single_env
+    _enable_live(client)
+    leg = _inject_clean_leg(service)
+
+    class _BoomDriver(FakeDriver):
+        def place_bet(self, legs, stake_ngn, **kwargs):
+            raise RuntimeError("confirm overlay crashed")
+
+    state["driver"] = _BoomDriver(service.effective_settings())
+    res = client.post("/api/test-single", json={"stake_ngn": 600})
+    assert res.json()["ok"] is False
+
+    guards = Guardrails(service.effective_settings(), service.ledger)
+    ticket = AccaTicket(
+        legs=[leg], total_odds=float(leg.odds), stake_share=1.0, label="retry"
+    )
+    assert guards.check_and_lock_ticket(ticket, ticket_id="retry-ex").allowed
