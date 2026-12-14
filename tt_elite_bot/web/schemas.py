@@ -82,6 +82,7 @@ class DashboardSettingsOut(BaseModel):
     auto_scan_interval_minutes: int = 30
     execution_mode: str = "dry_run"  # dry_run | live
     live_confirmed: bool = False
+    telegram_clean_leg_alerts: bool = True
     strategy: StrategySettingsOut = Field(default_factory=StrategySettingsOut)
 
 
@@ -92,6 +93,7 @@ class DashboardSettingsUpdate(BaseModel):
     # Required when switching to live: must equal LIVE_CONFIRM_PHRASE
     live_confirm_phrase: Optional[str] = None
     live_confirm_checkbox: Optional[bool] = None
+    telegram_clean_leg_alerts: Optional[bool] = None
     strategy: Optional[StrategySettingsOut] = None
     # Manual override for consecutive-loss streak (Settings sync).
     loss_streak_override: Optional[int] = Field(default=None, ge=0, le=50)

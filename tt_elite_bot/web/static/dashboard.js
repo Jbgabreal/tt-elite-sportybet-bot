@@ -25,6 +25,7 @@
     "sync-loss-streak",
     "live-phrase",
     "live-checkbox",
+    "telegram-clean-legs",
   ];
 
   function toast(msg) {
@@ -283,6 +284,9 @@
       $("skip-open-bets").checked = settings.strategy.skip_legs_in_open_bets !== false;
     }
     $("chase-streaks").checked = !!settings.strategy.chase_same_day_streaks;
+    if ($("telegram-clean-legs")) {
+      $("telegram-clean-legs").checked = settings.telegram_clean_leg_alerts !== false;
+    }
   }
 
   function renderBlocklist(status) {
@@ -606,6 +610,9 @@
       auto_scan_enabled: $("auto-scan").checked,
       auto_scan_interval_minutes: Number($("auto-interval").value || 30),
       execution_mode: mode,
+      telegram_clean_leg_alerts: $("telegram-clean-legs")
+        ? $("telegram-clean-legs").checked
+        : true,
       sync_loss_streak: !!$("sync-loss-streak").checked,
       strategy: {
         stake_pct: Number($("stake-pct").value || 0.025),

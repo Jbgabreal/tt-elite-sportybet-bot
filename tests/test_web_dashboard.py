@@ -124,6 +124,7 @@ def test_settings_persistence_strategy_knobs(web_env) -> None:
         json={
             "auto_scan_enabled": True,
             "auto_scan_interval_minutes": 45,
+            "telegram_clean_leg_alerts": False,
             "strategy": {
                 "stake_pct": 0.12,
                 "banned_short_odds": 1.35,
@@ -153,12 +154,15 @@ def test_settings_persistence_strategy_knobs(web_env) -> None:
     data = res.json()
     assert data["auto_scan_enabled"] is True
     assert data["auto_scan_interval_minutes"] == 45
+    assert data["telegram_clean_leg_alerts"] is False
     assert data["strategy"]["stake_pct"] == 0.12
     assert data["strategy"]["h2h_min_meetings"] == 5
     assert data["strategy"]["all_time_h2h_min_meetings"] == 25
     assert data["strategy"]["min_all_time_h2h_win_rate"] == 0.53
     assert data["strategy"]["max_stale_h2h_days"] == 18
     assert service.ledger.get_dashboard_setting("auto_scan_enabled") == "1"
+    assert service.ledger.get_dashboard_setting("telegram_clean_leg_alerts") == "0"
+    assert service.effective_settings().telegram_clean_leg_alerts is False
 
 
 def test_kill_switch_blocks_placement_in_live_only(web_env) -> None:

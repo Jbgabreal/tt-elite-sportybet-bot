@@ -14,9 +14,9 @@ Tournament URL (default):
 2. Scrapes upcoming TT Elite matches, filters odds, verifies H2H/form, applies same-day session learning (SQLite).
 3. Builds one or more **independent accas** (zero shared legs) when clean legs reach **3.00+**, **preferring clean 2-folds** over stretching to a 3rd coin-flip leg just to chase **4.00–5.00+**.
 4. **Default `MODE=dry_run`:** clears slip → adds legs → **Book a Bet** → captures the free **6-char Booking Code** → clears slip → **places zero money**.
-5. Sends a Telegram alert with **Booking Code + exact NGN stake** at the top (silent on PASS by default).
+5. Sends a Telegram alert with **Booking Code + exact NGN stake** at the top (silent on PASS by default). Also alerts **new clean legs** even on PASS (deduped per session in SQLite).
 6. Live auto-place only when **`MODE=live` and `--confirm-live`** (CLI) or **explicit Live Auto-Place confirmation** in the web UI, with odds-drift abort and hard risk guardrails.
-7. Optional **local web dashboard** at `http://127.0.0.1:8000` (Python/FastAPI only — no Node build).
+7. Optional **local web dashboard** at `http://127.0.0.1:8000` (Python/FastAPI only — no Node build). While the dashboard runs, Telegram **long-poll commands** (`/scan`, `/status`, `/help`) work from your configured chat (no webhooks).
 
 ---
 
@@ -54,6 +54,8 @@ Set at least:
 ```env
 TELEGRAM_BOT_TOKEN=123456:ABC...
 TELEGRAM_CHAT_ID=your_chat_id
+TELEGRAM_CLEAN_LEG_ALERTS=true
+TELEGRAM_COMMANDS_ENABLED=true
 MODE=dry_run
 ```
 
@@ -90,6 +92,18 @@ Or:
 - Switching to **Live Auto-Place** requires typing `ENABLE LIVE AUTO-PLACE` and checking the safety box.
 - Auto-scan interval, stake %, and strategy toggles persist in local SQLite.
 - Pass `--no-browser` to skip auto-opening a tab; override bind with `--host` / `--port` if needed (keep `127.0.0.1` for local security).
+
+#### Telegram remote commands (dashboard must be running)
+
+With `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` set and `TELEGRAM_COMMANDS_ENABLED=true` (default), the dashboard long-polls Telegram `getUpdates` (offset persisted in SQLite — no webhooks).
+
+| Command | Action |
+|---------|--------|
+| `/scan` | Same as **Scan Now** (same `start_scan` path / Live Auto-Place rules). Replies `Scan started`, then a result summary. `Scan already running` if busy. Rate-limited to 1 / 60s. |
+| `/status` | Balance, mode, Auto-Scan, Live Auto-Place, open bets, last scan |
+| `/help` | List commands |
+
+Only messages from `TELEGRAM_CHAT_ID` are accepted; other chats are ignored. There are **no** Telegram commands that change settings or place/cancel bets.
 
 ### 6. Dry-run test (Booking Code mode, CLI)
 
@@ -218,7 +232,8 @@ tt_elite_bot/
   guardrails.py       Mode, stake, 5R, drift, caps
   sportybet_driver.py Playwright page object
   selectors.py        Tunable DOM selectors
-  notifier.py         Telegram Bot API
+  notifier.py         Telegram Bot API (booking + clean-leg alerts)
+  telegram_commands.py  Dashboard long-poll /scan /status /help
   web/                FastAPI local dashboard (templates + static)
 tests/                pytest suite
 start-dashboard.bat   Windows one-click dashboard
