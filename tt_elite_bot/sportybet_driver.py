@@ -262,7 +262,7 @@ class SportyBetDriver:
         headed: Optional[bool] = None,
     ) -> None:
         self.settings = settings
-        self.selectors = selectors or DEFAULT_SELECTORS
+        self.selectors = selectors or SportyBetSelectors.from_settings(settings)
         self.headed = settings.headed if headed is None else headed
         self._playwright = None
         self._context = None
@@ -416,6 +416,51 @@ class SportyBetDriver:
         self.page.screenshot(path=str(path), full_page=True)
         return path
 
+    def _artifact_stamp(self, label: str, suffix: str) -> Path:
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        safe = re.sub(r"[^a-zA-Z0-9_\-]+", "_", label)[:60]
+        self.settings.artifacts_dir.mkdir(parents=True, exist_ok=True)
+        return self.settings.artifacts_dir / f"{ts}_{safe}{suffix}"
+
+    def dump_betslip_html(self, label: str = "book_bet_missing") -> Optional[Path]:
+        """
+        Persist betslip ``outerHTML`` (DOM text only) for INFRA_BUTTON forensics.
+
+        Never touches cookies, localStorage, or credentials.
+        """
+        path = self._artifact_stamp(label, ".html")
+        html = ""
+        try:
+            panel = self.page.locator(self.selectors.betslip_panel)
+            if panel.count() > 0:
+                html = panel.first.evaluate("el => el.outerHTML") or ""
+        except Exception as exc:
+            logger.debug("Betslip outerHTML capture skipped: %s", exc)
+        if not html:
+            try:
+                # Narrow body snippet only — still no storage/cookies.
+                html = self.page.locator("body").inner_html(timeout=2000) or ""
+                html = f"<!-- fallback: body.innerHTML -->\n{html}"
+            except Exception as exc:
+                logger.warning("Failed to dump betslip/body HTML: %s", exc)
+                return None
+        try:
+            path.write_text(html, encoding="utf-8")
+            logger.info("Saved betslip HTML diagnostic: %s", path)
+            return path
+        except Exception as exc:
+            logger.warning("Could not write betslip HTML artifact: %s", exc)
+            return None
+
+    def _save_book_bet_missing_artifacts(self) -> Path:
+        """Screenshot + betslip HTML when the Book control cannot be resolved."""
+        shot = self.screenshot("book_bet_missing")
+        try:
+            self.dump_betslip_html("book_bet_missing")
+        except Exception as exc:
+            logger.debug("book_bet_missing HTML dump failed: %s", exc)
+        return shot
+
     def inspect_selectors(self) -> dict[str, Any]:
         """Probe which selectors currently match; helpful when SportyBet DOM drifts."""
         self.goto_tournament()
@@ -431,6 +476,7 @@ class SportyBetDriver:
         for name, factory in (
             ("balance_display", self.selectors.locate_balance),
             ("remove_all", self.selectors.locate_remove_all),
+            ("book_a_bet_control", self.selectors.locate_book_a_bet),
             ("booking_code_value", self.selectors.locate_booking_code),
         ):
             try:
@@ -761,13 +807,52 @@ class SportyBetDriver:
                     continue
         return False
 
+    def _dismiss_blocking_overlays(self) -> None:
+        """Dismiss cookie/promo/banner overlays that can cover betslip controls."""
+        try:
+            loc = self.selectors.locate_overlay_dismiss(self.page)
+            # Cap clicks so a sticky banner cannot loop forever.
+            for _ in range(3):
+                if loc.count() == 0:
+                    break
+                if not self._click_first_visible(loc, timeout=1200):
+                    break
+                time.sleep(0.2)
+        except Exception as exc:
+            logger.debug("Overlay dismiss skipped: %s", exc)
+
+    def _ensure_multiple_tab(self) -> None:
+        """Switch the betslip to Multiple when Singles/System would hide Book Bet."""
+        try:
+            tab = self.selectors.locate_multiple_tab(self.page)
+            if tab.count() == 0:
+                return
+            # Already selected tabs often expose aria-selected / active class.
+            first = tab.first
+            try:
+                selected = (
+                    first.get_attribute("aria-selected") == "true"
+                    or "active" in (first.get_attribute("class") or "").lower()
+                )
+            except Exception:
+                selected = False
+            if selected:
+                return
+            if self._click_first_visible(tab, timeout=2000):
+                time.sleep(0.25)
+                logger.debug("Switched betslip to Multiple tab")
+        except Exception as exc:
+            logger.debug("Multiple tab focus skipped: %s", exc)
+
     def _ensure_betslip_panel_ready(self) -> None:
         """
         Expand the betslip drawer and switch to the Betslip tab when needed.
 
         SportyBet Nigeria often collapses the slip or leaves Cashout / My Bets
-        selected, which hides Remove All / Book a Bet / Place Bet.
+        selected, which hides Remove All / Book Bet / Place Bet.
         """
+        self._dismiss_blocking_overlays()
+
         # Prefer an explicit Betslip tab (vs Cashout / My Bets).
         try:
             tab = self.selectors.locate_betslip_tab(self.page)
@@ -777,10 +862,12 @@ class SportyBetDriver:
         except Exception as exc:
             logger.debug("Betslip tab focus skipped: %s", exc)
 
-        # If Remove All / Book a Bet still hidden, try opening the drawer.
+        self._ensure_multiple_tab()
+
+        # If Remove All / Book Bet still hidden, try opening the drawer.
         try:
             remove = self.selectors.locate_remove_all(self.page)
-            book = self.page.locator(self.selectors.book_a_bet)
+            book = self.selectors.locate_book_a_bet(self.page)
             place = self.page.locator(self.selectors.place_bet)
             need_open = True
             for loc in (remove, book, place):
@@ -806,6 +893,7 @@ class SportyBetDriver:
                         if panel.count() > 0:
                             self._click_first_visible(panel, timeout=2000)
                             time.sleep(0.35)
+                self._ensure_multiple_tab()
         except Exception as exc:
             logger.debug("Betslip panel expand skipped: %s", exc)
 
@@ -1063,10 +1151,48 @@ class SportyBetDriver:
             pass
         return 0
 
-    def _locate_book_a_bet(self):
-        """Resolve Book a Bet after ensuring the betslip panel is visible."""
+    def _locate_book_a_bet(self, *, timeout_ms: float = 6_000):
+        """
+        Resolve the Book Bet / Book a Bet control after preparing the betslip.
+
+        Scrolls the slip into view and waits until a matching control is
+        visible (and ideally enabled). Never returns the Place Bet button.
+        """
+        self._dismiss_blocking_overlays()
         self._ensure_betslip_panel_ready()
-        return self.page.locator(self.selectors.book_a_bet)
+        try:
+            panel = self.page.locator(self.selectors.betslip_panel)
+            if panel.count() > 0:
+                panel.first.scroll_into_view_if_needed(timeout=2000)
+        except Exception:
+            pass
+
+        loc = self.selectors.locate_book_a_bet(self.page)
+        deadline = time.time() + max(0.5, timeout_ms / 1000.0)
+        while time.time() < deadline:
+            try:
+                if loc.count() > 0:
+                    first = loc.first
+                    if first.is_visible():
+                        try:
+                            enabled = first.is_enabled()
+                        except Exception:
+                            enabled = True
+                        if enabled:
+                            return loc
+                        # Visible but disabled — still return; caller may force-click.
+                        return loc
+            except Exception:
+                pass
+            time.sleep(0.25)
+            # Re-prepare in case a promo re-covered the slip mid-wait.
+            try:
+                self._dismiss_blocking_overlays()
+                self._ensure_multiple_tab()
+            except Exception:
+                pass
+            loc = self.selectors.locate_book_a_bet(self.page)
+        return loc
 
     def _locate_place_bet(self):
         """Resolve Place Bet / Confirm after ensuring the betslip panel is visible."""
@@ -1406,10 +1532,15 @@ class SportyBetDriver:
             self.set_stake(stake_ngn)
             time.sleep(0.3)
 
-        # Click Book a Bet (do NOT require stake input for dry-run / booking codes)
+        # Click Book Bet / Book a Bet (NEVER Place Bet; no stake required for codes)
         book_btn = self._locate_book_a_bet()
-        if book_btn.count() == 0:
-            self.screenshot("book_bet_missing")
+        visible = False
+        try:
+            visible = book_btn.count() > 0 and book_btn.first.is_visible()
+        except Exception:
+            visible = book_btn.count() > 0
+        if not visible:
+            self._save_book_bet_missing_artifacts()
             raise RuntimeError(
                 f"Book a Bet button not found; page.url={self._page_url()!r}; "
                 f"betslip_count={self._betslip_selection_count()}"
@@ -1424,7 +1555,7 @@ class SportyBetDriver:
             book_btn.first.click(timeout=5000, force=True)
         # Wait for the 6-char Booking Code to render in the modal.
         code = ""
-        deadline = time.time() + 8.0
+        deadline = time.time() + 10.0
         while time.time() < deadline:
             code = self._read_booking_code()
             if code and len(code) == 6:
@@ -1446,6 +1577,10 @@ class SportyBetDriver:
             logger.warning("Post-booking clear_betslip skipped: %s", exc)
 
         if not code or len(code) != 6:
+            try:
+                self.dump_betslip_html("booking_code_missing")
+            except Exception:
+                pass
             raise RuntimeError(f"Failed to capture 6-char booking code (got {code!r})")
 
         return BookResult(
@@ -1793,7 +1928,7 @@ class SportyBetDriver:
                     leg.player_b = best.player_b
 
     def _read_booking_code(self) -> str:
-        # Prefer dedicated node
+        # Prefer dedicated node / data hooks
         try:
             loc = self.selectors.locate_booking_code(self.page)
             if loc.count() > 0:
@@ -1803,17 +1938,28 @@ class SportyBetDriver:
                     return m.group(1)
         except Exception:
             pass
-        # Fallback: scan page text
+        # Fallback: scan page text near configurable booking-code labels
         try:
             body = self.page.locator("body").inner_text(timeout=3000)
-            # Prefer codes near 'booking'
+            labels = self.selectors.booking_code_labels or DEFAULT_SELECTORS.booking_code_labels
+            label_alt = "|".join(
+                re.escape(lbl) for lbl in labels if str(lbl).strip()
+            ) or r"Booking\s*Code|Book\s*Code|Code"
             near = re.search(
-                r"booking(?:\s*code)?[^A-Z0-9]{0,20}([A-Z0-9]{6})",
+                rf"(?:{label_alt})[^A-Z0-9]{{0,40}}([A-Z0-9]{{6}})",
                 body,
                 flags=re.I,
             )
             if near:
                 return near.group(1).upper()
+            # Legacy near-'booking' probe
+            near2 = re.search(
+                r"booking(?:\s*code)?[^A-Z0-9]{0,20}([A-Z0-9]{6})",
+                body,
+                flags=re.I,
+            )
+            if near2:
+                return near2.group(1).upper()
             m = re.search(r"\b([A-Z0-9]{6})\b", body.upper())
             if m:
                 return m.group(1)

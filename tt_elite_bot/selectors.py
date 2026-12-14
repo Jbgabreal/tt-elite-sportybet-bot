@@ -145,6 +145,53 @@ def locate_any(
     return locator
 
 
+# Default Book-control labels observed on SportyBet NG (desktop).
+DEFAULT_BOOK_BET_LABELS: tuple[str, ...] = (
+    "Book Bet",
+    "Book a Bet",
+    "Booking Code",
+    "Book",
+)
+DEFAULT_BOOKING_CODE_LABELS: tuple[str, ...] = (
+    "Booking Code",
+    "Book Code",
+    "Your Code",
+    "Code",
+)
+
+
+def labels_to_anchored_regex(labels: Sequence[str]) -> str:
+    """
+    Build an anchored alternation regex from human labels.
+
+    Each label is escaped and wrapped as ``^…$`` so ``Book`` does not match
+    ``Place Bet`` / ``Booking Code`` unless those labels are listed explicitly.
+    """
+    parts: list[str] = []
+    seen: set[str] = set()
+    for raw in labels:
+        label = " ".join(str(raw or "").split())
+        if not label:
+            continue
+        key = label.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        parts.append(re.escape(label))
+    if not parts:
+        parts = [re.escape(x) for x in DEFAULT_BOOK_BET_LABELS]
+    return r"^(?:" + "|".join(parts) + r")$"
+
+
+def book_bet_label_matches(text: str, labels: Sequence[str] | None = None) -> bool:
+    """True when ``text`` equals one of the configured Book-control labels."""
+    pattern = re.compile(
+        labels_to_anchored_regex(labels or DEFAULT_BOOK_BET_LABELS),
+        re.IGNORECASE,
+    )
+    return bool(pattern.match(" ".join(str(text or "").split())))
+
+
 @dataclass
 class SportyBetSelectors:
     """
@@ -235,6 +282,8 @@ class SportyBetSelectors:
     )
     # Expand / focus the betslip drawer and Betslip tab (vs Cashout / My Bets)
     betslip_tab_text_re: str = r"^Betslip$|^Bet Slip$|^Bet$|^Slip$"
+    # Accumulators use the Multiple tab (Singles hides shared Book / Place chrome).
+    multiple_tab_text_re: str = r"^Multiple$|^Multi$|^Accumulator$|^Acca$"
     betslip_trigger_css: tuple[str, ...] = (
         "[class*='betslip'] [class*='trigger']",
         "[class*='bet-slip'] [class*='trigger']",
@@ -244,23 +293,57 @@ class SportyBetSelectors:
         "button[class*='betslip']",
     )
 
-    # Book / place — text-only (single engine). Prefer the Book a Bet button,
-    # not the "Booking Code" label/tab.
-    book_a_bet: str = "text=/^Book a Bet$/i"
+    # Book / place — resilient label chain. Live SportyBet NG uses a small
+    # "Book Bet" text link under Place Bet (not always "Book a Bet").
+    book_bet_labels: tuple[str, ...] = DEFAULT_BOOK_BET_LABELS
+    book_a_bet_text_re: str = labels_to_anchored_regex(DEFAULT_BOOK_BET_LABELS)
+    # Kept for inspect / legacy page.locator callers; prefer locate_book_a_bet().
+    book_a_bet: str = (
+        "text=/" + labels_to_anchored_regex(DEFAULT_BOOK_BET_LABELS) + "/i"
+    )
+    book_a_bet_css: tuple[str, ...] = (
+        "[data-op='bookBet']",
+        "[data-op='book-bet']",
+        "[data-op='bookABet']",
+        "a[class*='book-bet']",
+        "button[class*='book-bet']",
+        "a[class*='bookBet']",
+        "button[class*='bookBet']",
+        "[class*='book-a-bet']",
+        "[class*='booking-code-btn']",
+        "[class*='btn-book']",
+    )
+    booking_code_labels: tuple[str, ...] = DEFAULT_BOOKING_CODE_LABELS
     booking_code_css: tuple[str, ...] = (
         "[class*='booking'] [class*='code']",
         "[class*='booking-code']",
         "[class*='bookingCode']",
+        "[data-op='bookingCode']",
+        "[class*='share-code']",
     )
     booking_code_text_re: str = r"^[A-Z0-9]{6}$"
     # Close the booking-code modal after capturing the code (text OR CSS).
-    booking_modal_close_text_re: str = r"^Close$|^OK$|^Done$"
+    booking_modal_close_text_re: str = r"^Close$|^OK$|^Done$|^Got it$"
     booking_modal_close_css: tuple[str, ...] = (
         "[class*='booking'] [class*='close']",
         "[class*='booking-modal'] [class*='close']",
         "[class*='modal'][class*='booking'] button",
         ".booking-modal .modal-close",
         "[class*='modal'] button[aria-label*='close' i]",
+    )
+    # Cookie / promo overlays that can cover the betslip Book control.
+    overlay_dismiss_text_re: str = (
+        r"^Accept( All)?$|^Agree$|^I Agree$|^Got it$|^OK$|"
+        r"^Close$|^No[, ]?thanks$|^Not now$|^Dismiss$|^Continue$"
+    )
+    overlay_dismiss_css: tuple[str, ...] = (
+        "[class*='cookie'] button",
+        "[id*='cookie'] button",
+        "[class*='consent'] button",
+        "[class*='promo'] [class*='close']",
+        "[class*='banner'] [class*='close']",
+        "[aria-label*='close' i][class*='cookie']",
+        "[aria-label*='dismiss' i]",
     )
     place_bet: str = "text=/^Place Bet$|^Confirm Bet$/i"
     confirm_bet: str = "text=/^Confirm( Bet)?$/i"
@@ -302,8 +385,18 @@ class SportyBetSelectors:
     def locate_betslip_tab(self, page: Any):
         return locate_any(page, text_re=self.betslip_tab_text_re)
 
+    def locate_multiple_tab(self, page: Any):
+        return locate_any(page, text_re=self.multiple_tab_text_re)
+
     def locate_betslip_trigger(self, page: Any):
         return locate_any(page, css=self.betslip_trigger_css)
+
+    def locate_overlay_dismiss(self, page: Any):
+        return locate_any(
+            page,
+            css=self.overlay_dismiss_css,
+            text_re=self.overlay_dismiss_text_re,
+        )
 
     def locate_booking_code(self, page: Any):
         return locate_any(
@@ -319,6 +412,88 @@ class SportyBetSelectors:
 
     def locate_betslip_count(self, page: Any):
         return locate_any(page, css=self.betslip_count_css)
+
+    def book_bet_pattern(self) -> re.Pattern[str]:
+        """Compiled case-insensitive label matcher for the Book control."""
+        return re.compile(self.book_a_bet_text_re, re.IGNORECASE)
+
+    def _book_control_chain(self, scope: Any, pattern: re.Pattern[str]):
+        """Compose role + text + CSS locators for one scope (page or betslip)."""
+        locator = None
+        try:
+            link = scope.get_by_role("link", name=pattern)
+            locator = link if locator is None else locator.or_(link)
+        except Exception:
+            pass
+        try:
+            btn = scope.get_by_role("button", name=pattern)
+            locator = btn if locator is None else locator.or_(btn)
+        except Exception:
+            pass
+        try:
+            txt = scope.get_by_text(pattern)
+            locator = txt if locator is None else locator.or_(txt)
+        except Exception:
+            pass
+        for sel in self.book_a_bet_css:
+            if not sel:
+                continue
+            try:
+                assert_selector_engines_ok(sel)
+                css_loc = scope.locator(sel)
+                locator = css_loc if locator is None else locator.or_(css_loc)
+            except Exception:
+                continue
+        return locator
+
+    def locate_book_a_bet(self, page: Any, *, within_betslip: bool = True):
+        """
+        Resilient Book-control locator: betslip-scoped role/text/CSS chain.
+
+        Prefer link/button roles (live NG renders a "Book Bet" text link), then
+        text regex, then known CSS/data hooks. Never matches Place Bet.
+        """
+        pattern = self.book_bet_pattern()
+        if within_betslip:
+            try:
+                panel = page.locator(self.betslip_panel)
+                if panel.count() > 0:
+                    scoped = self._book_control_chain(panel.first, pattern)
+                    if scoped is not None:
+                        try:
+                            if scoped.count() > 0:
+                                return scoped
+                        except Exception:
+                            return scoped
+            except Exception:
+                pass
+
+        page_loc = self._book_control_chain(page, pattern)
+        if page_loc is not None:
+            return page_loc
+        # Absolute fallback: page text regex via legacy single-engine string.
+        return page.locator(self.book_a_bet)
+
+    @classmethod
+    def from_settings(cls, settings: Any) -> "SportyBetSelectors":
+        """Apply configurable Book / booking-code label patterns from Settings."""
+        book_fn = getattr(settings, "book_bet_labels_list", None)
+        code_fn = getattr(settings, "booking_code_labels_list", None)
+        book_labels = tuple(book_fn()) if callable(book_fn) else DEFAULT_BOOK_BET_LABELS
+        code_labels = (
+            tuple(code_fn()) if callable(code_fn) else DEFAULT_BOOKING_CODE_LABELS
+        )
+        if not book_labels:
+            book_labels = DEFAULT_BOOK_BET_LABELS
+        if not code_labels:
+            code_labels = DEFAULT_BOOKING_CODE_LABELS
+        text_re = labels_to_anchored_regex(book_labels)
+        return cls(
+            book_bet_labels=book_labels,
+            booking_code_labels=code_labels,
+            book_a_bet_text_re=text_re,
+            book_a_bet=f"text=/{text_re}/i",
+        )
 
     def as_dict(self) -> dict[str, str]:
         """Flat map for --inspect-selectors (each value is a single-engine string)."""
@@ -345,12 +520,16 @@ class SportyBetSelectors:
             "remove_confirm_text": f"text=/{self.remove_confirm_text_re}/i",
             "betslip_leg_remove_css": ", ".join(self.betslip_leg_remove_css),
             "betslip_tab_text": f"text=/{self.betslip_tab_text_re}/i",
+            "multiple_tab_text": f"text=/{self.multiple_tab_text_re}/i",
             "betslip_trigger_css": ", ".join(self.betslip_trigger_css),
             "book_a_bet": self.book_a_bet,
+            "book_a_bet_css": ", ".join(self.book_a_bet_css),
             "booking_code_css": ", ".join(self.booking_code_css),
             "booking_code_text": f"text=/{self.booking_code_text_re}/",
             "booking_modal_close_css": ", ".join(self.booking_modal_close_css),
             "booking_modal_close_text": f"text=/{self.booking_modal_close_text_re}/i",
+            "overlay_dismiss_css": ", ".join(self.overlay_dismiss_css),
+            "overlay_dismiss_text": f"text=/{self.overlay_dismiss_text_re}/i",
             "betslip_count_css": ", ".join(self.betslip_count_css),
             "place_bet": self.place_bet,
             "confirm_bet": self.confirm_bet,

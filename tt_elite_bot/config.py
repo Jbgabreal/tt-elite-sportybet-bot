@@ -142,6 +142,15 @@ class Settings(BaseSettings):
         "not available,cannot be combined,conflict"
     )
 
+    # Book / booking-code control labels (SportyBet NG has used both
+    # "Book a Bet" and "Book Bet"). Comma-separated; matched case-insensitively
+    # as whole labels inside the betslip (never Place Bet).
+    book_bet_label_patterns: str = "Book Bet,Book a Bet,Booking Code,Book"
+    # Labels near the 6-char code in the booking modal (for text extraction).
+    booking_code_label_patterns: str = (
+        "Booking Code,Book Code,Your Code,Code"
+    )
+
     # Local dashboard defaults (also persisted via SQLite dashboard_settings).
     web_host: str = "127.0.0.1"
     web_port: int = 8000
@@ -151,6 +160,18 @@ class Settings(BaseSettings):
         raw = (self.place_decline_patterns or "").strip()
         if not raw:
             return []
+        return [p.strip() for p in raw.split(",") if p.strip()]
+
+    def book_bet_labels_list(self) -> list[str]:
+        raw = (self.book_bet_label_patterns or "").strip()
+        if not raw:
+            return ["Book Bet", "Book a Bet", "Booking Code", "Book"]
+        return [p.strip() for p in raw.split(",") if p.strip()]
+
+    def booking_code_labels_list(self) -> list[str]:
+        raw = (self.booking_code_label_patterns or "").strip()
+        if not raw:
+            return ["Booking Code", "Book Code", "Your Code", "Code"]
         return [p.strip() for p in raw.split(",") if p.strip()]
 
     @field_validator("mode", mode="before")
