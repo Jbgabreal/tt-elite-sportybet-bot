@@ -1,0 +1,76 @@
+<!doctype html>
+<html>
+<head><title>SportyBet NG — m-stake / j_stake Vue input</title></head>
+<body>
+  <!--
+    Captured from live SportyBet NG betslip (clear_betslip_failed.html):
+    Total Stake NGN with #j_stake_0 input.m-input type="input" placeholder min. 10.
+  -->
+  <header class="site-header">
+    <div class="wallet-balance" data-op="balance">NGN 12,450.00</div>
+    <button type="button" class="my-account">My Account</button>
+  </header>
+
+  <div id="betslip" class="m-betslip betslip">
+    <div class="betslip-header">
+      <button type="button" class="betslip-tab active">Betslip</button>
+      <span class="bs-count" data-op="betslipCount">1</span>
+      <button type="button" class="cashout-tab">Cashout</button>
+    </div>
+
+    <div class="m-betslip-selection selection bs-item" data-op="selection">
+      <div class="side-label">Away</div>
+      <div class="matchup">Fira, Damian v Baron, Mariusz</div>
+      <div class="market-label">Winner</div>
+      <div class="odds">1.74</div>
+    </div>
+
+    <div class="m-stake">
+      <div class="m-line-wrapper">
+        <div class="m-label">Total Stake</div>
+        <div class="m-value">
+          <span class="m-currency">NGN</span>
+          <div class="m-input-wrapper" tabindex="6" type="input" id="j_stake_0" data-index="0">
+            <span class="m-input-com">
+              <input type="input" inputmode="" name="" class="m-input fs-exclude"
+                     placeholder="min. 10" value="100" id="stake-field" />
+            </span>
+          </div>
+        </div>
+      </div>
+      <p class="m-error-tips" id="stake-error" style="display: none;"></p>
+    </div>
+
+    <div class="m-potential">
+      <div class="m-label">Potential Win</div>
+      <div class="m-value" id="potential-win">NGN 174.00</div>
+    </div>
+
+    <button type="button" class="place-bet" id="place-bet">Place Bet</button>
+    <a href="#book" class="book-bet-link">Book Bet</a>
+  </div>
+
+  <script>
+    const input = document.getElementById('stake-field');
+    const err = document.getElementById('stake-error');
+    const pot = document.getElementById('potential-win');
+    const odds = 1.74;
+
+    function refreshPotential() {
+      const n = parseFloat(input.value || '0') || 0;
+      pot.textContent = 'NGN ' + (n * odds).toFixed(2);
+      if (n > 0 && n < 10) {
+        err.style.display = 'block';
+        err.textContent = 'Minimum stake is 10';
+      } else {
+        err.style.display = 'none';
+        err.textContent = '';
+      }
+    }
+
+    input.addEventListener('input', refreshPotential);
+    input.addEventListener('change', refreshPotential);
+    refreshPotential();
+  </script>
+</body>
+</html>
