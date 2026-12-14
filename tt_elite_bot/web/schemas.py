@@ -150,6 +150,7 @@ class WatchOut(BaseModel):
     selection: str
     odds: float
     reason: str
+    start_time: Optional[str] = None
     h2h_win_rate: Optional[float] = None
     h2h_meetings: int = 0
     form_note: str = ""

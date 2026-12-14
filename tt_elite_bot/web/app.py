@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator, Optional
@@ -34,6 +36,29 @@ from tt_elite_bot.web.service import DashboardService
 PACKAGE_DIR = Path(__file__).resolve().parent
 TEMPLATE_DIR = PACKAGE_DIR / "templates"
 STATIC_DIR = PACKAGE_DIR / "static"
+REPO_ROOT = PACKAGE_DIR.parent.parent
+
+
+def _dashboard_asset_version() -> str:
+    """Cache-bust query for dashboard.js/css (git sha, else process start time)."""
+    try:
+        sha = (
+            subprocess.check_output(
+                ["git", "rev-parse", "--short", "HEAD"],
+                cwd=str(REPO_ROOT),
+                stderr=subprocess.DEVNULL,
+            )
+            .decode("utf-8", errors="replace")
+            .strip()
+        )
+        if sha:
+            return sha
+    except Exception:
+        pass
+    return str(int(time.time()))
+
+
+ASSET_VERSION = _dashboard_asset_version()
 
 
 def create_app(
@@ -69,7 +94,10 @@ def create_app(
         return templates.TemplateResponse(
             request=request,
             name="index.html",
-            context={"title": "TT Elite SportyBet"},
+            context={
+                "title": "TT Elite SportyBet",
+                "asset_version": ASSET_VERSION,
+            },
         )
 
     @app.get("/favicon.ico")

@@ -54,6 +54,9 @@ def test_index_serves_dashboard(web_env) -> None:
     assert "TT Elite" in res.text
     assert "Open SportyBet Login" in res.text
     assert "Scan Now" in res.text
+    # Static assets must be cache-busted so Bukola never loads a stale dashboard.js.
+    assert re.search(r'/static/dashboard\.css\?v=[^"\']+', res.text)
+    assert re.search(r'/static/dashboard\.js\?v=[^"\']+', res.text)
 
 
 def test_status_never_leaks_telegram_token(web_env) -> None:

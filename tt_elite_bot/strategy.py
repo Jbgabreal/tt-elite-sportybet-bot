@@ -967,9 +967,11 @@ def serialize_rejected_dict(
     m = rej.match
     odds_val: Any = f"{m.odds:.2f}" if odds_as_string else round(float(m.odds), 2)
     return {
+        "match_id": m.match_id,
         "match": f"{m.player_a} vs {m.player_b}",
         "selection": m.selection,
         "odds": odds_val,
+        "start_time": m.start_time,
         "reason": rej.reason,
         "clean_outside_sweet_spot": bool(rej.clean_outside_sweet_spot),
         "h2h_note": rej.h2h_note or "",
