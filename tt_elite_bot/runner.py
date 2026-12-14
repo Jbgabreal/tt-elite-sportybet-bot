@@ -13,7 +13,11 @@ from tt_elite_bot.guardrails import Guardrails
 from tt_elite_bot.h2h import H2HClient
 from tt_elite_bot.ledger import Ledger
 from tt_elite_bot.notifier import TelegramNotifier
-from tt_elite_bot.sportybet_driver import SessionWallError, SportyBetDriver
+from tt_elite_bot.sportybet_driver import (
+    SessionWallError,
+    SportyBetDriver,
+    _sanitize_booking_code,
+)
 from tt_elite_bot.strategy import AccaTicket, StrategyResult, evaluate_window
 
 logger = logging.getLogger(__name__)
@@ -310,12 +314,17 @@ class Runner:
 
         try:
             if dry_run:
+                # Dry-Run only: Book Bet → capture code — never Place Bet.
                 book = driver.generate_booking_code(ticket.legs, stake)
-                codes.append(book.booking_code)
+                code = (
+                    _sanitize_booking_code(book.booking_code) or book.booking_code
+                )
+                if code:
+                    codes.append(code)
                 booking_odds = float(book.total_odds or ticket.total_odds)
                 self.ledger.record_open_ticket(
                     ticket_id,
-                    booking_code=book.booking_code,
+                    booking_code=code,
                     total_odds=ticket.total_odds,
                     stake_ngn=stake,
                     legs=_legs_payload(list(book.legs or [])),
@@ -325,21 +334,17 @@ class Runner:
                 )
                 self.ledger.increment_daily_bet(stake)
                 self.notifier.alert_booking(
-                    booking_code=book.booking_code,
+                    booking_code=code or "unknown",
                     stake_ngn=stake,
                     ticket=ticket,
                     mode=mode_label,
                     dry_run=True,
                 )
                 messages.append(
-                    f"Booked {book.booking_code} stake=₦{stake:.2f} odds={ticket.total_odds:.2f}"
+                    f"Booked {code} stake=₦{stake:.2f} odds={ticket.total_odds:.2f}"
                 )
             else:
-                # Live: booking code first, then lock immediately before Place.
-                book = driver.generate_booking_code(ticket.legs, stake)
-                codes.append(book.booking_code)
-                booking_odds = float(book.total_odds or ticket.total_odds)
-
+                # LIVE: no Book Bet — Place → Confirm → success-modal code.
                 lock = self.guardrails.check_and_lock_ticket(
                     ticket, ticket_id=ticket_id
                 )
@@ -381,26 +386,33 @@ class Runner:
                         status="ABORT_DRIFT", messages=messages, booking_codes=codes
                     )
 
+                code = _sanitize_booking_code(
+                    getattr(place, "booking_code", None)
+                )
+                code_display = code or "unknown"
+                if code:
+                    codes.append(code)
+                booking_odds = float(ticket.total_odds)
                 self.ledger.record_open_ticket(
                     ticket_id,
-                    booking_code=book.booking_code,
+                    booking_code=code,
                     total_odds=ticket.total_odds,
                     stake_ngn=stake,
-                    legs=_legs_payload(list(book.legs or [])),
+                    legs=_legs_payload([]),
                     scan_odds=ticket.total_odds,
                     booking_odds=booking_odds,
                     mode="live",
                 )
                 self.ledger.increment_daily_bet(stake)
                 self.notifier.alert_booking(
-                    booking_code=book.booking_code,
+                    booking_code=code_display,
                     stake_ngn=stake,
                     ticket=ticket,
                     mode=mode_label,
                     dry_run=False,
                 )
                 messages.append(
-                    f"LIVE placed ticket {ticket_id} code={book.booking_code} "
+                    f"LIVE placed ticket {ticket_id} code={code_display} "
                     f"stake=₦{stake:.2f}"
                 )
         except SessionWallError as exc:

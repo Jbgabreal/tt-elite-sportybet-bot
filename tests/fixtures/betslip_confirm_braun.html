@@ -1,0 +1,116 @@
+<!doctype html>
+<html>
+<head><title>SportyBet NG — pre-confirm overlay (Braun @ 1.90)</title></head>
+<body>
+  <!--
+    Mirrors artifacts/..._odds_drift_abort_preconfirm.html:
+    one visible .m-list .m-item @ 1.90, stake 600, Confirm overlay, and a
+    HIDDEN #j_betslips_print .m-bet-item that must NOT be counted as a leg.
+  -->
+  <header class="site-header">
+    <div class="wallet-balance" data-op="balance">NGN 199,318.49</div>
+    <button type="button">My Account</button>
+  </header>
+
+  <div id="j_betslip" class="m-betslip betslip af-betslip">
+    <div class="betslip-header">
+      <button type="button" class="betslip-tab active">Betslip</button>
+      <span class="bs-count" data-op="betslipCount">1</span>
+      <button type="button" class="cashout-tab">Cashout</button>
+    </div>
+
+    <div class="m-list">
+      <div class="m-item">
+        <div class="m-item-team">Braun, Josef v Kuzmicz, Jakub</div>
+        <div class="m-item-market">Winner</div>
+        <div class="m-item-odds"><span class="m-text-main">1.90</span></div>
+        <button type="button" class="leg-close icon-close" aria-label="remove">×</button>
+      </div>
+    </div>
+
+    <div class="m-stake">
+      <div class="m-label">Total Stake</div>
+      <span class="m-currency">NGN</span>
+      <div class="m-input-wrapper" id="j_stake_0" data-index="0">
+        <span class="m-input-com">
+          <input type="input" class="m-input fs-exclude" id="stake-field"
+                 placeholder="min. 10" value="600" />
+        </span>
+      </div>
+      <p class="m-error-tips" style="display:none"></p>
+    </div>
+
+    <div class="m-potential">
+      <div class="m-label">Potential Win</div>
+      <div class="m-value" data-op="potential-win-value">1,140.00</div>
+    </div>
+
+    <button type="button" data-op="desktop-betslip-place-bet-button"
+            id="place-bet">Place Bet</button>
+    <span class="m-remove-all" style="display:none">Remove All</span>
+
+    <!-- Confirm overlay after Place Bet -->
+    <div class="m-comfirm-wrapper" id="confirm-overlay"
+         style="display:none; position:absolute; inset:0; background:#fff; z-index:20;">
+      <div class="m-label">About to pay</div>
+      <div class="m-value"><span class="m-money"> 600.00</span></div>
+      <button type="button" data-op="desktop-betslip-cancel-button">Cancel</button>
+      <button type="button" data-op="desktop-betslip-confirm-button"
+              id="confirm-btn">Confirm</button>
+    </div>
+  </div>
+
+  <!-- Hidden print clone — old selectors matched .m-bet-item and double-counted. -->
+  <div id="j_betslips_print" style="display:none">
+    <div class="m-bet-item selection">
+      <div class="m-item-team">Braun, Josef v Kuzmicz, Jakub</div>
+      <div class="m-item-odds"><span class="m-text-main">1.90</span></div>
+    </div>
+  </div>
+
+  <div id="toast" style="display:none"></div>
+
+  <!-- Post-Confirm success modal with booking/share code (live path source). -->
+  <div id="success-modal" class="booking-modal share-code-modal"
+       data-op="successModal" style="display:none">
+    <div class="m-title">Bet Successful</div>
+    <div class="booking-label">Booking Code</div>
+    <div class="booking-code" data-op="bookingCode">PL7K2Q</div>
+    <div class="share-label">Share</div>
+    <button type="button" class="modal-close" data-op="closeBookingModal"
+            aria-label="close">Close</button>
+  </div>
+
+  <script>
+    const place = document.querySelector('[data-op="desktop-betslip-place-bet-button"]');
+    const overlay = document.getElementById('confirm-overlay');
+    const confirmBtn = document.getElementById('confirm-btn');
+    const slipList = document.querySelector('#j_betslip .m-list');
+    const toast = document.getElementById('toast');
+    const bal = document.querySelector('[data-op="balance"]');
+    const successModal = document.getElementById('success-modal');
+
+    place.addEventListener('click', () => {
+      overlay.style.display = 'block';
+      document.body.dataset.placeClicked = '1';
+    });
+    confirmBtn.addEventListener('click', () => {
+      overlay.style.display = 'none';
+      slipList.innerHTML = '';
+      document.querySelector('[data-op="betslipCount"]').textContent = '0';
+      toast.style.display = 'block';
+      toast.textContent = 'Bet Successful';
+      successModal.style.display = 'block';
+      bal.textContent = 'NGN 198,718.49';
+      document.body.dataset.confirmed = '1';
+    });
+    document.querySelector('[data-op="desktop-betslip-cancel-button"]')
+      .addEventListener('click', () => { overlay.style.display = 'none'; });
+    document.querySelector('[data-op="closeBookingModal"]')
+      .addEventListener('click', () => {
+        successModal.style.display = 'none';
+        document.body.dataset.modalClosed = '1';
+      });
+  </script>
+</body>
+</html>

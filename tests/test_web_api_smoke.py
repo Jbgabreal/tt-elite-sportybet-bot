@@ -149,7 +149,13 @@ class FakeDriver:
                 reason="odds-drift abort",
                 drift_reasons=["fake drift"],
             )
-        return PlaceResult(placed=True, aborted=False, reason="submitted")
+        # Live path: booking code comes from the post-place success modal.
+        return PlaceResult(
+            placed=True,
+            aborted=False,
+            reason="submitted",
+            booking_code=self.book_code,
+        )
 
 
 @pytest.fixture

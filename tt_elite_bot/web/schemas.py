@@ -193,6 +193,7 @@ class PlaceBetResponse(BaseModel):
     booking_code: Optional[str] = None
     ticket_id: Optional[str] = None
     blocked_by_kill_switch: bool = False
+    drift_reasons: list[str] = Field(default_factory=list)
 
 
 # Manual one-leg placement to prove live click → Place Bet → confirm.
@@ -224,6 +225,7 @@ class TestSingleResponse(BaseModel):
     stake_ngn: Optional[float] = None
     match_id: Optional[str] = None
     busy: bool = False
+    drift_reasons: list[str] = Field(default_factory=list)
 
 
 class StatusOut(BaseModel):

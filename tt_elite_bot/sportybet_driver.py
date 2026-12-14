@@ -48,6 +48,54 @@ _BET_HISTORY_URL = (
     "https://www.sportybet.com/ng/my_accounts/bet_history/sport_bets"
 )
 
+# 6-char alnum tokens that must never be treated as a Booking Code.
+_INVALID_BOOKING_CODES = frozenset(
+    {
+        "LOGOUT",
+        "LOGIN",
+        "SIGNIN",
+        "SIGNUP",
+        "CANCEL",
+        "CONFIRM",
+        "REMOVE",
+        "DELETE",
+        "CLOSE",
+        "SUBMIT",
+        "ACCEPT",
+        "REJECT",
+        "FAILED",
+        "ERROR",
+        "SUCCESS",
+        "PENDING",
+        "OPENED",
+        "CLOSED",
+        "SPORTS",
+        "BUTTON",
+        "DIALOG",
+        "MODALS",
+    }
+)
+
+
+def _is_valid_booking_code(code: str) -> bool:
+    text = (code or "").strip().upper()
+    if not re.fullmatch(r"[A-Z0-9]{6}", text):
+        return False
+    if text in _INVALID_BOOKING_CODES:
+        return False
+    # Require at least one digit — SportyBet codes are mixed, sentinels are words.
+    if not re.search(r"\d", text):
+        return False
+    return True
+
+
+def _sanitize_booking_code(code: Optional[str]) -> Optional[str]:
+    """Return a validated booking code, or None (never a sentinel / empty)."""
+    text = (code or "").strip().upper()
+    if not text or not _is_valid_booking_code(text):
+        return None
+    return text
+
 
 @dataclass(frozen=True)
 class ParsedMatchRow:
@@ -262,6 +310,8 @@ class PlaceResult:
     reason_code: str = ""
     # match_keys implicated in a LEG_CONFLICT when identifiable.
     conflict_match_keys: list[str] | None = None
+    # Live path: booking/share code from the post-place success modal (not Book Bet).
+    booking_code: Optional[str] = None
 
 
 @dataclass
@@ -1379,9 +1429,68 @@ class SportyBetDriver:
         except Exception:
             return None
 
+    def _filter_visible_leg_rows(self, loc: Any) -> list[Any]:
+        """Keep only visible rows outside the hidden print section."""
+        rows: list[Any] = []
+        try:
+            n = loc.count()
+        except Exception:
+            return rows
+        for i in range(min(n, 40)):
+            row = loc.nth(i)
+            try:
+                # Exclude #j_betslips_print clones (display:none but still in DOM).
+                in_print = row.evaluate(
+                    """el => {
+                        const print = el.closest(
+                          '#j_betslips_print, [id*="betslips_print"]'
+                        );
+                        if (print) return true;
+                        const style = window.getComputedStyle(el);
+                        if (style && (style.display === 'none'
+                            || style.visibility === 'hidden')) return true;
+                        let p = el.parentElement;
+                        while (p) {
+                          const id = (p.id || '').toLowerCase();
+                          if (id.includes('betslips_print')) return true;
+                          const ps = window.getComputedStyle(p);
+                          if (ps && ps.display === 'none') return true;
+                          p = p.parentElement;
+                        }
+                        return false;
+                    }"""
+                )
+                if in_print:
+                    continue
+                if not row.is_visible():
+                    continue
+            except Exception:
+                # If evaluate fails, still require is_visible.
+                try:
+                    if not row.is_visible():
+                        continue
+                except Exception:
+                    continue
+            rows.append(row)
+        return rows
+
     def _locate_betslip_leg_rows(self, panel: Any | None = None) -> Any:
-        """Selection rows scoped to the betslip panel when possible."""
+        """
+        Selection rows scoped to the live betslip panel.
+
+        Prefer ``#j_betslip .m-list .m-item`` and never count hidden
+        ``#j_betslips_print .m-bet-item`` clones (they double-count legs and
+        trip pre-confirm odds-drift).
+        """
         root = panel if panel is not None else self._betslip_panel()
+        # Prefer SportyBet NG primary rows.
+        for css in self.selectors.betslip_leg_primary_css:
+            try:
+                target = root.locator(css) if root is not None else self.page.locator(css)
+                if target.count() > 0:
+                    return target
+            except Exception:
+                continue
         if root is not None:
             try:
                 relative = locate_any(
@@ -1880,9 +1989,9 @@ class SportyBetDriver:
         """Best-effort count of selections currently in the betslip."""
         try:
             legs = self._locate_betslip_leg_rows()
-            n = legs.count()
-            if n > 0:
-                return n
+            visible = self._filter_visible_leg_rows(legs)
+            if visible:
+                return len(visible)
         except Exception:
             pass
         try:
@@ -1940,12 +2049,30 @@ class SportyBetDriver:
         return loc
 
     def _locate_place_bet(self):
-        """Resolve Place Bet / Confirm after ensuring the betslip panel is visible."""
+        """Resolve Place Bet after ensuring the betslip panel is visible."""
         self._ensure_betslip_panel_ready()
+        try:
+            loc = self.selectors.locate_place_bet(self.page)
+            if loc.count() > 0:
+                return loc
+        except Exception:
+            pass
         place = self.page.locator(self.selectors.place_bet)
         if place.count() == 0:
-            place = self.page.locator(self.selectors.confirm_bet)
+            place = self.page.locator(
+                "button[data-op='desktop-betslip-place-bet-button']"
+            )
         return place
+
+    def _locate_confirm_bet(self):
+        """Resolve the Confirm button on the 'About to pay' overlay."""
+        try:
+            loc = self.selectors.locate_confirm_bet(self.page)
+            if loc.count() > 0:
+                return loc
+        except Exception:
+            pass
+        return self.page.locator(self.selectors.confirm_bet)
 
     def _row_matches_leg(self, row_text: str, leg: CleanLeg) -> bool:
         text = (row_text or "").lower()
@@ -2304,29 +2431,65 @@ class SportyBetDriver:
         raise RuntimeError(detail)
 
     def read_betslip(self) -> tuple[list[dict[str, Any]], float, float]:
-        """Return (legs, total_odds, stake). Best-effort DOM parse."""
+        """
+        Return (legs, total_odds, stake).
+
+        Counts only **visible** ``.m-list .m-item`` rows inside the live
+        betslip (``#j_betslip``). Hidden ``#j_betslips_print`` clones are
+        excluded — matching them previously double-counted legs and caused
+        false pre-confirm odds-drift aborts.
+        """
         legs: list[dict[str, Any]] = []
         items = self._locate_betslip_leg_rows()
-        for i in range(items.count()):
-            item = items.nth(i)
+        visible_rows = self._filter_visible_leg_rows(items)
+        for item in visible_rows:
             try:
                 text = item.inner_text(timeout=2000)
-                odds_m = re.findall(r"\d+\.\d+", text.replace(",", ""))
-                odds = float(odds_m[-1]) if odds_m else 0.0
-                # Prefer a player-like line over Home/Away/Winner labels.
+                odds = 0.0
+                # Prefer SportyBet NG odds node.
+                try:
+                    odds_node = item.locator(self.selectors.betslip_odds)
+                    if odds_node.count() > 0:
+                        odds_txt = odds_node.first.inner_text(timeout=800)
+                        odds_m = re.findall(
+                            r"\d+\.\d+", (odds_txt or "").replace(",", "")
+                        )
+                        if odds_m:
+                            odds = float(odds_m[-1])
+                except Exception:
+                    pass
+                if not odds:
+                    odds_m = re.findall(r"\d+\.\d+", (text or "").replace(",", ""))
+                    odds = float(odds_m[-1]) if odds_m else 0.0
+
                 selection = ""
-                for line in (text or "").splitlines():
-                    cleaned = line.strip()
-                    if not cleaned:
-                        continue
-                    low = cleaned.lower()
-                    if low in {"home", "away", "winner", "1", "2", "x"}:
-                        continue
-                    if _ODDS_ONLY_RE.match(cleaned.replace(",", "")):
-                        continue
-                    selection = cleaned
-                    if " v " in low or "," in cleaned:
-                        break
+                try:
+                    team = item.locator(self.selectors.betslip_leg_team)
+                    if team.count() > 0:
+                        selection = (team.first.inner_text(timeout=800) or "").strip()
+                except Exception:
+                    selection = ""
+                if not selection:
+                    for line in (text or "").splitlines():
+                        cleaned = line.strip()
+                        if not cleaned:
+                            continue
+                        low = cleaned.lower()
+                        if low in {
+                            "home",
+                            "away",
+                            "winner",
+                            "1",
+                            "2",
+                            "x",
+                            "about to pay",
+                        }:
+                            continue
+                        if _ODDS_ONLY_RE.match(cleaned.replace(",", "")):
+                            continue
+                        selection = cleaned
+                        if " v " in low or "," in cleaned:
+                            break
                 if not selection and text:
                     selection = text.splitlines()[0].strip()
                 legs.append(
@@ -2343,7 +2506,7 @@ class SportyBetDriver:
         total_odds = 1.0
         for leg in legs:
             total_odds *= float(leg["odds"]) or 1.0
-        # Try dedicated total odds node
+        # Try dedicated total odds / potential-win-derived product fallback.
         try:
             tloc = self.page.locator(self.selectors.betslip_total_odds)
             if tloc.count() > 0:
@@ -2362,6 +2525,17 @@ class SportyBetDriver:
                 stake = float(re.sub(r"[^\d.]", "", val) or 0)
         except Exception:
             pass
+        # Confirm overlay "About to pay NGN 600.00" as stake fallback.
+        if stake <= 0:
+            try:
+                money = self.page.locator(self.selectors.confirm_money)
+                if money.count() > 0 and money.first.is_visible():
+                    raw = money.first.inner_text(timeout=800) or ""
+                    nums = re.findall(r"\d+(?:\.\d+)?", raw.replace(",", ""))
+                    if nums:
+                        stake = float(nums[-1])
+            except Exception:
+                pass
 
         return legs, round(total_odds, 4), stake
 
@@ -2613,7 +2787,7 @@ class SportyBetDriver:
         deadline = time.time() + 10.0
         while time.time() < deadline:
             code = self._read_booking_code()
-            if code and len(code) == 6:
+            if _is_valid_booking_code(code):
                 break
             time.sleep(0.35)
 
@@ -2636,12 +2810,15 @@ class SportyBetDriver:
         except Exception as exc:
             logger.warning("Post-booking clear_betslip skipped: %s", exc)
 
-        if not code or len(code) != 6:
+        if not _is_valid_booking_code(code):
             try:
                 self.dump_betslip_html("booking_code_missing")
             except Exception:
                 pass
-            raise RuntimeError(f"Failed to capture 6-char booking code (got {code!r})")
+            raise RuntimeError(
+                f"Failed to capture valid 6-char booking code (got {code!r})"
+            )
+        code = code.strip().upper()
 
         return BookResult(
             booking_code=code,
@@ -2988,14 +3165,35 @@ class SportyBetDriver:
                     leg.player_b = best.player_b
 
     def _read_booking_code(self) -> str:
+        """
+        Extract a 6-char Booking Code from the modal.
+
+        Never returns sentinel words such as ``LOGOUT`` (also 6 letters) that
+        can appear from false session-wall screenshots / page chrome.
+        """
         # Prefer dedicated node / data hooks
         try:
             loc = self.selectors.locate_booking_code(self.page)
             if loc.count() > 0:
                 text = loc.first.inner_text(timeout=3000).strip()
-                m = re.search(r"\b([A-Z0-9]{6})\b", text.upper())
-                if m:
-                    return m.group(1)
+                for m in re.finditer(r"\b([A-Z0-9]{6})\b", text.upper()):
+                    if _is_valid_booking_code(m.group(1)):
+                        return m.group(1)
+        except Exception:
+            pass
+        # Prefer text inside a visible booking modal.
+        try:
+            modal = self.selectors.locate_booking_modal(self.page)
+            for i in range(min(modal.count(), 4)):
+                try:
+                    if not modal.nth(i).is_visible():
+                        continue
+                    text = modal.nth(i).inner_text(timeout=1500) or ""
+                except Exception:
+                    continue
+                for m in re.finditer(r"\b([A-Z0-9]{6})\b", text.upper()):
+                    if _is_valid_booking_code(m.group(1)):
+                        return m.group(1)
         except Exception:
             pass
         # Fallback: scan page text near configurable booking-code labels
@@ -3010,7 +3208,7 @@ class SportyBetDriver:
                 body,
                 flags=re.I,
             )
-            if near:
+            if near and _is_valid_booking_code(near.group(1)):
                 return near.group(1).upper()
             # Legacy near-'booking' probe
             near2 = re.search(
@@ -3018,14 +3216,197 @@ class SportyBetDriver:
                 body,
                 flags=re.I,
             )
-            if near2:
+            if near2 and _is_valid_booking_code(near2.group(1)):
                 return near2.group(1).upper()
-            m = re.search(r"\b([A-Z0-9]{6})\b", body.upper())
-            if m:
-                return m.group(1)
+            # Do NOT take the first bare 6-char token on the page — that matched
+            # LOGOUT during false session-wall screenshots.
         except Exception:
             pass
         return ""
+
+    def _stamp_slip_legs_from_expected(
+        self, legs: Sequence[CleanLeg], slip_legs: list[dict[str, Any]]
+    ) -> None:
+        """Attach expected match_id/selection onto parsed slip rows in-place."""
+        for i, leg in enumerate(legs):
+            matched = None
+            sel = (leg.selection or "").strip().lower()
+            for s in slip_legs:
+                hay = (
+                    f"{s.get('selection', '')} {s.get('raw', '')}"
+                ).lower()
+                if sel and sel in hay:
+                    matched = s
+                    break
+            if matched is None and i < len(slip_legs):
+                matched = slip_legs[i]
+            if matched is not None:
+                matched["match_id"] = leg.match_id
+                matched["selection"] = leg.selection
+                if not matched.get("odds"):
+                    matched["odds"] = leg.odds
+
+    def _peek_header_balance(self) -> Optional[float]:
+        """Read wallet balance without navigating or asserting session."""
+        try:
+            loc = self.selectors.locate_balance(self.page)
+            if loc.count() <= 0:
+                return None
+            raw = loc.first.inner_text(timeout=2000)
+            return self._parse_ngn(raw)
+        except Exception:
+            return None
+
+    def _detect_place_success(self, *, before_balance: Optional[float] = None) -> bool:
+        """True when betslip cleared, success toast/modal, or balance dropped."""
+        try:
+            toast = self.page.locator(self.selectors.success_toast)
+            if toast.count() > 0:
+                for i in range(min(toast.count(), 4)):
+                    try:
+                        if toast.nth(i).is_visible():
+                            t = (toast.nth(i).inner_text(timeout=500) or "").lower()
+                            if any(
+                                k in t
+                                for k in (
+                                    "success",
+                                    "placed",
+                                    "accepted",
+                                    "ticket",
+                                )
+                            ):
+                                return True
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        try:
+            modal = self.selectors.locate_success_modal(self.page)
+            for i in range(min(modal.count(), 4)):
+                try:
+                    if not modal.nth(i).is_visible():
+                        continue
+                    t = (modal.nth(i).inner_text(timeout=800) or "").lower()
+                    if any(
+                        k in t
+                        for k in (
+                            "bet successful",
+                            "booking code",
+                            "share",
+                            "ticket",
+                            "success",
+                        )
+                    ):
+                        return True
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        try:
+            if self._betslip_selection_count() == 0:
+                # Confirm overlay should also be gone.
+                overlay = self.selectors.locate_confirm_overlay(self.page)
+                visible_overlay = False
+                for i in range(min(overlay.count(), 3)):
+                    try:
+                        if overlay.nth(i).is_visible():
+                            visible_overlay = True
+                            break
+                    except Exception:
+                        continue
+                if not visible_overlay:
+                    return True
+        except Exception:
+            pass
+        if before_balance is not None:
+            try:
+                after = self._peek_header_balance()
+                if after is not None and after < before_balance - 0.5:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _read_post_place_booking_code(self, *, timeout_s: float = 8.0) -> Optional[str]:
+        """
+        Read booking/share code from the post-Confirm success modal.
+
+        Never returns sentinel words (LOGOUT, CANCEL, …). Returns None when
+        the code cannot be found — the bet still counts as placed.
+        """
+        deadline = time.time() + max(0.5, timeout_s)
+        while time.time() < deadline:
+            # Prefer visible success / share / booking modal text.
+            try:
+                modal = self.selectors.locate_success_modal(self.page)
+                for i in range(min(modal.count(), 6)):
+                    try:
+                        node = modal.nth(i)
+                        if not node.is_visible():
+                            continue
+                        text = node.inner_text(timeout=1200) or ""
+                    except Exception:
+                        continue
+                    for m in re.finditer(r"\b([A-Z0-9]{6})\b", text.upper()):
+                        code = _sanitize_booking_code(m.group(1))
+                        if code:
+                            return code
+            except Exception:
+                pass
+            # Dedicated booking-code nodes (same hooks as Book Bet modal).
+            code = _sanitize_booking_code(self._read_booking_code())
+            if code:
+                return code
+            # Page-level fallback: Bet Successful / Booking Code / Share nearby.
+            try:
+                body = self.page.locator("body").inner_text(timeout=2000) or ""
+                near = re.search(
+                    r"(?:Bet\s*Successful|Booking\s*Code|Share(?:\s*Code)?|"
+                    r"Ticket\s*(?:ID|No\.?)?)[^A-Z0-9]{0,48}([A-Z0-9]{6})",
+                    body,
+                    flags=re.I,
+                )
+                if near:
+                    code = _sanitize_booking_code(near.group(1))
+                    if code:
+                        return code
+            except Exception:
+                pass
+            time.sleep(0.25)
+        return None
+
+    def _close_post_place_modal(self, *, timeout_s: float = 6.0) -> bool:
+        """Dismiss the success / booking modal after capturing the code."""
+        # Reuse booking-modal close path (same Close / × controls).
+        closed = self._close_booking_modal(
+            wait_for_stake=False, timeout_s=timeout_s
+        )
+        if closed:
+            return True
+        try:
+            modal = self.selectors.locate_success_modal(self.page)
+            for i in range(min(modal.count(), 4)):
+                try:
+                    node = modal.nth(i)
+                    if not node.is_visible():
+                        continue
+                    close = self.selectors.locate_booking_modal_close(
+                        self.page, root=node
+                    )
+                    if close.count() > 0 and close.first.is_visible():
+                        close.first.click(timeout=2000)
+                        return True
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        # Escape / click outside as last resort.
+        try:
+            self.page.keyboard.press("Escape")
+            time.sleep(0.2)
+        except Exception:
+            pass
+        return False
 
     def place_bet(
         self,
@@ -3086,21 +3467,7 @@ class SportyBetDriver:
             time.sleep(0.3)
 
         slip_legs, slip_total, slip_stake = self.read_betslip()
-        # Stamp expected match_ids onto slip legs by order / selection name
-        for i, leg in enumerate(legs):
-            matched = None
-            for s in slip_legs:
-                if leg.selection.lower() in str(s.get("selection", "")).lower():
-                    matched = s
-                    break
-            if matched is None and i < len(slip_legs):
-                matched = slip_legs[i]
-            if matched is not None:
-                matched["match_id"] = leg.match_id
-                matched["selection"] = leg.selection
-                # Prefer live odds from slip; keep expected if parse failed
-                if not matched.get("odds"):
-                    matched["odds"] = leg.odds
+        self._stamp_slip_legs_from_expected(legs, slip_legs)
 
         if len(slip_legs) != len(legs):
             shot = self.save_placement_failure_artifacts("place_bet_leg_count_mismatch")
@@ -3115,6 +3482,9 @@ class SportyBetDriver:
                 screenshot_path=shot,
                 reason_code=REASON_INFRA_LEG_COUNT,
                 place_clicked=False,
+                drift_reasons=[
+                    f"slip_legs={[s.get('selection') for s in slip_legs]}"
+                ],
             )
 
         drift = drift_checker(
@@ -3126,6 +3496,20 @@ class SportyBetDriver:
             min_total_odds=min_total_odds,
         )
         if not drift.ok:
+            logger.warning(
+                "Odds-drift abort: %s | slip=%s total=%.4f stake=%.2f",
+                drift.reasons,
+                [
+                    {
+                        "sel": s.get("selection"),
+                        "odds": s.get("odds"),
+                        "id": s.get("match_id"),
+                    }
+                    for s in slip_legs
+                ],
+                float(slip_total or 0),
+                float(slip_stake or 0),
+            )
             shot = self.save_placement_failure_artifacts("odds_drift_abort")
             self.clear_betslip(require_empty=False)
             return PlaceResult(
@@ -3203,16 +3587,21 @@ class SportyBetDriver:
                 )
             time.sleep(0.8)
 
-        # Optional second confirm
+        # Optional second confirm ("About to pay NGN …")
+        balance_before = self._peek_header_balance()
         try:
-            confirm = self.page.locator(self.selectors.confirm_bet)
-            if confirm.count() > 0 and confirm.first.is_visible():
+            confirm = self._locate_confirm_bet()
+            confirm_visible = False
+            try:
+                confirm_visible = (
+                    confirm.count() > 0 and confirm.first.is_visible()
+                )
+            except Exception:
+                confirm_visible = confirm.count() > 0
+            if confirm_visible:
                 # Re-check drift right before final confirm
                 slip_legs2, slip_total2, slip_stake2 = self.read_betslip()
-                for i, leg in enumerate(legs):
-                    if i < len(slip_legs2):
-                        slip_legs2[i]["match_id"] = leg.match_id
-                        slip_legs2[i]["selection"] = leg.selection
+                self._stamp_slip_legs_from_expected(legs, slip_legs2)
                 # Accept Changes may appear again on the confirm step.
                 accepted_confirm, abort_confirm = self.try_accept_odds_changes(
                     legs, min_total_odds=min_total_odds
@@ -3222,10 +3611,7 @@ class SportyBetDriver:
                     return abort_confirm
                 if accepted_confirm:
                     slip_legs2, slip_total2, slip_stake2 = self.read_betslip()
-                    for i, leg in enumerate(legs):
-                        if i < len(slip_legs2):
-                            slip_legs2[i]["match_id"] = leg.match_id
-                            slip_legs2[i]["selection"] = leg.selection
+                    self._stamp_slip_legs_from_expected(legs, slip_legs2)
                 drift2 = drift_checker(
                     legs,
                     slip_legs=slip_legs2 or slip_legs,
@@ -3235,6 +3621,21 @@ class SportyBetDriver:
                     min_total_odds=min_total_odds,
                 )
                 if not drift2.ok:
+                    logger.warning(
+                        "Pre-confirm odds-drift abort: %s | slip=%s "
+                        "total=%.4f stake=%.2f",
+                        drift2.reasons,
+                        [
+                            {
+                                "sel": s.get("selection"),
+                                "odds": s.get("odds"),
+                                "id": s.get("match_id"),
+                            }
+                            for s in (slip_legs2 or slip_legs)
+                        ],
+                        float(slip_total2 or slip_total or 0),
+                        float(slip_stake2 or slip_stake or 0),
+                    )
                     shot = self.save_placement_failure_artifacts(
                         "odds_drift_abort_preconfirm"
                     )
@@ -3253,6 +3654,7 @@ class SportyBetDriver:
                     confirm.first.click(timeout=5000)
                 except Exception:
                     confirm.first.click(timeout=5000, force=True)
+                time.sleep(0.8)
         except Exception as exc:
             logger.debug("Second confirm skipped: %s", exc)
 
@@ -3266,7 +3668,23 @@ class SportyBetDriver:
                 logger.debug("Post-conflict clear_betslip skipped: %s", exc)
             return conflict
 
-        shot = self.screenshot("place_bet_done")
+        success = self._detect_place_success(before_balance=balance_before)
+        # Live booking/share code lives on the post-Confirm success modal —
+        # never obtained via Book Bet on the live path.
+        booking_code = self._read_post_place_booking_code(timeout_s=8.0)
+        if booking_code:
+            logger.info("Post-place booking code captured: %s", booking_code)
+        else:
+            logger.warning(
+                "Post-place booking code not found — recording as unknown"
+            )
+        try:
+            self._close_post_place_modal(timeout_s=6.0)
+        except Exception as exc:
+            logger.debug("Post-place modal close skipped: %s", exc)
+        shot = self.screenshot(
+            "place_bet_done" if success else "place_bet_submitted"
+        )
         try:
             self.clear_betslip(require_empty=False)
         except Exception as exc:
@@ -3274,10 +3692,11 @@ class SportyBetDriver:
         return PlaceResult(
             placed=True,
             aborted=False,
-            reason="submitted",
+            reason="submitted" if success else "submitted (success toast not seen)",
             screenshot_path=shot,
             reason_code=REASON_OK,
             place_clicked=place_clicked,
+            booking_code=booking_code,
         )
 
     def _read_place_feedback_text(self) -> str:

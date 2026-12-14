@@ -234,12 +234,12 @@ def test_test_single_enriches_missing_kickoff_from_candidates(test_single_env) -
         ),
         candidates=[scraped],
     )
-    state["driver"] = FakeDriver(service.effective_settings(), book_code="KICK1")
+    state["driver"] = FakeDriver(service.effective_settings(), book_code="KICK01")
     res = client.post("/api/test-single", json={"stake_ngn": 600})
     body = res.json()
     assert body["ok"] is True, body
     assert body["selection"] == "Kukawka"
-    assert body["booking_code"] == "KICK1"
+    assert body["booking_code"] == "KICK01"
 
 
 def test_test_single_lists_no_kickoff_rejection(test_single_env) -> None:
@@ -284,7 +284,7 @@ def test_test_single_uses_serialized_watch_when_raw_cleared(test_single_env) -> 
     )
     # Simulate process state where only the API scan payload remains.
     service._last_watch_items = []
-    state["driver"] = FakeDriver(service.effective_settings(), book_code="SER1")
+    state["driver"] = FakeDriver(service.effective_settings(), book_code="SER001")
     res = client.post("/api/test-single", json={"stake_ngn": 600})
     body = res.json()
     assert body["ok"] is True, body
