@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Optional, Sequence
 
@@ -10,13 +11,32 @@ from tt_elite_bot.ledger import Ledger
 from tt_elite_bot.strategy import AccaTicket, CleanLeg, live_odds_rejection_reason
 
 
+def floor_percent_stake_to_100(raw_ngn: float) -> float:
+    """
+    Round a %-of-balance stake DOWN to the nearest ₦100.
+
+    ``stake_ngn = floor(raw / 100) * 100`` where ``raw = balance * stake_pct
+    [* share]``. Quantizes to 0.01 NGN first so float dust (e.g.
+    ``0.05 * 200_000`` → ``9999.999…``) cannot chop an exact multiple by an
+    extra ₦100.
+
+    Example: 5% of ₦207,367.49 → raw 10,368.37 → ₦10,300.
+    """
+    if raw_ngn is None or raw_ngn <= 0:
+        return 0.0
+    quantized = round(float(raw_ngn), 2)
+    if quantized <= 0:
+        return 0.0
+    return float(math.floor(quantized / 100.0) * 100)
+
+
 @dataclass
 class StakePlan:
     balance_ngn: float
     raw_stake_ngn: float
     stake_ngn: float
     capped: bool
-    floored: bool
+    floored: bool  # True when rounded stake is below min_stake_ngn (do not place)
     share: float = 1.0
 
 
@@ -109,27 +129,27 @@ class Guardrails:
     def size_stake(self, balance_ngn: float, share: float = 1.0) -> StakePlan:
         """
         stake_pct of current live available NGN balance, split by share across
-        tickets, capped by MAX_STAKE_NGN and floored by MIN_STAKE_NGN.
+        tickets, capped by MAX_STAKE_NGN, then rounded DOWN to the nearest ₦100.
+
+        Never bumps a sub-₦100 result up to the minimum — callers must skip
+        placement when ``floored`` / below ``min_stake_ngn``.
         """
         if balance_ngn < 0:
             balance_ngn = 0.0
         share = max(0.0, min(1.0, share))
         raw = balance_ngn * self.settings.stake_pct * share
+        raw_q = round(raw, 2)
         capped = False
-        floored = False
-        stake = raw
+        stake = raw_q
         if stake > self.settings.max_stake_ngn:
-            stake = self.settings.max_stake_ngn
+            stake = float(self.settings.max_stake_ngn)
             capped = True
-        if stake < self.settings.min_stake_ngn:
-            # If balance cannot support min stake, still report floored value
-            # but caller should refuse if stake > balance.
-            stake = self.settings.min_stake_ngn
-            floored = True
+        stake = floor_percent_stake_to_100(stake)
+        floored = stake < float(self.settings.min_stake_ngn)
         return StakePlan(
             balance_ngn=balance_ngn,
-            raw_stake_ngn=round(raw, 2),
-            stake_ngn=round(stake, 2),
+            raw_stake_ngn=raw_q,
+            stake_ngn=float(stake),
             capped=capped,
             floored=floored,
             share=share,
@@ -137,6 +157,17 @@ class Guardrails:
 
     def stake_affordable(self, plan: StakePlan) -> bool:
         return plan.stake_ngn <= plan.balance_ngn and plan.balance_ngn > 0
+
+    def below_min_stake_reason(self, plan: StakePlan) -> Optional[str]:
+        """Human reason when %-stake rounded below ₦100 — do not place."""
+        min_stake = float(self.settings.min_stake_ngn)
+        if plan.stake_ngn >= min_stake:
+            return None
+        return (
+            f"Stake ₦{plan.stake_ngn:.0f} below minimum ₦{min_stake:.0f} "
+            f"after rounding ₦{plan.raw_stake_ngn:.2f} down to nearest ₦100 "
+            f"(balance ₦{plan.balance_ngn:,.2f} × stake_pct × share={plan.share:g})"
+        )
 
     # --- daily caps ---
 
@@ -331,6 +362,9 @@ class Guardrails:
                 return live
 
         stake = self.size_stake(balance_ngn, share=ticket.stake_share)
+        below = self.below_min_stake_reason(stake)
+        if below:
+            return GuardDecision(allowed=False, reasons=[below], stake=stake)
         if not self.stake_affordable(stake):
             return GuardDecision(
                 allowed=False,
