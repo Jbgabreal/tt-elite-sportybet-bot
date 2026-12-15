@@ -288,10 +288,14 @@ def test_scan_success_qualify(api_env, monkeypatch: pytest.MonkeyPatch) -> None:
             self.browser_fetch = None
             self.rendered_fetch = None
             self.pongdata_base = k.get("pongdata_base")
+            # Settlement may construct a second H2HClient; preserve fetch wiring
+            # flags already set by the scan's primary client.
+            prev = InstantH2H.wired or {}
             InstantH2H.wired = {
-                "pongdata_base": k.get("pongdata_base"),
-                "browser": False,
-                "rendered": False,
+                "pongdata_base": k.get("pongdata_base")
+                or prev.get("pongdata_base"),
+                "browser": bool(prev.get("browser")),
+                "rendered": bool(prev.get("rendered")),
             }
 
         def close(self) -> None:

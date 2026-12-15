@@ -343,7 +343,7 @@ def test_pipeline_finished_glanowski_single_does_not_block_schaniel(
     Open single on Glanowski's finished 11:05 Madej match must not stamp
     single:id:29239 and kill Schaniel's single on the 12:20 rematch.
     """
-    schaniel_start = "12:20"
+    schaniel_start = _future(4)
     schaniel = make_match(
         "Glanowski, Jakub",
         "Schaniel, Tomasz",

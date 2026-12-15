@@ -256,6 +256,13 @@ class Runner:
                     item.get("settled_at"),
                     item.get("earliest_kickoff"),
                 )
+            try:
+                self.ledger.reset_pre_kickoff_scan_leg_outcomes(
+                    settings=self.settings
+                )
+            except Exception:
+                pass
+            # CLI path: PongData fallback (SportyBet History needs a live browser).
             self.ledger.settle_outcomes_from_scorelines(settings=self.settings)
         except Exception as exc:
             logger.warning("scan audit persistence failed: %s", exc)

@@ -17,6 +17,10 @@ from typing import Any, Iterator, Mapping, Optional, Sequence
 # come from an earlier same-day rematch.
 _SCORELINE_KICKOFF_TOLERANCE = timedelta(minutes=5)
 _ACCA_BLOCK_POST_KICKOFF_MINUTES = 20.0
+# PongData fallback: don't expect a missing result until this long after kickoff.
+_SETTLE_EXPECT_AFTER_KICKOFF = timedelta(minutes=20)
+_PREKICKOFF_SCAN_LEG_RESET_DATE = "2026-12-15"
+_PREKICKOFF_SCAN_LEG_RESET_META = "scan_legs_prekickoff_reset_2026_12_15"
 
 
 def _utc_now() -> str:
@@ -188,6 +192,15 @@ def acca_block_expires_at(
     ).astimezone(timezone.utc).isoformat()
 
 
+def _scoreline_event_time(row: Mapping[str, Any]) -> Optional[datetime]:
+    """Best stable event time: match_time, then first_seen_at (never scrape overwrite)."""
+    for key in ("match_time", "first_seen_at"):
+        ts = _parse_iso_timestamp(str(_row_get(row, key) or ""))
+        if ts is not None:
+            return ts
+    return None
+
+
 def _pick_scoreline_for_leg(
     candidates: Sequence[Mapping[str, Any]],
     *,
@@ -197,11 +210,14 @@ def _pick_scoreline_for_leg(
     """
     Choose a scoreline for a scan/ticket leg among same-day pair matches.
 
-    Mirror rows of one match are collapsed. Candidates that settled before
-    ``not_before`` (kickoff − tolerance) or before ``created_at`` (ticket
-    placed / scan logged) are ignored — never reuse an earlier same-pair
-    rematch. Among remaining rows, prefer the closest ``settled_at`` after
-    the floor. Ambiguous ties refuse to settle.
+    Mirror rows of one match are collapsed. Candidates whose event time
+    (``match_time`` / ``first_seen_at``) is before ``not_before`` (kickoff −
+    tolerance) or before ``created_at`` are ignored — never reuse an earlier
+    same-pair rematch.
+
+    Among remaining rows, take the **first** match by real page order
+    (``match_order``) then event time — not by closeness to the kickoff floor.
+    Ambiguous ties (same order/time, different identities) refuse to settle.
     """
     unique = _dedupe_mirror_scorelines(candidates)
     if not unique:
@@ -212,33 +228,45 @@ def _pick_scoreline_for_leg(
     if created is not None:
         floor = created if floor is None else max(floor, created)
 
-    dated: list[tuple[datetime, Mapping[str, Any]]] = []
+    eligible: list[Mapping[str, Any]] = []
     for row in unique:
-        settled = _parse_iso_timestamp(str(_row_get(row, "settled_at") or ""))
-        if settled is None:
+        event_ts = _scoreline_event_time(row)
+        if event_ts is None:
+            # Legacy rows without first_seen_at: fall back to settled_at once.
+            event_ts = _parse_iso_timestamp(str(_row_get(row, "settled_at") or ""))
+        if event_ts is None:
             continue
-        if floor is not None and settled < floor:
+        if floor is not None and event_ts < floor:
             continue
-        dated.append((settled, row))
-    if not dated:
+        eligible.append(row)
+    if not eligible:
         return None
-    if len(dated) == 1:
-        return dated[0][1]
+    if len(eligible) == 1:
+        return eligible[0]
 
-    anchor = floor or created
-    if anchor is None:
-        return None
+    def _sort_key(row: Mapping[str, Any]) -> tuple[int, datetime]:
+        raw_order = _row_get(row, "match_order")
+        try:
+            order = int(raw_order) if raw_order is not None else 10**9
+        except (TypeError, ValueError):
+            order = 10**9
+        ts = _scoreline_event_time(row) or _parse_iso_timestamp(
+            str(_row_get(row, "settled_at") or "")
+        )
+        if ts is None:
+            ts = datetime.max.replace(tzinfo=timezone.utc)
+        return (order, ts)
 
-    def _distance(ts: datetime) -> float:
-        return abs((ts - anchor).total_seconds())
-
-    pool_sorted = sorted(dated, key=lambda item: _distance(item[0]))
-    best_ts, best_row = pool_sorted[0]
-    best_dist = _distance(best_ts)
-    ties = [row for ts, row in pool_sorted if _distance(ts) == best_dist]
+    ordered = sorted(eligible, key=_sort_key)
+    best = ordered[0]
+    best_key = _sort_key(best)
+    ties = [row for row in ordered if _sort_key(row) == best_key]
     if len(ties) > 1:
-        return None
-    return best_row
+        # Same order/time but different match identities → ambiguous.
+        identities = {_scoreline_match_identity(row) for row in ties}
+        if len(identities) > 1:
+            return None
+    return best
 
 
 def _outcome_from_scoreline(
@@ -551,7 +579,14 @@ class Ledger:
             self._ensure_column(conn, "scan_legs", "tournament_name", "TEXT")
             self._ensure_column(conn, "tickets", "tournament_id", "TEXT")
             self._ensure_column(conn, "tickets", "tournament_name", "TEXT")
+            # SportyBet numeric Ticket Details ID (not the booking/share code).
+            self._ensure_column(conn, "tickets", "sportybet_ticket_id", "TEXT")
+            # Stable scoreline identity: first_seen_at never overwritten on re-scrape.
+            self._ensure_column(conn, "leg_scorelines", "first_seen_at", "TEXT")
+            self._ensure_column(conn, "leg_scorelines", "match_order", "INTEGER")
+            self._ensure_column(conn, "leg_scorelines", "match_time", "TEXT")
             self._backfill_tournament_tags(conn)
+            self._backfill_scoreline_first_seen(conn)
 
     @staticmethod
     def _ensure_column(
@@ -589,6 +624,23 @@ class Ledger:
             WHERE tournament_id IS NULL OR TRIM(tournament_id) = ''
             """,
             (elite_id, elite_name),
+        )
+
+    @staticmethod
+    def _backfill_scoreline_first_seen(conn: sqlite3.Connection) -> None:
+        """Seed first_seen_at from settled_at for legacy scoreline rows."""
+        cols = {
+            str(row[1])
+            for row in conn.execute("PRAGMA table_info(leg_scorelines)").fetchall()
+        }
+        if "first_seen_at" not in cols:
+            return
+        conn.execute(
+            """
+            UPDATE leg_scorelines
+            SET first_seen_at = settled_at
+            WHERE first_seen_at IS NULL OR TRIM(first_seen_at) = ''
+            """
         )
 
     # --- meta / kill switch / consecutive losses ---
@@ -645,6 +697,7 @@ class Ledger:
         bet_type: Optional[str] = None,
         tournament_id: Optional[str] = None,
         tournament_name: Optional[str] = None,
+        sportybet_ticket_id: Optional[str] = None,
     ) -> None:
         """
         Persist a booked / paper / live ticket.
@@ -652,6 +705,7 @@ class Ledger:
         ``scan_odds`` = strategy total at scan time; ``booking_odds`` = SportyBet
         slip total at Book a Bet. Drift = booking - scan when both present.
         ``bet_type`` is ``single`` or ``acca`` (defaults from leg count).
+        ``sportybet_ticket_id`` is the numeric Ticket Details ID when known.
         """
         from tt_elite_bot.tournaments import (
             TOURNAMENT_TT_ELITE,
@@ -673,6 +727,7 @@ class Ledger:
             )
         if not tname:
             tname = tournament_name_for(tid or TOURNAMENT_TT_ELITE)
+        sb_tid = str(sportybet_ticket_id or "").strip() or None
         with self._conn() as conn:
             conn.execute(
                 """
@@ -680,8 +735,8 @@ class Ledger:
                     ticket_id, booking_code, total_odds, stake_ngn, result,
                     status, placed_at, settled_at, legs_json, session_date,
                     scan_odds, booking_odds, odds_drift, mode, outcome, bet_type,
-                    tournament_id, tournament_name
-                ) VALUES (?, ?, ?, ?, NULL, 'open', ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+                    tournament_id, tournament_name, sportybet_ticket_id
+                ) VALUES (?, ?, ?, ?, NULL, 'open', ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
                 """,
                 (
                     ticket_id,
@@ -698,8 +753,28 @@ class Ledger:
                     kind,
                     tid or TOURNAMENT_TT_ELITE,
                     tname,
+                    sb_tid,
                 ),
             )
+
+    def set_sportybet_ticket_id(
+        self, ticket_id: str, sportybet_ticket_id: str
+    ) -> bool:
+        """Persist SportyBet numeric Ticket Details ID on a local ticket."""
+        tid = (ticket_id or "").strip()
+        sb = str(sportybet_ticket_id or "").strip()
+        if not tid or not sb:
+            return False
+        with self._conn() as conn:
+            cur = conn.execute(
+                """
+                UPDATE tickets
+                SET sportybet_ticket_id = ?
+                WHERE ticket_id = ?
+                """,
+                (sb, tid),
+            )
+            return int(cur.rowcount or 0) > 0
 
     def get_ticket_mode(self, ticket_id: str) -> Optional[str]:
         """Return the ticket ``mode`` (live / dry_run / paper / test_single)."""
@@ -1240,21 +1315,30 @@ class Ledger:
         score_a: int,
         score_b: int,
         session_date: Optional[str] = None,
+        match_order: Optional[int] = None,
+        match_time: Optional[str] = None,
     ) -> None:
         session_date = session_date or _today()
         settled_at = _utc_now()
+        order_val = int(match_order) if match_order is not None else None
         with self._conn() as conn:
             conn.execute(
                 """
                 INSERT INTO leg_scorelines(
                     match_id, player_a, player_b, winner, score_a, score_b,
-                    session_date, settled_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    session_date, settled_at, first_seen_at, match_order, match_time
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(match_id, session_date) DO UPDATE SET
                     winner = excluded.winner,
                     score_a = excluded.score_a,
                     score_b = excluded.score_b,
-                    settled_at = excluded.settled_at
+                    settled_at = excluded.settled_at,
+                    match_order = COALESCE(
+                        leg_scorelines.match_order, excluded.match_order
+                    ),
+                    match_time = COALESCE(
+                        leg_scorelines.match_time, excluded.match_time
+                    )
                 """,
                 (
                     match_id,
@@ -1265,6 +1349,9 @@ class Ledger:
                     score_b,
                     session_date,
                     settled_at,
+                    settled_at,  # first_seen_at — insert only; never overwritten
+                    order_val,
+                    match_time,
                 ),
             )
         self._update_session_flags_from_scoreline(
@@ -2080,7 +2167,8 @@ class Ledger:
                 SELECT ticket_id, booking_code, total_odds, stake_ngn, result,
                        status, placed_at, settled_at, legs_json, session_date,
                        scan_odds, booking_odds, odds_drift, mode, outcome,
-                       bet_type, tournament_id, tournament_name
+                       bet_type, tournament_id, tournament_name,
+                       sportybet_ticket_id
                 FROM tickets
                 ORDER BY placed_at DESC
                 LIMIT ?
@@ -2115,6 +2203,9 @@ class Ledger:
                     )
                 if not tname:
                     tname = tournament_name_for(tid or TOURNAMENT_TT_ELITE)
+                sb_tid = None
+                if "sportybet_ticket_id" in keys:
+                    sb_tid = r["sportybet_ticket_id"]
                 out.append(
                     {
                         "ticket_id": r["ticket_id"],
@@ -2141,6 +2232,7 @@ class Ledger:
                         "outcome": r["outcome"] if "outcome" in keys else None,
                         "tournament_id": tid or TOURNAMENT_TT_ELITE,
                         "tournament_name": tname,
+                        "sportybet_ticket_id": sb_tid,
                     }
                 )
             return out
@@ -2425,22 +2517,275 @@ class Ledger:
                     )
         return reopened
 
+    def open_ticket_player_names(
+        self, *, session_date: Optional[str] = None
+    ) -> list[str]:
+        """Deduped player / selection names from every open ticket's legs."""
+        session_date = session_date or _today()
+        names: list[str] = []
+        seen: set[str] = set()
+        for ticket in self.list_tickets(limit=200):
+            if str(ticket.get("status") or "").strip().lower() != "open":
+                continue
+            if session_date and str(ticket.get("session_date") or "") not in {
+                "",
+                session_date,
+            }:
+                # list_tickets is global; keep today's open tickets primarily.
+                if str(ticket.get("session_date") or "") != session_date:
+                    continue
+            for leg in ticket.get("legs") or []:
+                if not isinstance(leg, dict):
+                    continue
+                for key in ("selection", "player_a", "player_b"):
+                    name = str(leg.get(key) or "").strip()
+                    if not name:
+                        continue
+                    nk = name.lower()
+                    if nk in seen:
+                        continue
+                    seen.add(nk)
+                    names.append(name)
+        return names
+
+    def settle_tickets_from_sportybet(
+        self,
+        history_tickets: Sequence[Any],
+        *,
+        session_date: Optional[str] = None,
+        settings: Any = None,
+    ) -> dict[str, int]:
+        """
+        Settle open tickets from SportyBet Bet History (authoritative).
+
+        Matches by exact (game_id, pick_side) set, confirmed with stake/odds
+        and placement-time tie-break. Persists ``sportybet_ticket_id`` when
+        matched. Applies per-leg Won/Lost/Void onto unsettled scan_legs when
+        shown on the detail page. Ambiguous / unmatched tickets stay open.
+        """
+        from tt_elite_bot.bet_history import HistoryTicket, match_history_ticket
+
+        session_date = session_date or _today()
+        history = [h for h in history_tickets if isinstance(h, HistoryTicket)]
+        settled_hist = [h for h in history if h.is_settled]
+        if not settled_hist:
+            return {"scan_legs": 0, "tickets": 0, "unmatched": 0, "ambiguous": 0}
+
+        updated_tickets = 0
+        updated_legs = 0
+        unmatched = 0
+        ambiguous = 0
+        open_tickets = [
+            t
+            for t in self.list_tickets(limit=200)
+            if str(t.get("status") or "").lower() == "open"
+            and (
+                not session_date
+                or str(t.get("session_date") or "") in {"", session_date}
+            )
+        ]
+        for ticket in open_tickets:
+            matched = match_history_ticket(
+                ticket, settled_hist, settings=settings
+            )
+            if matched is None:
+                unmatched += 1
+                self.log_activity(
+                    (
+                        "SportyBet History: no unique match for "
+                        f"{ticket.get('booking_code') or ticket.get('ticket_id')} "
+                        "— left open for PongData/retry"
+                    ),
+                    level="info",
+                    category="settle",
+                )
+                continue
+            status = matched.status
+            if status == "won":
+                result = "win"
+            elif status == "lost":
+                result = "loss"
+            elif status in {"void", "cashout"}:
+                result = "void"
+            else:
+                unmatched += 1
+                continue
+            outcome_label = (
+                "VOID"
+                if result == "void"
+                else ("WIN" if result == "win" else "LOSS")
+            )
+            if status == "cashout":
+                outcome_label = "CASHOUT"
+            sb_tid = (matched.ticket_id or "").strip() or None
+            with self._conn() as conn:
+                if sb_tid:
+                    conn.execute(
+                        """
+                        UPDATE tickets
+                        SET result = ?, status = 'settled', settled_at = ?,
+                            outcome = ?, sportybet_ticket_id = COALESCE(
+                                sportybet_ticket_id, ?
+                            )
+                        WHERE ticket_id = ? AND status = 'open'
+                        """,
+                        (
+                            result,
+                            _utc_now(),
+                            outcome_label,
+                            sb_tid,
+                            ticket["ticket_id"],
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE tickets
+                        SET result = ?, status = 'settled', settled_at = ?,
+                            outcome = ?
+                        WHERE ticket_id = ? AND status = 'open'
+                        """,
+                        (
+                            result,
+                            _utc_now(),
+                            outcome_label,
+                            ticket["ticket_id"],
+                        ),
+                    )
+            updated_tickets += 1
+            # Propagate per-leg results onto unsettled scan_legs when present.
+            for hleg in matched.legs:
+                sel = (hleg.selection or "").strip()
+                leg_result = (hleg.result or "").strip().lower()
+                if leg_result not in {"won", "lost", "void"}:
+                    continue
+                outcome = {"won": "WON", "lost": "LOST", "void": "VOID"}[
+                    leg_result
+                ]
+                gid = (hleg.game_id or "").strip()
+                with self._conn() as conn:
+                    rows = conn.execute(
+                        """
+                        SELECT id, selection, match_id, game_id FROM scan_legs
+                        WHERE session_date = ?
+                          AND (outcome IS NULL OR outcome = '')
+                        """,
+                        (session_date,),
+                    ).fetchall()
+                    for row in rows:
+                        row_gid = ""
+                        if "game_id" in row.keys() and row["game_id"]:
+                            row_gid = str(row["game_id"]).strip()
+                        if not row_gid:
+                            mid = str(row["match_id"] or "")
+                            m = re.match(r"^(?:id:)?(\d+)", mid, flags=re.I)
+                            if m:
+                                row_gid = m.group(1)
+                        matched_leg = False
+                        if gid and row_gid and gid == row_gid:
+                            matched_leg = True
+                        elif sel and _player_keys_equal(
+                            str(row["selection"] or ""), sel
+                        ):
+                            matched_leg = True
+                        if not matched_leg:
+                            continue
+                        conn.execute(
+                            """
+                            UPDATE scan_legs
+                            SET outcome = ?, final_score = ?, settled_at = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                outcome,
+                                hleg.score,
+                                _utc_now(),
+                                row["id"],
+                            ),
+                        )
+                        updated_legs += 1
+                        break
+        return {
+            "scan_legs": updated_legs,
+            "tickets": updated_tickets,
+            "unmatched": unmatched,
+            "ambiguous": ambiguous,
+        }
+
+    def reset_pre_kickoff_scan_leg_outcomes(
+        self,
+        *,
+        session_date: str = _PREKICKOFF_SCAN_LEG_RESET_DATE,
+        settings: Any = None,
+        force: bool = False,
+    ) -> int:
+        """
+        One-time: clear scan_legs outcomes recorded before that leg's kickoff.
+
+        Targets false WON/LOST written pre-kickoff (e.g. 2026-12-15 Baron /
+        Glanowski). Idempotent via meta flag unless ``force``.
+        """
+        if not force and self.get_meta(_PREKICKOFF_SCAN_LEG_RESET_META):
+            return 0
+        reset = 0
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, start_time, settled_at, outcome
+                FROM scan_legs
+                WHERE session_date = ?
+                  AND outcome IS NOT NULL AND TRIM(outcome) != ''
+                """,
+                (session_date,),
+            ).fetchall()
+            for row in rows:
+                settled = _parse_iso_timestamp(str(row["settled_at"] or ""))
+                if settled is None:
+                    continue
+                kickoff_floor = _kickoff_not_before(
+                    str(row["start_time"] or ""),
+                    session_date=session_date,
+                    settings=settings,
+                )
+                if kickoff_floor is None:
+                    continue
+                true_kickoff = kickoff_floor + _SCORELINE_KICKOFF_TOLERANCE
+                if settled.astimezone(timezone.utc) < true_kickoff.astimezone(
+                    timezone.utc
+                ):
+                    conn.execute(
+                        """
+                        UPDATE scan_legs
+                        SET outcome = NULL, final_score = NULL, settled_at = NULL
+                        WHERE id = ?
+                        """,
+                        (row["id"],),
+                    )
+                    reset += 1
+        self.set_meta(_PREKICKOFF_SCAN_LEG_RESET_META, _utc_now())
+        if reset:
+            self.log_activity(
+                (
+                    f"Reset {reset} pre-kickoff scan_legs outcome(s) "
+                    f"for {session_date}"
+                ),
+                level="warning",
+                category="settle",
+            )
+        return reset
+
     def settle_outcomes_from_scorelines(
         self, *, session_date: Optional[str] = None, settings: Any = None
     ) -> dict[str, int]:
         """
         Backfill WON/LOST/VOID onto scan_legs and open tickets using
-        ``leg_scorelines`` (PongData / manual results).
+        ``leg_scorelines`` (PongData / manual results) — fallback only.
 
-        Matching prefers exact ``match_id`` when present, otherwise an
-        order-independent canonical player-pair key on the same
-        ``session_date`` (so SportyBet ``Last, First`` matches PongData
-        ``First Last``, including Polish diacritics / ł). Mirror scorelines
-        for the same match are deduplicated before disambiguation.
-        Scorelines that settled before the leg's kickoff (or before the
-        ticket was placed) are ignored so earlier same-pair rematches cannot
-        instantly settle a later ticket.
-        Ticket settlement requires every leg to have a known outcome.
+        Never overrides tickets/legs already settled (e.g. from SportyBet).
+        An acca settles as a **loss as soon as any leg is lost**, even when
+        other legs are still pending. Wins require every non-void leg won.
+        Missing results retry on later scans; legs inside the post-kickoff
+        expect window are skipped quietly.
         """
         session_date = session_date or _today()
         updated_legs = 0
@@ -2449,7 +2794,8 @@ class Ledger:
             score_rows = conn.execute(
                 """
                 SELECT match_id, player_a, player_b, winner, score_a, score_b,
-                       session_date, settled_at
+                       session_date, settled_at, first_seen_at, match_order,
+                       match_time
                 FROM leg_scorelines
                 WHERE session_date = ?
                 """,
@@ -2512,14 +2858,17 @@ class Ledger:
                 (session_date,),
             ).fetchall()
             for leg in unsettled:
+                start = (
+                    str(leg["start_time"] or "")
+                    if "start_time" in leg.keys()
+                    else ""
+                )
                 score = _resolve_score(
                     match_id=str(leg["match_id"] or ""),
                     player_a=str(leg["player_a"] or ""),
                     player_b=str(leg["player_b"] or ""),
                     created_at=str(leg["created_at"] or ""),
-                    start_time=str(leg["start_time"] or "")
-                    if "start_time" in leg.keys()
-                    else "",
+                    start_time=start,
                 )
                 if score is None:
                     continue
@@ -2557,34 +2906,46 @@ class Ledger:
                 if not legs:
                     continue
                 ticket_created = str(ticket["placed_at"] or "")
-                outcomes: list[str] = []
+                outcomes: list[Optional[str]] = []
+                pending = False
                 for leg in legs:
+                    start = str(leg.get("start_time") or "")
                     score = _resolve_score(
                         match_id=str(leg.get("match_id") or ""),
                         player_a=str(leg.get("player_a") or ""),
                         player_b=str(leg.get("player_b") or ""),
                         created_at=ticket_created,
-                        start_time=str(leg.get("start_time") or ""),
+                        start_time=start,
                     )
                     if score is None:
-                        outcomes = []
-                        break
+                        outcomes.append(None)
+                        pending = True
+                        continue
                     outcome = _outcome_from_scoreline(
                         selection=str(leg.get("selection") or ""),
                         winner=str(score["winner"] or ""),
                     )
                     if outcome is None:
-                        outcomes = []
-                        break
+                        outcomes.append(None)
+                        pending = True
+                        continue
                     outcomes.append(outcome)
-                if not outcomes or len(outcomes) != len(legs):
-                    continue
-                if all(o == "WON" for o in outcomes):
-                    result = "win"
-                elif any(o == "LOST" for o in outcomes):
+
+                known = [o for o in outcomes if o is not None]
+                if any(o == "LOST" for o in known):
                     result = "loss"
-                else:
+                elif pending or any(o is None for o in outcomes):
+                    # Missing results retry next scan (win needs every leg).
+                    continue
+                elif known and all(o == "WON" for o in known):
+                    # Voids ignored; all decisive legs won.
+                    result = "win"
+                elif known and all(o == "VOID" for o in known):
                     result = "void"
+                elif known and all(o in {"WON", "VOID"} for o in known):
+                    result = "win"
+                else:
+                    continue
                 settled_at = _utc_now()
                 conn.execute(
                     """

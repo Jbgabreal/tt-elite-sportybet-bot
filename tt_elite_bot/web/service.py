@@ -257,6 +257,10 @@ class DashboardService:
             "min_minutes_to_start_for_placement": int(
                 getattr(strat, "min_minutes_to_start_for_placement", 2) or 2
             ),
+            "settlement_source": str(
+                getattr(strat, "settlement_source", "sportybet_then_pongdata")
+                or "sportybet_then_pongdata"
+            ).strip().lower(),
             "tournament_ids": parse_tournament_ids(
                 getattr(strat, "tournament_ids", None)
             ),
@@ -382,6 +386,7 @@ class DashboardService:
             "skip_legs_in_open_bets": True,
             "min_minutes_to_start_for_placement": 2,
             "min_acca_odds": 2.00,
+            "settlement_source": "sportybet_then_pongdata",
             "tournament_ids": ["36377", "32129"],
         }
         for key, value in defaults.items():
@@ -921,6 +926,7 @@ class DashboardService:
                     "player_a": leg.match.player_a,
                     "player_b": leg.match.player_b,
                     "selection": leg.selection,
+                    "side_index": int(getattr(leg.match, "side_index", 0) or 0),
                     "odds": scan_odds,
                     "scan_odds": scan_odds,
                     "booking_odds": booking_odds,
@@ -1432,6 +1438,9 @@ class DashboardService:
             except (TypeError, ValueError):
                 booking_odds = float(ticket.total_odds)
             legs_payload = self._legs_payload_with_booking(ticket, slip_legs)
+            sb_tid = str(
+                getattr(place, "sportybet_ticket_id", None) or ""
+            ).strip() or None
             self.ledger.record_open_ticket(
                 ticket_id,
                 booking_code=code,
@@ -1442,6 +1451,7 @@ class DashboardService:
                 booking_odds=booking_odds,
                 mode="live",
                 bet_type=bet_type,
+                sportybet_ticket_id=sb_tid,
             )
             self.ledger.increment_daily_bet(plan.stake_ngn)
             self.ledger.reset_infra_failure_streak()
@@ -2283,36 +2293,13 @@ class DashboardService:
                     evaluated_legs=evaluated,
                     source="web",
                 )
-                # Best-effort outcome backfill from today's PongData scorelines.
+                # Settlement: SportyBet Bet History primary, PongData fallback.
                 try:
-                    # One-time correction for tickets settled from earlier
-                    # same-pair rematches before their own kickoff.
-                    reopened = self.ledger.reopen_prematurely_settled_tickets(
-                        settings=settings
+                    self._run_settlement_pass(
+                        settings=settings,
+                        driver=driver,
+                        candidates=candidates,
                     )
-                    for item in reopened:
-                        self.ledger.log_activity(
-                            (
-                                "Reopened premature settlement: "
-                                f"{item.get('booking_code') or item.get('ticket_id')} "
-                                f"was {item.get('result')} at {item.get('settled_at')} "
-                                f"before kickoff {item.get('earliest_kickoff')}"
-                            ),
-                            level="warning",
-                            category="settle",
-                        )
-                    settled = self.ledger.settle_outcomes_from_scorelines(
-                        settings=settings
-                    )
-                    if settled.get("scan_legs") or settled.get("tickets"):
-                        self.ledger.log_activity(
-                            (
-                                "Outcome settlement: "
-                                f"legs={settled.get('scan_legs', 0)} "
-                                f"tickets={settled.get('tickets', 0)}"
-                            ),
-                            category="settle",
-                        )
                 except Exception as exc:
                     logger.info("outcome settlement skipped: %s", exc)
                 self.ledger.log_activity(
@@ -3187,12 +3174,47 @@ class DashboardService:
     def get_leg_stats(self) -> dict[str, Any]:
         return self.ledger.logged_leg_stats()
 
-    def settle_outcomes(self) -> MessageOut:
-        """Run PongData/scoreline outcome backfill for today's legs/tickets."""
-        settings = self.effective_settings()
+    def _run_settlement_pass(
+        self,
+        *,
+        settings: Optional[Settings] = None,
+        driver: Any = None,
+        candidates: Optional[list[MatchCandidate]] = None,
+    ) -> dict[str, Any]:
+        """
+        Settle open tickets: SportyBet Bet History first, PongData fallback.
+
+        PongData never overrides a SportyBet result. Also resets today's
+        pre-kickoff false scan_legs outcomes (one-time) and reopens premature
+        ticket settlements.
+        """
+        settings = settings or self.effective_settings()
+        source = str(
+            getattr(settings, "settlement_source", "sportybet_then_pongdata")
+            or "sportybet_then_pongdata"
+        ).strip().lower()
+        summary: dict[str, Any] = {
+            "sportybet_tickets": 0,
+            "sportybet_legs": 0,
+            "pongdata_tickets": 0,
+            "pongdata_legs": 0,
+            "reopened": 0,
+            "prekickoff_reset": 0,
+        }
+
+        try:
+            summary["prekickoff_reset"] = (
+                self.ledger.reset_pre_kickoff_scan_leg_outcomes(
+                    settings=settings
+                )
+            )
+        except Exception as exc:
+            logger.info("pre-kickoff scan_legs reset skipped: %s", exc)
+
         reopened = self.ledger.reopen_prematurely_settled_tickets(
             settings=settings
         )
+        summary["reopened"] = len(reopened)
         for item in reopened:
             self.ledger.log_activity(
                 (
@@ -3204,13 +3226,142 @@ class DashboardService:
                 level="warning",
                 category="settle",
             )
-        result = self.ledger.settle_outcomes_from_scorelines(settings=settings)
-        msg = (
-            f"Settled scan_legs={result.get('scan_legs', 0)} "
-            f"tickets={result.get('tickets', 0)}"
+
+        use_sporty = source in {
+            "sportybet",
+            "sportybet_then_pongdata",
+            "sportybet_pongdata_fallback",
+        }
+        use_pong = source in {
+            "pongdata",
+            "sportybet_then_pongdata",
+            "sportybet_pongdata_fallback",
+        }
+
+        if use_sporty:
+            hist: list[Any] = []
+            owned_driver = False
+            active = driver
+            try:
+                if active is None:
+                    active = self._driver_factory(
+                        settings, headed=settings.headed
+                    )
+                    active.__enter__()
+                    owned_driver = True
+                reader = getattr(active, "read_bet_history_tickets", None)
+                if callable(reader):
+                    open_locals = [
+                        t
+                        for t in self.ledger.list_tickets(limit=200)
+                        if str(t.get("status") or "").lower() == "open"
+                    ]
+                    # Open-local-first: only open Ticket Details for list rows
+                    # that soft-match an open local ticket (never Delete/Cashout).
+                    try:
+                        hist = reader(
+                            views=("Settled",),
+                            navigate=True,
+                            return_to_tournament=True,
+                            open_tickets=open_locals,
+                        )
+                    except TypeError:
+                        # Older driver stubs in tests may lack open_tickets=.
+                        hist = reader(
+                            views=("Settled",),
+                            navigate=True,
+                            return_to_tournament=True,
+                        )
+                if hist:
+                    sporty = self.ledger.settle_tickets_from_sportybet(
+                        hist, settings=settings
+                    )
+                    summary["sportybet_tickets"] = int(
+                        sporty.get("tickets") or 0
+                    )
+                    summary["sportybet_legs"] = int(
+                        sporty.get("scan_legs") or 0
+                    )
+                    if summary["sportybet_tickets"] or summary["sportybet_legs"]:
+                        self.ledger.log_activity(
+                            (
+                                "SportyBet settlement: "
+                                f"tickets={summary['sportybet_tickets']} "
+                                f"legs={summary['sportybet_legs']} "
+                                f"unmatched={sporty.get('unmatched', 0)}"
+                            ),
+                            category="settle",
+                        )
+            except Exception as exc:
+                logger.info("SportyBet settlement skipped: %s", exc)
+                self.ledger.log_activity(
+                    f"SportyBet settlement failed (fallback continues): {exc}",
+                    level="warning",
+                    category="settle",
+                )
+            finally:
+                if owned_driver and active is not None:
+                    try:
+                        active.__exit__(None, None, None)
+                    except Exception:
+                        pass
+
+        if use_pong:
+            try:
+                cands = list(
+                    candidates
+                    if candidates is not None
+                    else (self._last_candidates or [])
+                )
+                h2h = H2HClient(
+                    primary_base=settings.h2h_primary_base,
+                    secondary_base=settings.h2h_secondary_base,
+                    tertiary_base=settings.h2h_tertiary_base,
+                    pongdata_base=settings.h2h_pongdata_base,
+                    lookback=settings.h2h_lookback,
+                    recent_window=settings.h2h_recent_window,
+                )
+                h2h.apply_pongdata_session_sweeps(self.ledger, cands)
+            except Exception as exc:
+                logger.info("PongData open-ticket sweeps skipped: %s", exc)
+            try:
+                pong = self.ledger.settle_outcomes_from_scorelines(
+                    settings=settings
+                )
+                summary["pongdata_tickets"] = int(pong.get("tickets") or 0)
+                summary["pongdata_legs"] = int(pong.get("scan_legs") or 0)
+                if summary["pongdata_tickets"] or summary["pongdata_legs"]:
+                    self.ledger.log_activity(
+                        (
+                            "PongData fallback settlement: "
+                            f"legs={summary['pongdata_legs']} "
+                            f"tickets={summary['pongdata_tickets']}"
+                        ),
+                        category="settle",
+                    )
+            except Exception as exc:
+                logger.info("PongData settlement skipped: %s", exc)
+
+        return summary
+
+    def settle_outcomes(self) -> MessageOut:
+        """Settle today's tickets: SportyBet Bet History, then PongData."""
+        settings = self.effective_settings()
+        with self._lock:
+            cands = list(self._last_candidates or [])
+        summary = self._run_settlement_pass(
+            settings=settings, driver=None, candidates=cands
         )
-        if reopened:
-            msg += f"; reopened_premature={len(reopened)}"
+        msg = (
+            "Settled "
+            f"sportybet_tickets={summary.get('sportybet_tickets', 0)} "
+            f"pongdata_tickets={summary.get('pongdata_tickets', 0)} "
+            f"legs={int(summary.get('sportybet_legs', 0)) + int(summary.get('pongdata_legs', 0))}"
+        )
+        if summary.get("reopened"):
+            msg += f"; reopened_premature={summary['reopened']}"
+        if summary.get("prekickoff_reset"):
+            msg += f"; prekickoff_reset={summary['prekickoff_reset']}"
         self.ledger.log_activity(msg, category="settle")
         return MessageOut(ok=True, message=msg)
 
