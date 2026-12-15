@@ -19,11 +19,13 @@ from tt_elite_bot.notifier import (
     format_site_iso,
     format_site_timestamp,
     match_too_close_to_start,
+    site_session_date,
     site_timezone_abbr,
     site_tz_from_settings,
 )
 from tt_elite_bot.telegram_commands import TelegramCommandPoller
 from tt_elite_bot.placement import (
+    REASON_DAILY_BET_CAP,
     REASON_DUPLICATE_LOCK,
     REASON_LEG_CONFLICT,
     REASON_LEG_LOCKED,
@@ -31,6 +33,8 @@ from tt_elite_bot.placement import (
     REASON_PAUSED,
     REASON_PLACE_FAILED,
     REASON_PREFLIGHT,
+    REASON_PROFIT_TARGET,
+    REASON_SPORTYBET_DAILY_LIMIT,
     REASON_TOO_CLOSE,
     REASON_TRANSIENT,
     TRANSIENT_SOFT_FAIL_LIMIT,
@@ -74,6 +78,7 @@ from tt_elite_bot.web.schemas import (
     TEST_SINGLE_KIND,
     AccaOut,
     ActivityOut,
+    DailyCapsOut,
     DashboardSettingsOut,
     DashboardSettingsUpdate,
     HistoryOut,
@@ -209,6 +214,13 @@ class DashboardService:
             fade_cold_opp_net_max=s.fade_cold_opp_net_max,
             same_day_form_fail_closed=s.same_day_form_fail_closed,
             max_consecutive_losses=s.max_consecutive_losses,
+            max_daily_bets=int(getattr(s, "max_daily_bets", 0) or 0),
+            daily_profit_target_pct=float(
+                getattr(s, "daily_profit_target_pct", 0.0) or 0.0
+            ),
+            daily_profit_target_ngn=float(
+                getattr(s, "daily_profit_target_ngn", 0.0) or 0.0
+            ),
             skip_legs_in_open_bets=s.skip_legs_in_open_bets,
             min_minutes_to_start_for_placement=int(
                 getattr(s, "min_minutes_to_start_for_placement", 2) or 2
@@ -253,6 +265,13 @@ class DashboardService:
             "fade_cold_opp_net_max": strat.fade_cold_opp_net_max,
             "same_day_form_fail_closed": strat.same_day_form_fail_closed,
             "max_consecutive_losses": strat.max_consecutive_losses,
+            "max_daily_bets": int(getattr(strat, "max_daily_bets", 0) or 0),
+            "daily_profit_target_pct": float(
+                getattr(strat, "daily_profit_target_pct", 0.0) or 0.0
+            ),
+            "daily_profit_target_ngn": float(
+                getattr(strat, "daily_profit_target_ngn", 0.0) or 0.0
+            ),
             "skip_legs_in_open_bets": strat.skip_legs_in_open_bets,
             "min_minutes_to_start_for_placement": int(
                 getattr(strat, "min_minutes_to_start_for_placement", 2) or 2
@@ -388,6 +407,9 @@ class DashboardService:
             "min_acca_odds": 2.00,
             "settlement_source": "sportybet_then_pongdata",
             "tournament_ids": ["36377", "32129"],
+            "max_daily_bets": 0,
+            "daily_profit_target_pct": 0.0,
+            "daily_profit_target_ngn": 0.0,
         }
         for key, value in defaults.items():
             if key not in out:
@@ -683,6 +705,9 @@ class DashboardService:
                 )
                 for row in self.ledger.get_leg_blocks()
             ]
+            progress = self.ledger.daily_progress(
+                balance_ngn=self._balance_ngn, settings=eff
+            )
             return StatusOut(
                 session=self._session,
                 kill_switch=KillSwitchOut(
@@ -706,6 +731,7 @@ class DashboardService:
                 leg_blocklist=blocks,
                 auto_place_paused=self.ledger.is_auto_place_paused(),
                 auto_place_pause_reason=self.ledger.get_auto_place_pause_reason(),
+                daily_caps=DailyCapsOut(**progress),
                 site_timezone=(
                     str(getattr(eff, "site_timezone", "") or "").strip()
                     or getattr(site_tz_from_settings(eff), "key", "")
@@ -754,6 +780,9 @@ class DashboardService:
                                 open_bets=bal.open_bets,
                                 detail="Session saved to persistent Chromium profile",
                             )
+                        self._note_start_of_day_balance(
+                            bal.available_ngn, settings=settings
+                        )
                     except SessionWallError as exc:
                         with self._lock:
                             self._session = SessionStatusOut(
@@ -826,6 +855,7 @@ class DashboardService:
                 with self._lock:
                     self._session = sess
                     self._balance_ngn = bal.available_ngn
+                self._note_start_of_day_balance(bal.available_ngn, settings=settings)
                 self.ledger.log_activity(
                     f"Balance refreshed: ₦{bal.available_ngn:,.2f}",
                     category="session",
@@ -1157,6 +1187,47 @@ class DashboardService:
                 category="place",
             )
 
+    def _note_start_of_day_balance(
+        self, balance_ngn: float, *, settings: Optional[Settings] = None
+    ) -> Optional[float]:
+        """Capture first balance after America/Toronto midnight as SoD baseline."""
+        settings = settings or self.effective_settings()
+        day = site_session_date(settings)
+        prior = self.ledger.get_start_of_day_balance(day=day)
+        sod = self.ledger.note_balance_observation(
+            balance_ngn, day=day, settings=settings
+        )
+        if prior is None and sod is not None:
+            self.ledger.log_activity(
+                f"Start-of-day balance set for {day}: ₦{sod:,.2f} "
+                f"(first balance read after America/Toronto midnight)",
+                category="risk",
+            )
+        return sod
+
+    def _alert_daily_gate_once(
+        self,
+        *,
+        kind: str,
+        reason_code: str,
+        detail: str,
+        legs: Optional[list[str]] = None,
+    ) -> None:
+        """Activity-log every hit; Telegram at most once per site day per kind."""
+        self.ledger.log_activity(
+            detail,
+            level="warning",
+            category="place",
+        )
+        if not self.ledger.claim_once_per_day_alert(kind):
+            return
+        self._alert_placement(
+            reason_code=reason_code,
+            detail=detail,
+            legs=legs,
+            next_action="scanning continues; no new placements today",
+        )
+
     def _alert_placement(
         self,
         *,
@@ -1262,22 +1333,47 @@ class DashboardService:
             )
             if not pre.allowed or pre.stake is None:
                 place_message = "; ".join(pre.reasons) or "preflight denied"
-                reason_code = (
-                    REASON_DUPLICATE_LOCK
-                    if any("Duplicate" in r for r in pre.reasons)
-                    else REASON_PREFLIGHT
+                if any("sportybet_daily_limit" in r.lower() for r in pre.reasons):
+                    reason_code = REASON_SPORTYBET_DAILY_LIMIT
+                elif any("max_daily_bets" in r.lower() for r in pre.reasons):
+                    reason_code = REASON_DAILY_BET_CAP
+                elif any("daily_profit_target" in r.lower() for r in pre.reasons):
+                    reason_code = REASON_PROFIT_TARGET
+                elif any("Duplicate" in r for r in pre.reasons):
+                    reason_code = REASON_DUPLICATE_LOCK
+                else:
+                    reason_code = REASON_PREFLIGHT
+                skip_msg = (
+                    f"Live auto-place skipped for {ticket.label}: {place_message}"
                 )
-                self.ledger.log_activity(
-                    f"Live auto-place skipped for {ticket.label}: {place_message}",
-                    level="warning",
-                    category="place",
-                )
-                self._alert_placement(
-                    reason_code=reason_code,
-                    detail=place_message,
-                    legs=ticket_leg_labels(ticket),
-                    next_action="rebuild or skip",
-                )
+                if reason_code in {
+                    REASON_DAILY_BET_CAP,
+                    REASON_PROFIT_TARGET,
+                    REASON_SPORTYBET_DAILY_LIMIT,
+                }:
+                    alert_kind = {
+                        REASON_DAILY_BET_CAP: "max_daily_bets",
+                        REASON_PROFIT_TARGET: "daily_profit_target",
+                        REASON_SPORTYBET_DAILY_LIMIT: "sportybet_daily_limit",
+                    }[reason_code]
+                    self._alert_daily_gate_once(
+                        kind=alert_kind,
+                        reason_code=reason_code,
+                        detail=skip_msg,
+                        legs=ticket_leg_labels(ticket),
+                    )
+                else:
+                    self.ledger.log_activity(
+                        skip_msg,
+                        level="warning",
+                        category="place",
+                    )
+                    self._alert_placement(
+                        reason_code=reason_code,
+                        detail=place_message,
+                        legs=ticket_leg_labels(ticket),
+                        next_action="rebuild or skip",
+                    )
                 return (
                     self._serialize_ticket(
                         ticket,
@@ -1615,6 +1711,7 @@ class DashboardService:
                 balance_ngn = float(bal.available_ngn or balance_ngn)
                 with self._lock:
                     self._balance_ngn = balance_ngn
+                self._note_start_of_day_balance(balance_ngn, settings=settings)
             except Exception as exc:
                 logger.warning("Balance re-read before place failed: %s", exc)
             return balance_ngn
@@ -1639,6 +1736,26 @@ class DashboardService:
                 single_conflicts if bet_type == BET_TYPE_SINGLE else acca_conflicts
             )
             next_action = "continue"
+            if reason_code == REASON_SPORTYBET_DAILY_LIMIT or (
+                REASON_SPORTYBET_DAILY_LIMIT in (detail or "").lower()
+            ):
+                reason_code = REASON_SPORTYBET_DAILY_LIMIT
+                self.ledger.mark_sportybet_daily_limit(detail=detail)
+                self.ledger.remember_failed_combo(sig, reason=reason_code)
+                next_action = (
+                    "stop placing for the rest of the America/Toronto day; "
+                    "scanning and alerts continue"
+                )
+                self._alert_daily_gate_once(
+                    kind="sportybet_daily_limit",
+                    reason_code=reason_code,
+                    detail=(
+                        f"SportyBet daily/account limit — not placing further "
+                        f"bets today. Raw: {detail[:400]}"
+                    ),
+                    legs=ticket_leg_labels(ticket),
+                )
+                return False
             if reason_code in {REASON_LEG_LOCKED, REASON_TOO_CLOSE}:
                 locked_keys = list(
                     meta.get("conflict_match_keys")
@@ -1970,6 +2087,9 @@ class DashboardService:
                             f"OK; loss streak={self.ledger.get_consecutive_losses()}"
                         ),
                     )
+                self._note_start_of_day_balance(
+                    bal.available_ngn, settings=settings
+                )
 
                 # Re-check kill switch after history sync (may have tripped).
                 # Still only enforced when execution_mode is live.

@@ -158,8 +158,13 @@ class Settings(BaseSettings):
     max_stake_ngn: float = 50_000.0
 
     max_consecutive_losses: int = 5
-    max_daily_bets: int = 20
+    # 0 / unset = unlimited bot-side daily placements (SportyBet may still cap).
+    max_daily_bets: int = 0
     max_daily_loss_ngn: float = 100_000.0
+    # Optional daily profit stop (0 = off). Either or both may be set.
+    # Stop placing once realised day profit reaches the first configured target.
+    daily_profit_target_pct: float = 0.0
+    daily_profit_target_ngn: float = 0.0
 
     interval_minutes: int = 30
     headed: bool = False

@@ -121,6 +121,21 @@
             <div class="hint">Clean 2-folds (or leftover 3-fold) must clear this floor. Default 2.00.</div>
           </div>
           <div class="field">
+            <label for="max-daily-bets">Max bets per day</label>
+            <input id="max-daily-bets" type="number" min="0" max="500" step="1" value="0" />
+            <div class="hint">Bot-side cap. 0 = unlimited. Resets at midnight America/Toronto. SportyBet may still enforce its own account limit.</div>
+          </div>
+          <div class="field">
+            <label for="daily-profit-target-pct">Daily profit target (%)</label>
+            <input id="daily-profit-target-pct" type="number" min="0" max="100" step="0.1" value="0" />
+            <div class="hint">% of start-of-day balance. 0 = off. Stops new placements when reached (scan/alerts continue).</div>
+          </div>
+          <div class="field">
+            <label for="daily-profit-target-ngn">Daily profit target (₦)</label>
+            <input id="daily-profit-target-ngn" type="number" min="0" max="10000000" step="100" value="0" />
+            <div class="hint">Absolute ₦ target. 0 = off. If both % and ₦ are set, stop at the first (lower) target.</div>
+          </div>
+          <div class="field">
             <label for="tournament-ids">Tournament IDs (comma-separated)</label>
             <input id="tournament-ids" type="text" value="36377,32129" autocomplete="off" />
             <div class="hint">Default: 36377 TT Elite Series + 32129 International TT Cup. Scanned separately each cycle.</div>
@@ -182,6 +197,7 @@
         <h2 id="history-title">Bet History, Ledger &amp; Activity</h2>
         <p class="sub">Recent scans, booking codes, settled tickets, logged-leg stats, scorelines, and live log.</p>
         <div class="pnl" id="leg-stats-row"></div>
+        <div class="pnl" id="daily-caps-row"></div>
         <div class="pnl" id="pnl-row"></div>
         <div id="ticket-list" class="ticket-list"></div>
         <h2 style="margin-top:1rem;font-size:1.05rem">Activity Log</h2>

@@ -171,19 +171,95 @@ class Guardrails:
 
     # --- daily caps ---
 
-    def check_daily_caps(self) -> GuardDecision:
-        stats = self.ledger.get_daily_stats()
+    def check_daily_caps(
+        self, *, balance_ngn: Optional[float] = None
+    ) -> GuardDecision:
+        """
+        Bot-side daily placement gates.
+
+        ``max_daily_bets`` of 0/None means unlimited. Profit targets are
+        optional (0 = off). SportyBet's own account limit is handled
+        separately via placement rejection detection.
+        """
+        from tt_elite_bot.notifier import site_session_date
+
+        day = site_session_date(self.settings)
+        stats = self.ledger.get_daily_stats(day=day)
         reasons: list[str] = []
-        if int(stats["bets_count"]) >= self.settings.max_daily_bets:
+
+        if self.ledger.is_sportybet_daily_limit_hit(day=day):
             reasons.append(
-                f"MAX_DAILY_BETS reached ({stats['bets_count']}/{self.settings.max_daily_bets})"
+                "sportybet_daily_limit: SportyBet rejected a placement for a "
+                "daily/account bet limit earlier today — not placing more bets"
             )
-        if float(stats["loss_ngn"]) >= self.settings.max_daily_loss_ngn:
+
+        max_bets = int(getattr(self.settings, "max_daily_bets", 0) or 0)
+        if max_bets > 0 and int(stats["bets_count"]) >= max_bets:
+            reasons.append(
+                f"MAX_DAILY_BETS reached ({stats['bets_count']}/{max_bets})"
+            )
+
+        max_loss = float(getattr(self.settings, "max_daily_loss_ngn", 0) or 0)
+        if max_loss > 0 and float(stats["loss_ngn"]) >= max_loss:
             reasons.append(
                 f"MAX_DAILY_LOSS_NGN reached "
-                f"({stats['loss_ngn']:.0f}/{self.settings.max_daily_loss_ngn:.0f})"
+                f"({stats['loss_ngn']:.0f}/{max_loss:.0f})"
             )
+
+        profit_reasons = self.check_profit_target(
+            balance_ngn=balance_ngn, day=day
+        ).reasons
+        reasons.extend(profit_reasons)
         return GuardDecision(allowed=not reasons, reasons=reasons)
+
+    def check_profit_target(
+        self,
+        *,
+        balance_ngn: Optional[float] = None,
+        day: Optional[str] = None,
+    ) -> GuardDecision:
+        """
+        Stop new placements once day profit hits a configured target.
+
+        Start-of-day balance = first successful balance read after local
+        midnight America/Toronto (see Ledger.note_balance_observation).
+        Profit = current_balance - start_of_day_balance. When both pct and
+        NGN targets are set, stop at the first (minimum) reached.
+        """
+        from tt_elite_bot.notifier import site_session_date
+
+        day = day or site_session_date(self.settings)
+        pct = float(getattr(self.settings, "daily_profit_target_pct", 0) or 0)
+        ngn = float(getattr(self.settings, "daily_profit_target_ngn", 0) or 0)
+        if pct <= 0 and ngn <= 0:
+            return GuardDecision(allowed=True)
+
+        sod = self.ledger.get_start_of_day_balance(day=day)
+        if sod is None or balance_ngn is None:
+            # No SoD baseline yet — do not block; wait for first balance read.
+            return GuardDecision(allowed=True)
+
+        profit = float(balance_ngn) - float(sod)
+        targets: list[tuple[str, float]] = []
+        if pct > 0:
+            targets.append((f"{pct * 100:.2f}% of SoD", float(sod) * pct))
+        if ngn > 0:
+            targets.append((f"₦{ngn:,.0f}", ngn))
+        if not targets:
+            return GuardDecision(allowed=True)
+
+        # First configured target reached (min of enabled floors).
+        label, threshold = min(targets, key=lambda t: t[1])
+        if profit + 1e-9 >= threshold:
+            return GuardDecision(
+                allowed=False,
+                reasons=[
+                    f"DAILY_PROFIT_TARGET reached "
+                    f"(profit ₦{profit:,.2f} ≥ {label} / ₦{threshold:,.2f}; "
+                    f"SoD ₦{sod:,.2f})"
+                ],
+            )
+        return GuardDecision(allowed=True)
 
     # --- duplicate lock ---
 
@@ -363,7 +439,7 @@ class Guardrails:
         if not ks.allowed:
             return ks
 
-        daily = self.check_daily_caps()
+        daily = self.check_daily_caps(balance_ngn=balance_ngn)
         if not daily.allowed:
             return daily
 

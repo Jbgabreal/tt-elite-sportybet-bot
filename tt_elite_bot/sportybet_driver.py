@@ -19,7 +19,9 @@ from tt_elite_bot.placement import (
     REASON_LEG_LOCKED,
     REASON_ODDS_DRIFT,
     REASON_OK,
+    REASON_SPORTYBET_DAILY_LIMIT,
     REASON_TOO_CLOSE,
+    is_daily_limit_text,
     match_decline_text,
 )
 from tt_elite_bot.selectors import (
@@ -4654,6 +4656,27 @@ class SportyBetDriver:
         except Exception as exc:
             logger.debug("Second confirm skipped: %s", exc)
 
+        daily_limit = self._detect_place_daily_limit(legs)
+        if daily_limit is not None:
+            shot = self.save_placement_failure_artifacts(
+                "place_bet_sportybet_daily_limit"
+            )
+            try:
+                logs_dir = Path(self.settings.artifacts_dir) / "logs"
+                logs_dir.mkdir(parents=True, exist_ok=True)
+                log_shot = logs_dir / shot.name
+                if shot.resolve() != log_shot.resolve():
+                    log_shot.write_bytes(shot.read_bytes())
+                    shot = log_shot
+            except Exception as exc:
+                logger.debug("Daily-limit screenshot copy to logs skipped: %s", exc)
+            daily_limit.screenshot_path = shot
+            try:
+                self.clear_betslip(require_empty=False)
+            except Exception as exc:
+                logger.debug("Post-daily-limit clear_betslip skipped: %s", exc)
+            return daily_limit
+
         conflict = self._detect_place_conflict(legs)
         if conflict is not None:
             shot = self.save_placement_failure_artifacts("place_bet_leg_conflict")
@@ -4737,6 +4760,54 @@ class SportyBetDriver:
             pass
         return "\n".join(chunks)
 
+    def _save_daily_limit_text_artifact(self, feedback: str, label: str) -> Optional[Path]:
+        """Persist raw SportyBet limit toast/modal text under artifacts/logs."""
+        try:
+            logs_dir = Path(self.settings.artifacts_dir) / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            path = self._artifact_stamp(label, "_limit.txt")
+            path = logs_dir / path.name
+            path.write_text(feedback or "", encoding="utf-8")
+            return path
+        except Exception as exc:
+            logger.warning("Could not write daily-limit text artifact: %s", exc)
+            return None
+
+    def _detect_place_daily_limit(
+        self, legs: list[CleanLeg]
+    ) -> Optional[PlaceResult]:
+        """
+        After Place click, detect SportyBet daily/account bet-limit rejection.
+
+        Exact site copy is unknown — match generic limit/maximum/exceeded
+        keywords, save raw text + screenshot artifacts, and return
+        ``sportybet_daily_limit`` (no endless retry).
+        """
+        feedback = self._read_place_feedback_text()
+        if not is_daily_limit_text(feedback):
+            return None
+
+        text_path = self._save_daily_limit_text_artifact(
+            feedback, "place_bet_sportybet_daily_limit"
+        )
+        raw = (feedback or "").strip()
+        reason = (
+            f"{REASON_SPORTYBET_DAILY_LIMIT}: {raw[:400] or 'limit toast/modal'}"
+        )
+        if text_path is not None:
+            reason = f"{reason} [text={text_path.name}]"
+        logger.warning(
+            "Place Bet declined with SportyBet daily/account limit: %s", reason
+        )
+        return PlaceResult(
+            placed=False,
+            aborted=True,
+            reason=reason,
+            reason_code=REASON_SPORTYBET_DAILY_LIMIT,
+            place_clicked=True,
+            conflict_match_keys=[leg.match_key for leg in legs],
+        )
+
     def _detect_place_conflict(
         self, legs: list[CleanLeg]
     ) -> Optional[PlaceResult]:
@@ -4745,8 +4816,12 @@ class SportyBetDriver:
 
         Patterns are configurable via Settings.place_decline_patterns.
         Returns a LEG_CONFLICT PlaceResult when matched; else None.
+        Daily/account limit text is handled by ``_detect_place_daily_limit``.
         """
         feedback = self._read_place_feedback_text()
+        if is_daily_limit_text(feedback):
+            # Prefer the dedicated daily-limit path (caller checks it first).
+            return None
         patterns = self.settings.decline_patterns_list()
         if not match_decline_text(feedback, patterns=patterns or None):
             return None

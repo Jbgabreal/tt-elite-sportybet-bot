@@ -70,6 +70,9 @@ def test_default_mode_is_dry_run(tmp_path: Path, monkeypatch) -> None:
     assert s.mode == ExecutionMode.DRY_RUN
     assert s.max_stake_ngn == 50_000
     assert s.max_consecutive_losses == 5
+    assert s.max_daily_bets == 0
+    assert s.daily_profit_target_pct == 0.0
+    assert s.daily_profit_target_ngn == 0.0
     assert s.min_leg_odds == 1.45
     assert s.max_leg_odds == 1.99
     assert s.tournament_ids == ["36377", "32129"]
@@ -88,6 +91,7 @@ def test_default_mode_is_dry_run(tmp_path: Path, monkeypatch) -> None:
     from tt_elite_bot.config import Settings
 
     assert abs(float(Settings.model_fields["stake_pct"].default) - 0.025) < 1e-9
+    assert int(Settings.model_fields["max_daily_bets"].default) == 0
 
 
 def test_parse_ngn_balance() -> None:

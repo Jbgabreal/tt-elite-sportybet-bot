@@ -31,6 +31,16 @@ def _today() -> str:
     return date.today().isoformat()
 
 
+def _site_day(settings: Any = None) -> str:
+    """America/Toronto (site) calendar day; falls back to local date."""
+    try:
+        from tt_elite_bot.notifier import site_session_date
+
+        return site_session_date(settings)
+    except Exception:
+        return _today()
+
+
 # Polish letters NFKD does not fold (notably ł/Ł). Keep in sync with h2h._POLISH_FOLD.
 _POLISH_FOLD = str.maketrans(
     {
@@ -839,7 +849,7 @@ class Ledger:
     # --- daily stats ---
 
     def _ensure_daily(self, conn: sqlite3.Connection, day: Optional[str] = None) -> str:
-        day = day or _today()
+        day = day or _site_day()
         conn.execute(
             "INSERT OR IGNORE INTO daily_stats(day, bets_count, loss_ngn, stake_ngn) "
             "VALUES (?, 0, 0, 0)",
@@ -848,7 +858,7 @@ class Ledger:
         return day
 
     def get_daily_stats(self, day: Optional[str] = None) -> dict[str, float | int | str]:
-        day = day or _today()
+        day = day or _site_day()
         with self._conn() as conn:
             self._ensure_daily(conn, day)
             row = conn.execute(
@@ -863,7 +873,7 @@ class Ledger:
 
     def increment_daily_bet(self, stake_ngn: float, day: Optional[str] = None) -> None:
         with self._conn() as conn:
-            day = self._ensure_daily(conn, day)
+            day = self._ensure_daily(conn, day or _site_day())
             conn.execute(
                 """
                 UPDATE daily_stats
@@ -876,7 +886,7 @@ class Ledger:
 
     def add_daily_loss(self, loss_ngn: float, day: Optional[str] = None) -> None:
         with self._conn() as conn:
-            day = self._ensure_daily(conn, day)
+            day = self._ensure_daily(conn, day or _site_day())
             conn.execute(
                 """
                 UPDATE daily_stats
@@ -885,6 +895,163 @@ class Ledger:
                 """,
                 (loss_ngn, day),
             )
+
+    # --- start-of-day balance / daily limit flags (America/Toronto day) ---
+
+    def _sod_balance_meta_key(self, day: str) -> str:
+        return f"start_of_day_balance:{day}"
+
+    def note_balance_observation(
+        self,
+        balance_ngn: float,
+        *,
+        day: Optional[str] = None,
+        settings: Any = None,
+    ) -> Optional[float]:
+        """
+        Record the first successful balance read for ``day`` as start-of-day.
+
+        Day defaults to the site calendar date (America/Toronto). Later reads
+        do not overwrite. Returns the stored SoD balance (existing or new).
+        """
+        from tt_elite_bot.notifier import site_session_date
+
+        day = day or site_session_date(settings)
+        existing = self.get_start_of_day_balance(day=day)
+        if existing is not None:
+            return existing
+        try:
+            value = float(balance_ngn)
+        except (TypeError, ValueError):
+            return None
+        if value < 0:
+            return None
+        self.set_meta(self._sod_balance_meta_key(day), f"{value:.4f}")
+        self.set_meta(f"start_of_day_balance_at:{day}", _utc_now())
+        return value
+
+    def get_start_of_day_balance(self, day: Optional[str] = None) -> Optional[float]:
+        from tt_elite_bot.notifier import site_session_date
+
+        day = day or site_session_date()
+        raw = self.get_meta(self._sod_balance_meta_key(day))
+        if raw is None or str(raw).strip() == "":
+            return None
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return None
+
+    def day_settled_pnl(self, day: Optional[str] = None) -> float:
+        """
+        Realised P&L from bot tickets settled on ``day`` (site session date).
+
+        Kept as a secondary signal; profit-target gating uses balance delta
+        vs start-of-day balance when available.
+        """
+        from tt_elite_bot.notifier import site_session_date
+
+        day = day or site_session_date()
+        total = 0.0
+        for ticket in self.list_tickets(limit=500):
+            if str(ticket.get("session_date") or "") != day:
+                continue
+            if str(ticket.get("status") or "") != "settled":
+                continue
+            result = str(ticket.get("result") or "").lower()
+            stake = float(ticket.get("stake_ngn") or 0)
+            odds = float(ticket.get("total_odds") or 0)
+            if result == "win":
+                total += stake * (odds - 1.0)
+            elif result == "loss":
+                total -= stake
+            # void / push: 0
+        return total
+
+    def is_sportybet_daily_limit_hit(self, day: Optional[str] = None) -> bool:
+        from tt_elite_bot.notifier import site_session_date
+
+        day = day or site_session_date()
+        return self.get_meta(f"sportybet_daily_limit:{day}", "0") == "1"
+
+    def mark_sportybet_daily_limit(
+        self, *, day: Optional[str] = None, detail: str = ""
+    ) -> bool:
+        """
+        Mark SportyBet's daily/account limit as hit for ``day``.
+
+        Returns True when this is the first mark today (caller should alert).
+        """
+        from tt_elite_bot.notifier import site_session_date
+
+        day = day or site_session_date()
+        key = f"sportybet_daily_limit:{day}"
+        first = self.get_meta(key, "0") != "1"
+        self.set_meta(key, "1")
+        if detail:
+            self.set_meta(f"sportybet_daily_limit_detail:{day}", detail[:500])
+        self.set_meta(f"sportybet_daily_limit_at:{day}", _utc_now())
+        return first
+
+    def claim_once_per_day_alert(
+        self, kind: str, *, day: Optional[str] = None
+    ) -> bool:
+        """Return True once per ``kind`` per site day (caller should send alert)."""
+        from tt_elite_bot.notifier import site_session_date
+
+        day = day or site_session_date()
+        key = f"once_alert:{kind}:{day}"
+        if self.get_meta(key, "0") == "1":
+            return False
+        self.set_meta(key, "1")
+        return True
+
+    def daily_progress(
+        self,
+        *,
+        balance_ngn: Optional[float] = None,
+        settings: Any = None,
+    ) -> dict[str, Any]:
+        """Dashboard payload for daily bet count + profit-target progress."""
+        from tt_elite_bot.notifier import site_session_date
+
+        day = site_session_date(settings)
+        stats = self.get_daily_stats(day=day)
+        sod = self.get_start_of_day_balance(day=day)
+        pct = float(getattr(settings, "daily_profit_target_pct", 0) or 0) if settings else 0.0
+        ngn = float(getattr(settings, "daily_profit_target_ngn", 0) or 0) if settings else 0.0
+        max_bets = int(getattr(settings, "max_daily_bets", 0) or 0) if settings else 0
+        profit = None
+        if sod is not None and balance_ngn is not None:
+            profit = float(balance_ngn) - float(sod)
+        target_ngn = None
+        targets: list[float] = []
+        if sod is not None and pct > 0:
+            targets.append(float(sod) * pct)
+        if ngn > 0:
+            targets.append(ngn)
+        if targets:
+            target_ngn = min(targets)
+        reached = bool(
+            target_ngn is not None
+            and profit is not None
+            and profit + 1e-9 >= target_ngn
+        )
+        return {
+            "day": day,
+            "bets_count": int(stats["bets_count"]),
+            "max_daily_bets": max_bets,
+            "bets_unlimited": max_bets <= 0,
+            "start_of_day_balance_ngn": sod,
+            "current_balance_ngn": balance_ngn,
+            "day_profit_ngn": profit,
+            "day_settled_pnl_ngn": self.day_settled_pnl(day=day),
+            "daily_profit_target_pct": pct,
+            "daily_profit_target_ngn": ngn,
+            "effective_profit_target_ngn": target_ngn,
+            "profit_target_reached": reached,
+            "sportybet_daily_limit_hit": self.is_sportybet_daily_limit_hit(day=day),
+        }
 
     # --- duplicate locks ---
 

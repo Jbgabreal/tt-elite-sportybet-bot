@@ -36,6 +36,10 @@ REASON_PAUSED = "PAUSED"
 REASON_PLACE_FAILED = "PLACE_FAILED"
 REASON_ROW_NOT_FOUND = "ROW_NOT_FOUND"
 REASON_TRANSIENT = "TRANSIENT"
+REASON_DAILY_BET_CAP = "DAILY_BET_CAP"
+REASON_PROFIT_TARGET = "PROFIT_TARGET"
+# SportyBet account-level daily placement rejection (not the bot's own cap).
+REASON_SPORTYBET_DAILY_LIMIT = "sportybet_daily_limit"
 
 # Soft-fail cap: first failure + one next-scan retry, then day-block.
 TRANSIENT_SOFT_FAIL_LIMIT = 2
@@ -53,6 +57,19 @@ DEFAULT_PLACE_DECLINE_PATTERNS: tuple[str, ...] = (
     r"not available",
     r"cannot be combined",
     r"conflict",
+)
+
+# Generic SportyBet daily / account limit wording (exact copy unknown).
+DEFAULT_DAILY_LIMIT_PATTERNS: tuple[str, ...] = (
+    r"daily\s*(bet|wager|ticket|order)?\s*limit",
+    r"bet\s*limit",
+    r"maximum\s+(number\s+of\s+)?(bets|wagers|tickets|orders)",
+    r"\bmax(imum)?\s+(bets|wagers|tickets|orders)\b",
+    r"exceeded.*(bet|wager|ticket|order|daily).*(limit|maximum|max)",
+    r"(limit|maximum)\s+(exceeded|reached)",
+    # Generic keywords — avoid bare "exceeded" (Playwright timeouts).
+    r"\blimit\b",
+    r"\bmaximum\b",
 )
 
 _INFRA_PATTERNS: tuple[tuple[str, str], ...] = (
@@ -105,6 +122,14 @@ def classify_place_failure(reason: str) -> str:
     if not text:
         return REASON_PLACE_FAILED
     lower = text.lower()
+    if (
+        "max_daily_bets" in lower
+        or "daily_bet_cap" in lower
+        or "max daily bets" in lower
+    ):
+        return REASON_DAILY_BET_CAP
+    if "profit_target" in lower or "daily profit target" in lower:
+        return REASON_PROFIT_TARGET
     if text.upper().startswith("LEG_LOCKED") or "leg locked" in lower:
         return REASON_LEG_LOCKED
     if (
@@ -117,11 +142,19 @@ def classify_place_failure(reason: str) -> str:
         return REASON_ODDS_DRIFT
     if "duplicate" in lower and "lock" in lower:
         return REASON_DUPLICATE_LOCK
+    # Transient / infra before generic limit keywords so "Timeout … exceeded"
+    # is not mistaken for SportyBet's daily bet cap.
     if is_transient_failure_text(text):
         return REASON_TRANSIENT
     for code, pattern in _INFRA_PATTERNS:
         if re.search(pattern, text, flags=re.I):
             return code
+    if (
+        REASON_SPORTYBET_DAILY_LIMIT in lower
+        or "sportybet_daily_limit" in lower
+        or is_daily_limit_text(text)
+    ):
+        return REASON_SPORTYBET_DAILY_LIMIT
     if re.search(
         r"|".join(DEFAULT_PLACE_DECLINE_PATTERNS), text, flags=re.I
     ):
@@ -131,6 +164,32 @@ def classify_place_failure(reason: str) -> str:
         # ``is_row_not_found_failure`` for soft-retry handling.
         return REASON_PLACE_FAILED
     return REASON_PLACE_FAILED
+
+
+def is_daily_limit_text(
+    text: str,
+    *,
+    patterns: Sequence[str] | None = None,
+) -> bool:
+    """
+    True when toast/modal text looks like SportyBet's daily / account bet limit.
+
+    Exact SportyBet copy is unknown — match generic limit / maximum / exceeded
+    keywords (and stronger daily-bet phrases) and always preserve the raw text
+    at the call site.
+    """
+    body = (text or "").strip()
+    if not body:
+        return False
+    pats = (
+        list(patterns)
+        if patterns is not None
+        else list(DEFAULT_DAILY_LIMIT_PATTERNS)
+    )
+    if not pats:
+        return False
+    combined = "|".join(f"(?:{p})" for p in pats)
+    return bool(re.search(combined, body, flags=re.I))
 
 
 def is_row_not_found_failure(reason: str) -> bool:

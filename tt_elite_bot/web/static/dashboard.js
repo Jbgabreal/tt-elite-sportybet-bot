@@ -21,6 +21,9 @@
     "execution-mode",
     "stake-pct",
     "min-acca-odds",
+    "max-daily-bets",
+    "daily-profit-target-pct",
+    "daily-profit-target-ngn",
     "place-clean-singles",
     "prefer-two-folds",
     "skip-open-bets",
@@ -289,6 +292,16 @@
     if ($("min-acca-odds")) {
       $("min-acca-odds").value = settings.strategy.min_acca_odds ?? 2.0;
     }
+    if ($("max-daily-bets")) {
+      $("max-daily-bets").value = settings.strategy.max_daily_bets ?? 0;
+    }
+    if ($("daily-profit-target-pct")) {
+      const pct = Number(settings.strategy.daily_profit_target_pct || 0);
+      $("daily-profit-target-pct").value = pct > 0 ? (pct * 100) : 0;
+    }
+    if ($("daily-profit-target-ngn")) {
+      $("daily-profit-target-ngn").value = settings.strategy.daily_profit_target_ngn ?? 0;
+    }
     if ($("tournament-ids")) {
       const tids = settings.strategy.tournament_ids;
       $("tournament-ids").value = Array.isArray(tids) && tids.length
@@ -336,6 +349,43 @@
     `).join("");
   }
 
+  function renderDailyCaps(caps) {
+    const root = $("daily-caps-row");
+    if (!root) return;
+    const day = caps.day || "—";
+    const bets = caps.bets_count ?? 0;
+    const maxBets = caps.max_daily_bets ?? 0;
+    const betsLabel = caps.bets_unlimited || maxBets <= 0
+      ? `${bets} bets today (unlimited)`
+      : `${bets} / ${maxBets} bets today`;
+    const sod = caps.start_of_day_balance_ngn;
+    const profit = caps.day_profit_ngn;
+    const target = caps.effective_profit_target_ngn;
+    const pct = Number(caps.daily_profit_target_pct || 0);
+    const ngnTarget = Number(caps.daily_profit_target_ngn || 0);
+    const targetOn = pct > 0 || ngnTarget > 0;
+    let profitBadge = `<span class="badge muted">SoD ${naira(sod)}</span>`;
+    if (sod != null && profit != null) {
+      profitBadge += `<span class="badge ${profit >= 0 ? "ok" : "danger"}">Day P&amp;L ${naira(profit)}</span>`;
+    } else {
+      profitBadge += `<span class="badge muted">Day P&amp;L —</span>`;
+    }
+    if (targetOn) {
+      const reached = !!caps.profit_target_reached;
+      profitBadge += `<span class="badge ${reached ? "ok" : "muted"}">Target ${naira(target)}${reached ? " reached" : ""}</span>`;
+    } else {
+      profitBadge += `<span class="badge muted">Profit target off</span>`;
+    }
+    if (caps.sportybet_daily_limit_hit) {
+      profitBadge += `<span class="badge danger">SportyBet daily limit</span>`;
+    }
+    root.innerHTML = `
+      <span class="badge muted">${escapeHtml(day)}</span>
+      <span class="badge muted">${escapeHtml(betsLabel)}</span>
+      ${profitBadge}
+    `;
+  }
+
   /**
    * Update status chrome (session, kill switch, scan badge, countdown).
    * Settings form sync is opt-in so the 5s poll does not clobber unsaved edits.
@@ -370,6 +420,7 @@
       applySettings(status.settings);
     }
     renderBlocklist(status);
+    renderDailyCaps(status.daily_caps || {});
 
     const scan = status.scan;
     $("scan-badge").textContent = scan.phase || "idle";
@@ -738,6 +789,9 @@
         same_day_form_fail_closed: true,
         min_acca_odds: Number($("min-acca-odds") ? $("min-acca-odds").value : 2.0) || 2.0,
         preferred_acca_odds: 4.0,
+        max_daily_bets: Number($("max-daily-bets") ? $("max-daily-bets").value : 0) || 0,
+        daily_profit_target_pct: (Number($("daily-profit-target-pct") ? $("daily-profit-target-pct").value : 0) || 0) / 100,
+        daily_profit_target_ngn: Number($("daily-profit-target-ngn") ? $("daily-profit-target-ngn").value : 0) || 0,
         tournament_ids: ($("tournament-ids") ? $("tournament-ids").value : "36377,32129")
           .split(/[,;\s]+/)
           .map((s) => s.trim())
