@@ -47,7 +47,7 @@ def tmp_settings(tmp_path: Path) -> Settings:
         min_stake_ngn=100,
         max_stake_ngn=50_000,
         max_consecutive_losses=5,
-        max_daily_bets=20,
+        max_daily_bets=0,
         max_daily_loss_ngn=100_000,
         site_timezone="America/Toronto",
     )

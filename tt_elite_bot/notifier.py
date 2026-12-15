@@ -152,6 +152,24 @@ def site_tz_from_settings(settings: Optional[Settings] = None) -> tzinfo:
     return resolve_site_timezone(name)
 
 
+def site_session_date(
+    settings: Optional[Settings] = None,
+    *,
+    when: Optional[datetime] = None,
+) -> str:
+    """
+    Calendar day (YYYY-MM-DD) in the site timezone (default America/Toronto).
+
+    Used for daily bet caps, profit targets, and once-per-day alerts so the
+    bot day resets at local midnight on Bukola's machine, not UTC.
+    """
+    tz = site_tz_from_settings(settings)
+    now = when or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return now.astimezone(tz).date().isoformat()
+
+
 def parse_stored_timestamp(value: object) -> Optional[datetime]:
     """
     Parse a stored timestamp (UTC ISO from SQLite, or datetime) to aware UTC.

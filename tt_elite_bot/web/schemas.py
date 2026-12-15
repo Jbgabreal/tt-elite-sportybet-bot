@@ -65,6 +65,11 @@ class StrategySettingsOut(BaseModel):
     fade_cold_opp_net_max: int = -2
     same_day_form_fail_closed: bool = True
     max_consecutive_losses: int = 5
+    # 0 = unlimited bot-side daily placements.
+    max_daily_bets: int = 0
+    # Optional daily profit stop (0 = off). America/Toronto day.
+    daily_profit_target_pct: float = 0.0
+    daily_profit_target_ngn: float = 0.0
     # Exclude legs already in open/unsettled SportyBet bets when building.
     skip_legs_in_open_bets: bool = True
     # Skip book/place when kickoff is within this many minutes of now.
@@ -248,6 +253,24 @@ class TestSingleResponse(BaseModel):
     drift_reasons: list[str] = Field(default_factory=list)
 
 
+class DailyCapsOut(BaseModel):
+    """Daily bet-count + profit-target progress (America/Toronto calendar day)."""
+
+    day: str = ""
+    bets_count: int = 0
+    max_daily_bets: int = 0
+    bets_unlimited: bool = True
+    start_of_day_balance_ngn: Optional[float] = None
+    current_balance_ngn: Optional[float] = None
+    day_profit_ngn: Optional[float] = None
+    day_settled_pnl_ngn: float = 0.0
+    daily_profit_target_pct: float = 0.0
+    daily_profit_target_ngn: float = 0.0
+    effective_profit_target_ngn: Optional[float] = None
+    profit_target_reached: bool = False
+    sportybet_daily_limit_hit: bool = False
+
+
 class StatusOut(BaseModel):
     session: SessionStatusOut
     kill_switch: KillSwitchOut
@@ -260,6 +283,7 @@ class StatusOut(BaseModel):
     leg_blocklist: list[LegBlockOut] = Field(default_factory=list)
     auto_place_paused: bool = False
     auto_place_pause_reason: str = ""
+    daily_caps: DailyCapsOut = Field(default_factory=DailyCapsOut)
     # User-facing clocks use SITE_TIMEZONE; storage remains UTC.
     site_timezone: str = "America/Toronto"
     site_timezone_abbr: str = "EST"
