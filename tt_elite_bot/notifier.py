@@ -124,6 +124,116 @@ def site_tz_from_settings(settings: Optional[Settings] = None) -> tzinfo:
     return resolve_site_timezone(name)
 
 
+def parse_stored_timestamp(value: object) -> Optional[datetime]:
+    """
+    Parse a stored timestamp (UTC ISO from SQLite, or datetime) to aware UTC.
+
+    Naive values are treated as UTC. Returns None when unparseable.
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = value
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def to_site_datetime(
+    value: object,
+    *,
+    settings: Optional[Settings] = None,
+    tz: Optional[tzinfo] = None,
+) -> Optional[datetime]:
+    """Convert a stored UTC timestamp to the site timezone (DST-aware)."""
+    utc = parse_stored_timestamp(value)
+    if utc is None:
+        return None
+    site = tz or site_tz_from_settings(settings)
+    return utc.astimezone(site)
+
+
+def site_timezone_abbr(
+    *,
+    settings: Optional[Settings] = None,
+    tz: Optional[tzinfo] = None,
+    at: Optional[datetime] = None,
+) -> str:
+    """Short zone label such as EST / EDT for the site timezone at ``at``."""
+    site = tz or site_tz_from_settings(settings)
+    moment = at
+    if moment is None:
+        moment = datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    local = moment.astimezone(site)
+    abbr = (local.tzname() or local.strftime("%Z") or "").strip()
+    if abbr:
+        return abbr
+    # Fixed-offset fallback (no tzdata): derive UTC±N style label.
+    off = local.utcoffset()
+    if off is None:
+        return ""
+    hours = int(off.total_seconds() // 3600)
+    return f"UTC{hours:+d}"
+
+
+def format_site_timestamp(
+    value: object,
+    *,
+    settings: Optional[Settings] = None,
+    tz: Optional[tzinfo] = None,
+    with_date: bool = False,
+    with_seconds: bool = True,
+    with_zone: bool = True,
+) -> str:
+    """
+    Human-facing clock in SITE_TIMEZONE.
+
+    Examples: ``05:53:30 EST``, ``2026-12-15 05:53:30 EST``.
+    Empty string when ``value`` cannot be parsed.
+    """
+    local = to_site_datetime(value, settings=settings, tz=tz)
+    if local is None:
+        return ""
+    if with_date:
+        body = local.strftime("%Y-%m-%d %H:%M:%S" if with_seconds else "%Y-%m-%d %H:%M")
+    else:
+        body = local.strftime("%H:%M:%S" if with_seconds else "%H:%M")
+    if not with_zone:
+        return body
+    abbr = site_timezone_abbr(settings=settings, tz=tz, at=local)
+    return f"{body} {abbr}".strip()
+
+
+def format_site_iso(
+    value: object,
+    *,
+    settings: Optional[Settings] = None,
+    tz: Optional[tzinfo] = None,
+) -> Optional[str]:
+    """
+    ISO-8601 timestamp in the site timezone with UTC offset.
+
+    Keeps API clients able to parse absolute time while displaying local clock
+    via ``HH:MM:SS`` slicing. Returns None when unparseable.
+    """
+    local = to_site_datetime(value, settings=settings, tz=tz)
+    if local is None:
+        return None
+    return local.isoformat()
+
+
 def _resolve_kickoff_tz(
     tz: Optional[tzinfo],
     now: Optional[datetime],
@@ -617,6 +727,14 @@ class TelegramNotifier:
                 f"Bet type: <code>{bet_type}</code>",
                 f"Total odds: <b>{ticket.total_odds:.2f}</b>",
                 f"Ticket: {ticket.label}",
+                (
+                    "Time: "
+                    + format_site_timestamp(
+                        datetime.now(timezone.utc),
+                        settings=self.settings,
+                        with_date=True,
+                    )
+                ),
                 "",
                 "<b>Legs</b>:",
             ]

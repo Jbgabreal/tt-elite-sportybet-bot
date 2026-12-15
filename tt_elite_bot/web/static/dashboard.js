@@ -12,6 +12,8 @@
   /** Defer scan-result re-render while Place Bet modal is open. */
   let deferredScanRefresh = false;
   let dataRefreshInFlight = false;
+  /** Short SITE_TIMEZONE label from /api/status (EST / EDT). */
+  let siteTzAbbr = "EST";
 
   const SETTINGS_FIELD_IDS = [
     "auto-scan",
@@ -317,8 +319,8 @@
     root.innerHTML = items.map((b) => `
       <div class="watch-card">
         <strong>${escapeHtml(b.match_key)}</strong>
-        <div class="meta">${escapeHtml(b.source)} · ${escapeHtml(b.created_at || "")}</div>
-        <div class="hint">${escapeHtml(b.reason || "")}${b.expires_at ? ` · expires ${escapeHtml(b.expires_at)}` : ""}</div>
+        <div class="meta">${escapeHtml(b.source)} · ${escapeHtml(formatSiteClock(b.created_at) || b.created_at || "")}</div>
+        <div class="hint">${escapeHtml(b.reason || "")}${b.expires_at ? ` · expires ${escapeHtml(formatSiteClock(b.expires_at) || b.expires_at)}` : ""}</div>
       </div>
     `).join("");
   }
@@ -365,12 +367,18 @@
     $("scan-spinner").classList.toggle("on", !!scan.running);
     $("btn-scan").disabled = !!scan.running;
 
+    if (status.site_timezone_abbr) {
+      siteTzAbbr = status.site_timezone_abbr;
+    }
     if (status.auto_scan_next_at && status.settings.auto_scan_enabled) {
       const next = new Date(status.auto_scan_next_at);
       const secs = Math.max(0, Math.round((next - Date.now()) / 1000));
       const m = Math.floor(secs / 60);
       const s = secs % 60;
-      $("auto-countdown").textContent = `Next run in ${m}m ${String(s).padStart(2, "0")}s`;
+      const clock = formatSiteClock(status.auto_scan_next_at);
+      $("auto-countdown").textContent = clock
+        ? `Next run in ${m}m ${String(s).padStart(2, "0")}s · ${clock}`
+        : `Next run in ${m}m ${String(s).padStart(2, "0")}s`;
     } else {
       $("auto-countdown").textContent = status.settings.auto_scan_enabled ? "Scheduling…" : "Auto-scan off";
     }
@@ -478,7 +486,7 @@
             <div class="acca-head">
               <div>
                 <div class="code">${kindBadge}${escapeHtml(t.booking_code || "————")}</div>
-                <div class="meta">${escapeHtml(t.status)} · ${escapeHtml(t.result || "open")} · ${naira(t.stake_ngn)} @ ${Number(t.total_odds).toFixed(2)}</div>
+                <div class="meta">${escapeHtml(t.status)} · ${escapeHtml(t.result || "open")} · ${naira(t.stake_ngn)} @ ${Number(t.total_odds).toFixed(2)}${t.placed_at_display || t.placed_at ? ` · ${escapeHtml(t.placed_at_display || formatSiteClock(t.placed_at))}` : ""}</div>
               </div>
               ${t.status === "open" ? `
                 <div class="actions">
@@ -508,6 +516,16 @@
     }
   }
 
+  function formatSiteClock(isoOrDisplay) {
+    if (!isoOrDisplay) return "";
+    const text = String(isoOrDisplay);
+    // Prefer API display like "05:53:30 EST"; else slice HH:MM:SS from local ISO.
+    if (/^\d{2}:\d{2}/.test(text) && text.length <= 16) return text;
+    const m = text.match(/T(\d{2}:\d{2}:\d{2})/);
+    if (m) return `${m[1]} ${siteTzAbbr}`.trim();
+    return "";
+  }
+
   function renderActivity(items) {
     const root = $("activity-log");
     if (!items || !items.length) {
@@ -516,7 +534,8 @@
     }
     root.innerHTML = items.slice(0, 80).map((it) => {
       const cls = it.level === "error" ? "error" : it.level === "warning" ? "warn" : "";
-      return `<div class="row ${cls}">[${escapeHtml((it.created_at || "").slice(11, 19))}] ${escapeHtml(it.category)} · ${escapeHtml(it.message)}</div>`;
+      const clock = it.created_at_display || formatSiteClock(it.created_at) || "——:——:——";
+      return `<div class="row ${cls}">[${escapeHtml(clock)}] ${escapeHtml(it.category)} · ${escapeHtml(it.message)}</div>`;
     }).join("");
   }
 

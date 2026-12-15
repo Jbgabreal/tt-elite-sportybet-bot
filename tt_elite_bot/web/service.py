@@ -14,7 +14,14 @@ from tt_elite_bot.config import ExecutionMode, Settings, load_settings
 from tt_elite_bot.guardrails import Guardrails
 from tt_elite_bot.h2h import H2HClient
 from tt_elite_bot.ledger import Ledger
-from tt_elite_bot.notifier import TelegramNotifier, match_too_close_to_start
+from tt_elite_bot.notifier import (
+    TelegramNotifier,
+    format_site_iso,
+    format_site_timestamp,
+    match_too_close_to_start,
+    site_timezone_abbr,
+    site_tz_from_settings,
+)
 from tt_elite_bot.telegram_commands import TelegramCommandPoller
 from tt_elite_bot.placement import (
     REASON_DUPLICATE_LOCK,
@@ -88,6 +95,15 @@ def _utc_now() -> datetime:
 
 def _iso(dt: Optional[datetime]) -> Optional[str]:
     return dt.isoformat() if dt else None
+
+
+def _site_iso(
+    value: object,
+    *,
+    settings: Optional[Settings] = None,
+) -> Optional[str]:
+    """Convert a stored/UTC timestamp to site-local ISO with offset for APIs."""
+    return format_site_iso(value, settings=settings)
 
 
 class DashboardService:
@@ -568,13 +584,26 @@ class DashboardService:
                     )
                 )
             )
+            eff = self.effective_settings()
+            scan = self._scan
+            # Present scan / schedule clocks in SITE_TIMEZONE (UTC stays in DB).
+            scan_out = scan.model_copy(
+                update={
+                    "started_at": _site_iso(scan.started_at, settings=eff)
+                    or scan.started_at,
+                    "finished_at": _site_iso(scan.finished_at, settings=eff)
+                    or scan.finished_at,
+                }
+            )
             blocks = [
                 LegBlockOut(
                     match_key=row["match_key"],
                     reason=row["reason"],
                     source=row["source"],
-                    created_at=row.get("created_at") or "",
-                    expires_at=row.get("expires_at"),
+                    created_at=_site_iso(row.get("created_at"), settings=eff)
+                    or (row.get("created_at") or ""),
+                    expires_at=_site_iso(row.get("expires_at"), settings=eff)
+                    or row.get("expires_at"),
                     session_date=row.get("session_date") or "",
                 )
                 for row in self.ledger.get_leg_blocks()
@@ -594,13 +623,20 @@ class DashboardService:
                 ),
                 telegram=TelegramStatusOut(configured=configured),
                 settings=settings,
-                scan=self._scan,
-                auto_scan_next_at=_iso(self._auto_scan_next_at),
+                scan=scan_out,
+                auto_scan_next_at=_site_iso(self._auto_scan_next_at, settings=eff)
+                or _iso(self._auto_scan_next_at),
                 balance_ngn=self._balance_ngn,
                 next_stake_ngn=self._next_stake(self._balance_ngn),
                 leg_blocklist=blocks,
                 auto_place_paused=self.ledger.is_auto_place_paused(),
                 auto_place_pause_reason=self.ledger.get_auto_place_pause_reason(),
+                site_timezone=(
+                    str(getattr(eff, "site_timezone", "") or "").strip()
+                    or getattr(site_tz_from_settings(eff), "key", "")
+                    or "America/Toronto"
+                ),
+                site_timezone_abbr=site_timezone_abbr(settings=eff),
             )
 
     # ------------------------------------------------------------------ login / refresh
@@ -2748,11 +2784,40 @@ class DashboardService:
         self.ledger.log_activity(msg, category="settle")
         return MessageOut(ok=True, message=msg)
 
+    def _localize_history_row(self, row: dict[str, Any]) -> dict[str, Any]:
+        """Rewrite common timestamp keys to site-local ISO (UTC stays in DB)."""
+        settings = self.effective_settings()
+        out = dict(row)
+        for key in (
+            "created_at",
+            "placed_at",
+            "settled_at",
+            "expires_at",
+            "started_at",
+            "finished_at",
+        ):
+            if key in out and out[key]:
+                raw = out[key]
+                localized = _site_iso(raw, settings=settings)
+                if localized:
+                    out[key] = localized
+                    out[f"{key}_display"] = format_site_timestamp(
+                        raw, settings=settings, with_date=False
+                    )
+        return out
+
     def get_history(self) -> HistoryOut:
         return HistoryOut(
-            tickets=self.ledger.list_tickets(),
-            scorelines=self.ledger.list_scorelines(),
-            scans=self.ledger.list_scans(),
+            tickets=[
+                self._localize_history_row(t) for t in self.ledger.list_tickets()
+            ],
+            scorelines=[
+                self._localize_history_row(s)
+                for s in self.ledger.list_scorelines()
+            ],
+            scans=[
+                self._localize_history_row(s) for s in self.ledger.list_scans()
+            ],
             pnl=self.ledger.pnl_summary(),
             leg_stats=self.ledger.logged_leg_stats(),
         )
@@ -2771,7 +2836,19 @@ class DashboardService:
         return MessageOut(ok=True, message=msg)
 
     def get_activity(self, limit: int = 100) -> ActivityOut:
-        return ActivityOut(items=self.ledger.list_activity(limit=limit))
+        settings = self.effective_settings()
+        items: list[dict[str, Any]] = []
+        for row in self.ledger.list_activity(limit=limit):
+            item = dict(row)
+            raw = item.get("created_at")
+            localized = _site_iso(raw, settings=settings)
+            if localized:
+                item["created_at"] = localized
+            item["created_at_display"] = format_site_timestamp(
+                raw, settings=settings, with_date=False
+            )
+            items.append(item)
+        return ActivityOut(items=items)
 
     # ------------------------------------------------------------------ auto-scan
 

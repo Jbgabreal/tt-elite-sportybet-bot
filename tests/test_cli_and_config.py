@@ -51,10 +51,18 @@ def test_reset_kill_switch(tmp_path: Path, monkeypatch) -> None:
 
 def test_default_mode_is_dry_run(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("MODE", raising=False)
+    # Isolate from Bukola's runtime .env (STAKE_PCT=0.05 etc.).
+    monkeypatch.delenv("STAKE_PCT", raising=False)
     monkeypatch.setenv("SQLITE_PATH", str(tmp_path / "x.db"))
     monkeypatch.setenv("USER_DATA_DIR", str(tmp_path / "p"))
     monkeypatch.setenv("ARTIFACTS_DIR", str(tmp_path / "a"))
-    s = load_settings()
+    s = load_settings(
+        stake_pct=0.025,
+        mode="dry_run",
+        sqlite_path=tmp_path / "x.db",
+        user_data_dir=tmp_path / "p",
+        artifacts_dir=tmp_path / "a",
+    )
     assert s.mode == ExecutionMode.DRY_RUN
     assert s.max_stake_ngn == 50_000
     assert s.max_consecutive_losses == 5
@@ -71,6 +79,10 @@ def test_default_mode_is_dry_run(tmp_path: Path, monkeypatch) -> None:
     assert "Book Bet" in s.book_bet_labels_list()
     assert "Book a Bet" in s.book_bet_labels_list()
     assert "Booking Code" in s.booking_code_labels_list()
+    # Code default remains 2.5% even when a machine .env overrides runtime.
+    from tt_elite_bot.config import Settings
+
+    assert abs(float(Settings.model_fields["stake_pct"].default) - 0.025) < 1e-9
 
 
 def test_parse_ngn_balance() -> None:
