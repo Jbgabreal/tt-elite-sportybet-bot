@@ -242,6 +242,9 @@ class StatusOut(BaseModel):
     leg_blocklist: list[LegBlockOut] = Field(default_factory=list)
     auto_place_paused: bool = False
     auto_place_pause_reason: str = ""
+    # User-facing clocks use SITE_TIMEZONE; storage remains UTC.
+    site_timezone: str = "America/Toronto"
+    site_timezone_abbr: str = "EST"
 
 
 class HistoryOut(BaseModel):

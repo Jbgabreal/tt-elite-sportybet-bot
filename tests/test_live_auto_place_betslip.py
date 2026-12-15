@@ -462,14 +462,18 @@ class TestLiveAutoPlaceOnScan:
         )
         service.start_scan(background=False)
         assert drv.book_calls == 0  # live never clicks Book Bet
-        assert drv.place_calls == 1
+        # Singles-first (#33): 2 clean legs → 2 singles + 1 acca.
+        assert drv.place_calls == 3
         tickets = [t for t in service.ledger.list_tickets() if t["mode"] == "live"]
-        assert len(tickets) == 1
-        assert tickets[0]["booking_code"] == "LV1234"
+        assert len(tickets) == 3
+        assert all(t["booking_code"] == "LV1234" for t in tickets)
+        assert {t.get("bet_type") for t in tickets} == {"single", "acca"}
         result = service.get_scan_result()
         assert result.accas
-        assert result.accas[0].placed is True
-        assert result.accas[0].place_mode == "live"
+        assert any(a.placed for a in result.accas)
+        assert all(
+            a.place_mode == "live" for a in result.accas if a.placed
+        )
 
     def test_live_auto_place_idempotent_against_duplicate(
         self, live_env, monkeypatch
@@ -503,15 +507,15 @@ class TestLiveAutoPlaceOnScan:
             "tt_elite_bot.web.service.evaluate_window", fake_eval
         )
         service.start_scan(background=False)
-        assert drv.place_calls == 1
+        assert drv.place_calls == 3  # 2 singles + 1 acca
 
-        # Second scan with the same match set must hit the duplicate lock.
+        # Second scan with the same match set must hit bet-type duplicate locks.
         service.start_scan(background=False)
-        assert drv.place_calls == 1  # no second live place
+        assert drv.place_calls == 3  # no additional live places
         live_tickets = [
             t for t in service.ledger.list_tickets() if t["mode"] == "live"
         ]
-        assert len(live_tickets) == 1
+        assert len(live_tickets) == 3
 
 
 class TestSerializeWatchDedupesClean:

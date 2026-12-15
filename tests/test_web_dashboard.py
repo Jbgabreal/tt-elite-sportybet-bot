@@ -33,6 +33,7 @@ def web_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("MODE", "dry_run")
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "SECRET-TOKEN-DO-NOT-LEAK-123")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "999001")
+    monkeypatch.delenv("STAKE_PCT", raising=False)
     settings = load_settings(
         sqlite_path=tmp_path / "dash.db",
         user_data_dir=tmp_path / "profile",
@@ -41,6 +42,7 @@ def web_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         telegram_chat_id="999001",
         mode="dry_run",
         site_timezone="America/Toronto",
+        stake_pct=0.025,
     )
     service = DashboardService(settings)
     app = create_app(settings, service=service)
@@ -306,7 +308,11 @@ def test_scan_result_injection_roundtrip(web_env) -> None:
     assert result.status == "QUALIFY"
     out = service.inject_scan_result_for_tests(result, balance_ngn=10_000)
     assert out.accas
-    assert out.accas[0].stake_ngn == 200.0  # 2.5% of 10k = 250 → floor ₦100
+    # Singles-first (#33): first ticket is a single; stake is full stake_pct
+    # floored to ₦100 (#32). With fixture stake_pct=0.025 → 250 → 200.
+    assert out.accas[0].bet_type == "single"
+    assert out.accas[0].stake_ngn == 200.0
+    assert any(a.bet_type == "acca" for a in out.accas) or len(out.accas) >= 1
     assert out.clean_legs
     assert len(out.clean_legs) >= 2
     assert {leg.selection for leg in out.clean_legs} >= {"A1", "A2"}

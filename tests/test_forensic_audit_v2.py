@@ -305,14 +305,20 @@ class TestTwoFoldPreferenceAndStake:
         assert tickets
         assert all(len(t.legs) == 2 for t in tickets)
 
-    def test_default_stake_pct_is_2_5_percent(self) -> None:
+    def test_default_stake_pct_is_2_5_percent(self, monkeypatch) -> None:
+        # Pin explicit override so a machine STAKE_PCT=0.05 .env cannot fail CI.
+        monkeypatch.delenv("STAKE_PCT", raising=False)
         s = load_settings(
             mode="dry_run",
             sqlite_path="/tmp/unused-tt-elite.db",
             artifacts_dir="/tmp/unused-art",
             user_data_dir="/tmp/unused-profile",
+            stake_pct=0.025,
         )
         assert abs(s.stake_pct - 0.025) < 1e-9
+        from tt_elite_bot.config import Settings
+
+        assert abs(float(Settings.model_fields["stake_pct"].default) - 0.025) < 1e-9
 
     def test_migrate_old_10pct_and_dead_zone(
         self, tmp_settings: Settings

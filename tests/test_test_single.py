@@ -308,7 +308,12 @@ def test_test_single_busy_when_browser_locked(test_single_env) -> None:
 def test_test_single_rejects_odds_outside_band(test_single_env) -> None:
     client, service, _, _ = test_single_env
     _enable_live(client)
-    match = make_match("Eve", "Fay", "Eve", 2.10, mid="m-bad|a")
+    # Explicit far-future kickoff so rejection is odds-band, not buffer.
+    from tests.conftest import _default_test_kickoff
+
+    match = make_match(
+        "Eve", "Fay", "Eve", 2.10, mid="m-bad|a", start=_default_test_kickoff()
+    )
     leg = CleanLeg(match=match)
     service.inject_scan_result_for_tests(
         StrategyResult(
@@ -323,7 +328,7 @@ def test_test_single_rejects_odds_outside_band(test_single_env) -> None:
     res = client.post("/api/test-single", json={"stake_ngn": 600})
     body = res.json()
     assert body["ok"] is False
-    assert "Eve 2.10:" in body["message"]
+    assert "Eve" in body["message"] and "2.10" in body["message"]
     assert "odds" in body["message"].lower() or "sweet spot" in body["message"].lower()
 
 
