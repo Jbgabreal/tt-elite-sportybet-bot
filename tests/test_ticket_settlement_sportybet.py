@@ -13,11 +13,14 @@ from tt_elite_bot.bet_history import (
     HistoryTicket,
     HistoryTicketLeg,
     explain_prematch_list_row,
+    extract_sportybet_ticket_id_from_modal,
     find_open_tickets_for_list_row,
+    is_placeholder_ticket_id,
     match_history_ticket,
     parse_bet_history_list_rows,
     parse_bet_history_tickets,
     should_fetch_next_list_page,
+    ticket_display_label,
 )
 from tt_elite_bot.config import Settings
 from tt_elite_bot.h2h import H2HClient, PongdataScoreline
@@ -1023,3 +1026,181 @@ def test_pipeline_settles_tpx2yx_won_from_detail(
     )
     assert "SportyBet" in activity
     assert "746218" in activity or "settlement" in activity.lower()
+
+
+def test_m_order_list_live_fixture_parses_separate_rows() -> None:
+    """Real div.m-order-list cards → distinct rows with time/type/status/legs/stake."""
+    rows = parse_bet_history_list_rows(_load("settled_m_order_list_live.html"))
+    assert len(rows) == 5
+    by_time = {r.placed_hint.strip(): r for r in rows}
+
+    tpx = by_time["15/12/2026 12:05"]
+    assert tpx.bet_type == "multiple"
+    assert tpx.status == "won"
+    assert tpx.stake_ngn == 6600.0
+    assert tpx.payout_ngn == 17378.41
+    assert len(tpx.fixtures) == 2
+    assert tpx.surname_set() == frozenset(
+        {"glanowski", "schaniel", "strejc", "flicek"}
+    )
+
+    strejc = by_time["15/12/2026 12:04"]
+    assert strejc.bet_type == "single"
+    assert strejc.status == "won"
+    assert strejc.stake_ngn == 7000.0
+    assert strejc.payout_ngn == 11620.0
+
+    tkocz = by_time["15/12/2026 12:50"]
+    assert tkocz.status == "won" and tkocz.stake_ngn == 7700.0
+
+    krcil = by_time["15/12/2026 13:21"]
+    assert krcil.status == "lost" and krcil.stake_ngn == 7400.0
+
+    acca_lost = by_time["15/12/2026 13:22"]
+    assert acca_lost.bet_type == "multiple"
+    assert acca_lost.status == "lost"
+    assert acca_lost.stake_ngn == 7000.0
+    assert acca_lost.surname_set() == frozenset(
+        {"krcil", "chmelicek", "tkocz", "pytlas"}
+    )
+
+
+def test_tpx2yx_matches_m_order_list_1205_card(
+    tmp_settings: Settings,
+) -> None:
+    rows = parse_bet_history_list_rows(_load("settled_m_order_list_live.html"))
+    open_ticket = {
+        "ticket_id": "local-tpx",
+        "booking_code": "TPX2YX",
+        "stake_ngn": 6600.0,
+        "bet_type": BET_TYPE_ACCA,
+        "placed_at": _placed_iso("15/12/2026 12:05"),
+        "legs": [
+            {
+                "game_id": "29239",
+                "player_a": "Glanowski, Waldemar",
+                "player_b": "Schaniel, Krzysztof",
+                "selection": "Schaniel, Krzysztof",
+                "side_index": 1,
+            },
+            {
+                "game_id": "43033",
+                "player_a": "Strejc, Filip",
+                "player_b": "Flicek, Tomas",
+                "selection": "Strejc, Filip",
+                "side_index": 0,
+            },
+        ],
+    }
+    won = next(r for r in rows if r.placed_hint.startswith("15/12/2026 12:05"))
+    diag = explain_prematch_list_row(won, open_ticket, settings=tmp_settings)
+    assert diag["matched"] is True, diag["summary"]
+    hits = find_open_tickets_for_list_row(
+        won, [open_ticket], settings=tmp_settings
+    )
+    assert len(hits) == 1
+
+
+def test_ticket_id_capture_rejects_fixture_game_ids() -> None:
+    modal_ok = "Bet Successful\nTicket Details (ID: 746218)\nShare code TPX2YX"
+    assert (
+        extract_sportybet_ticket_id_from_modal(
+            modal_ok, reject_ids=["29239", "43033"]
+        )
+        == "746218"
+    )
+    # Loose listing text must not be accepted (no Ticket Details / Ticket ID).
+    listing = "Glanowski v Schaniel\nID: 25296\nID: 22856"
+    assert extract_sportybet_ticket_id_from_modal(listing) is None
+    # Even with Ticket ID wording, reject when equal to a leg game id.
+    bad = "Ticket ID: 25296"
+    assert (
+        extract_sportybet_ticket_id_from_modal(
+            bad, reject_ids=["25296", "29239"]
+        )
+        is None
+    )
+
+
+def test_clears_sportybet_ticket_id_equal_to_leg_game_id(
+    tmp_settings: Settings, ledger: Ledger
+) -> None:
+    ledger.record_open_ticket(
+        "t-bad-id",
+        booking_code="NWJ9YE",
+        total_odds=1.7,
+        stake_ngn=1000,
+        legs=[
+            {
+                "game_id": "25296",
+                "player_a": "A",
+                "player_b": "B",
+                "selection": "A",
+                "side_index": 0,
+                "odds": 1.7,
+                "start_time": _past(1, tmp_settings),
+            }
+        ],
+        mode="live",
+        bet_type=BET_TYPE_SINGLE,
+        sportybet_ticket_id="25296",  # wrongly captured fixture id
+    )
+    # Re-open ledger on same DB path to re-run migration helper.
+    ledger2 = Ledger(tmp_settings.sqlite_path)
+    ticket = next(t for t in ledger2.list_tickets() if t["ticket_id"] == "t-bad-id")
+    assert ticket.get("sportybet_ticket_id") in (None, "")
+
+
+def test_placeholder_and_no_code_tickets_match_by_fixtures(
+    tmp_settings: Settings, ledger: Ledger
+) -> None:
+    """UUID placeholder / missing booking code still settle via Game IDs."""
+    uuid = "e510e091-aaaa-bbbb-cccc-ddddeeeeffff"
+    assert is_placeholder_ticket_id(uuid)
+    assert "placeholder" in ticket_display_label(
+        {"ticket_id": uuid, "booking_code": None}
+    )
+
+    history = parse_bet_history_tickets(_load("settled_detail_tpx2yx_won.html"))
+    ledger.record_open_ticket(
+        uuid,
+        booking_code=None,
+        total_odds=2.56,
+        stake_ngn=6600,
+        legs=[
+            {
+                "game_id": "29239",
+                "player_a": "Glanowski, Jakub",
+                "player_b": "Schaniel, Tomasz",
+                "selection": "Schaniel, Tomasz",
+                "side_index": 1,
+                "odds": 1.54,
+                "start_time": _past(1, tmp_settings),
+            },
+            {
+                "game_id": "43033",
+                "player_a": "Strejc, Martin",
+                "player_b": "Flicek, Petr",
+                "selection": "Strejc, Martin",
+                "side_index": 0,
+                "odds": 1.66,
+                "start_time": _past(1, tmp_settings),
+            },
+        ],
+        mode="live",
+        bet_type=BET_TYPE_ACCA,
+    )
+    with ledger._conn() as conn:
+        conn.execute(
+            "UPDATE tickets SET placed_at = ? WHERE ticket_id = ?",
+            (_placed_iso("15/12/2026 12:05"), uuid),
+        )
+    result = ledger.settle_tickets_from_sportybet(
+        history, settings=tmp_settings
+    )
+    assert result["tickets"] == 1
+    ticket = next(t for t in ledger.list_tickets() if t["ticket_id"] == uuid)
+    assert ticket["status"] == "settled"
+    assert ticket["result"] == "win"
+    assert ticket["sportybet_ticket_id"] == "746218"
+    assert ticket.get("booking_code") in (None, "")

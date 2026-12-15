@@ -375,6 +375,62 @@ def local_ticket_player_surname_set(
     return player_surname_set(local_ticket_player_names(open_ticket))
 
 
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.I,
+)
+
+
+def is_placeholder_ticket_id(ticket_id: object) -> bool:
+    """True for UUID-shaped local ids (not SportyBet booking codes)."""
+    text = str(ticket_id or "").strip()
+    return bool(text and _UUID_RE.fullmatch(text))
+
+
+def extract_sportybet_ticket_id_from_modal(
+    text: str,
+    *,
+    reject_ids: Optional[Sequence[str]] = None,
+) -> Optional[str]:
+    """
+    Extract Ticket Details ID from success-modal text only.
+
+    Rejects bare ``ID: NNNN`` (listing fixture ids) and any id in
+    ``reject_ids`` (typically the placed legs' game ids).
+    """
+    body = text or ""
+    rejected = {str(x).strip() for x in (reject_ids or []) if str(x).strip()}
+    patterns = (
+        r"Ticket\s*Details\s*\(\s*ID\s*:\s*(\d{4,})\s*\)",
+        r"Ticket\s*ID\s*[:#]?\s*(\d{4,})",
+    )
+    for pat in patterns:
+        m = re.search(pat, body, flags=re.I)
+        if not m:
+            continue
+        tid = m.group(1).strip()
+        if tid in rejected:
+            continue
+        return tid
+    return None
+
+
+def ticket_display_label(open_ticket: dict[str, Any]) -> str:
+    """
+    Human label for logs: real booking code when present, else a clear
+    placeholder / no-code marker — never pretends a UUID is a booking code.
+    """
+    code = str(open_ticket.get("booking_code") or "").strip()
+    if code and code.lower() not in {"unknown", "none", "null"}:
+        return code
+    tid = str(open_ticket.get("ticket_id") or "").strip()
+    if is_placeholder_ticket_id(tid):
+        return f"placeholder:{tid[:8]}"
+    if tid:
+        return f"no-code:{tid}"
+    return "no-code"
+
+
 def local_ticket_bet_type(open_ticket: dict[str, Any]) -> str:
     raw = str(open_ticket.get("bet_type") or "").strip().lower()
     if raw in {"acca", "accumulator", "multiple", "multi"}:
@@ -464,12 +520,27 @@ def _split_list_rows(text: str) -> list[str]:
     body = (text or "").strip()
     if not body:
         return []
-    # Prefer explicit list-row markers from fixtures / DOM scrapes.
-    for marker in (
-        r'(?=<div[^>]+class=["\'][^"\']*(?:bet-item|bet-row|BetItem|ticket-card))',
-        r'(?=<li[^>]+class=["\'][^"\']*(?:bet-item|bet-row))',
-    ):
-        parts = re.split(marker, body, flags=re.I)
+    # Only split on a marker when that class actually appears — otherwise
+    # re.split returns the whole page as one part and _looks_like_list_row
+    # accepts it (multiple datetimes / stakes), collapsing every card.
+    marker_specs = (
+        (
+            r'class=["\'][^"\']*\bm-order-list\b',
+            r'(?=<div[^>]+class=["\'][^"\']*\bm-order-list\b)',
+        ),
+        (
+            r'class=["\'][^"\']*(?:bet-item|bet-row|BetItem|ticket-card)',
+            r'(?=<div[^>]+class=["\'][^"\']*(?:bet-item|bet-row|BetItem|ticket-card))',
+        ),
+        (
+            r'class=["\'][^"\']*(?:bet-item|bet-row)',
+            r'(?=<li[^>]+class=["\'][^"\']*(?:bet-item|bet-row))',
+        ),
+    )
+    for present_re, split_re in marker_specs:
+        if not re.search(present_re, body, flags=re.I):
+            continue
+        parts = re.split(split_re, body, flags=re.I)
         rows = [p.strip() for p in parts if _looks_like_list_row(p)]
         if len(rows) >= 1:
             return rows
@@ -483,11 +554,115 @@ def _split_list_rows(text: str) -> list[str]:
             chunk = body[start:end].strip()
             if _looks_like_list_row(chunk):
                 rows.append(chunk)
+        # Never collapse multi-datetime pages into a single row.
         return rows
-    if matches:
+    if len(matches) == 1:
         chunk = body[matches[0].start() :].strip()
         return [chunk] if _looks_like_list_row(chunk) else []
     return []
+
+
+def _parse_m_order_list_card(html: str, *, row_index: int = 0) -> Optional[HistoryListRow]:
+    """
+    Structured parse of one live ``div.m-order-list`` card.
+
+    time ← span.m-order-left; type ← span.m-order-type; status ←
+    span.m-order-status[data-cms-key]; legs ← div.m-order-vs; stake ←
+    .m-order-total-stake .stake; return ← .m-order-total-return .stake.
+    """
+    chunk = html or ""
+    # Require real class hooks — title text may mention "m-order-list".
+    if not re.search(
+        r'class=["\'][^"\']*\bm-order-(?:list|header|left|type|status)\b',
+        chunk,
+        flags=re.I,
+    ):
+        return None
+    placed_hint = ""
+    pm = re.search(
+        r'class=["\'][^"\']*m-order-left[^"\']*["\'][^>]*>\s*([^<]+)',
+        chunk,
+        flags=re.I,
+    )
+    if pm:
+        placed_hint = _clean_name(pm.group(1))
+        dt = _PLACED_DT_RE.search(placed_hint)
+        placed_hint = dt.group(1) if dt else placed_hint
+
+    bet_type = ""
+    tm = re.search(
+        r'class=["\'][^"\']*m-order-type[^"\']*["\'][^>]*>\s*([^<]+)',
+        chunk,
+        flags=re.I,
+    )
+    if tm:
+        bet_type = _norm_bet_type(tm.group(1))
+
+    status = None
+    sm = re.search(
+        r'class=["\'][^"\']*m-order-status[^"\']*["\'][^>]*'
+        r'(?:data-cms-key=["\'](\w+)["\'][^>]*)?>\s*([^<]*)',
+        chunk,
+        flags=re.I,
+    )
+    if sm:
+        status = _norm_status(sm.group(1) or sm.group(2) or "")
+    if not status:
+        for m in _STATUS_RE.finditer(re.sub(r"<[^>]+>", " ", chunk)):
+            status = _norm_status(m.group(1))
+            if status:
+                break
+    if not status:
+        return None
+
+    fixtures: list[tuple[str, str]] = []
+    for vm in re.finditer(
+        r'class=["\'][^"\']*m-order-vs[^"\']*["\'][^>]*>(.*?)</div>',
+        chunk,
+        flags=re.I | re.S,
+    ):
+        inner = re.sub(r"<[^>]+>", " ", vm.group(1))
+        inner = re.sub(r"\s+", " ", inner).strip()
+        pair = _VS_FIXTURE_RE.search(inner)
+        if pair:
+            fixtures.append(
+                (_clean_name(pair.group(1)), _clean_name(pair.group(2)))
+            )
+
+    stake = None
+    stm = re.search(
+        r'class=["\'][^"\']*m-order-total-stake[^"\']*["\'][^>]*>'
+        r'.*?'
+        r'class=["\'][^"\']*\bstake\b[^"\']*["\'][^>]*>\s*([0-9][0-9,]*(?:\.\d+)?)',
+        chunk,
+        flags=re.I | re.S,
+    )
+    if stm:
+        stake = _parse_money(stm.group(1))
+
+    payout = None
+    rtm = re.search(
+        r'class=["\'][^"\']*m-order-total-return[^"\']*["\'][^>]*>'
+        r'.*?'
+        r'class=["\'][^"\']*\bstake\b[^"\']*["\'][^>]*>\s*([0-9][0-9,]*(?:\.\d+)?|--)',
+        chunk,
+        flags=re.I | re.S,
+    )
+    if rtm:
+        payout = _parse_money(rtm.group(1))
+
+    plain = re.sub(r"<[^>]+>", " ", chunk)
+    plain = re.sub(r"\s+", " ", plain).strip()
+    return HistoryListRow(
+        placed_hint=placed_hint,
+        bet_type=bet_type,
+        status=status,
+        stake_ngn=stake,
+        payout_ngn=payout,
+        fixtures=fixtures,
+        raw_text=plain[:800],
+        row_index=row_index,
+    )
 
 
 def _parse_leg_blocks(plain: str) -> list[HistoryTicketLeg]:
@@ -660,11 +835,35 @@ def parse_bet_history_list_rows(text: str) -> list[HistoryListRow]:
     """
     Parse SportyBet Bet History *list* rows (Sport Bets tab).
 
-    List rows show placed datetime, Multiple/Singles, status, Home v Away
-    fixtures, Total Stake, and Total Return — not Game IDs or booking codes.
+    Prefers structured ``div.m-order-list`` cards (live DOM). Falls back to
+    text splitting for older fixtures. List rows show placed datetime,
+    Multiple/Singles, status, Home v Away fixtures, Total Stake, and Total
+    Return — not Game IDs or booking codes.
     """
+    body = text or ""
     rows: list[HistoryListRow] = []
-    for idx, chunk in enumerate(_split_list_rows(text)):
+    # Prefer structured per-card parse when live HTML class hooks are present.
+    if re.search(
+        r'class=["\'][^"\']*\bm-order-list\b', body, flags=re.I
+    ):
+        parts = re.split(
+            r'(?=<div[^>]+class=["\'][^"\']*\bm-order-list\b)',
+            body,
+            flags=re.I,
+        )
+        for idx, chunk in enumerate(parts):
+            parsed = _parse_m_order_list_card(chunk, row_index=len(rows))
+            if parsed is not None and (parsed.placed_hint or parsed.stake_ngn):
+                rows.append(parsed)
+        if rows:
+            return rows
+
+    for idx, chunk in enumerate(_split_list_rows(body)):
+        # Structured path for individual cards that landed via split.
+        structured = _parse_m_order_list_card(chunk, row_index=idx)
+        if structured is not None:
+            rows.append(structured)
+            continue
         plain = re.sub(r"<[^>]+>", " ", chunk)
         plain = re.sub(r"\s+", " ", plain).strip()
         if not plain:
@@ -695,8 +894,6 @@ def parse_bet_history_list_rows(text: str) -> list[HistoryListRow]:
         fixtures: list[tuple[str, str]] = []
         for vm in _VS_FIXTURE_RE.finditer(plain):
             fixtures.append((_clean_name(vm.group(1)), _clean_name(vm.group(2))))
-        # Fallback only when a real " v " / " vs " separator is present but the
-        # strict pair regex missed a comma-less side.
         if not fixtures and re.search(r"\s(?:v|vs\.?)\s", plain, flags=re.I):
             _skip = {
                 "total",
@@ -727,7 +924,6 @@ def parse_bet_history_list_rows(text: str) -> list[HistoryListRow]:
             if len(loose) >= 2:
                 for i in range(0, len(loose) - 1, 2):
                     fixtures.append((loose[i], loose[i + 1]))
-        # Require a parseable stake for settlement prematch.
         if stake is None and not fixtures:
             continue
         rows.append(
@@ -978,17 +1174,17 @@ def explain_prematch_list_row(
     else:
         reasons.append("time row placed hint missing (skipped)")
 
-    code = open_ticket.get("booking_code") or open_ticket.get("ticket_id")
+    label = ticket_display_label(open_ticket)
     return {
         "matched": matched,
-        "booking_code": code,
+        "booking_code": open_ticket.get("booking_code"),
         "local_ticket_id": open_ticket.get("ticket_id"),
         "row_placed": row.placed_hint,
         "row_status": row.status,
         "row_stake": row.stake_ngn,
         "reasons": reasons,
         "summary": (
-            f"{code}: {'MATCH' if matched else 'no'} — " + "; ".join(reasons)
+            f"{label}: {'MATCH' if matched else 'no'} — " + "; ".join(reasons)
         ),
     }
 
@@ -1065,7 +1261,18 @@ def match_history_ticket(
     if not settled:
         return None
 
+    local_keys = local_ticket_fixture_pick_set(open_ticket)
+    leg_game_ids = {gid for gid, _side in local_keys}
+
     known = str(open_ticket.get("sportybet_ticket_id") or "").strip()
+    # Bad captures stored listing fixture ids as sportybet_ticket_id — ignore.
+    if known and known in leg_game_ids:
+        logger.warning(
+            "Ignoring sportybet_ticket_id %s for %s — equals a leg game id",
+            known,
+            ticket_display_label(open_ticket),
+        )
+        known = ""
     if known:
         hits = [h for h in settled if (h.ticket_id or "").strip() == known]
         if len(hits) == 1:
@@ -1078,7 +1285,6 @@ def match_history_ticket(
             )
             return None
 
-    local_keys = local_ticket_fixture_pick_set(open_ticket)
     if not local_keys:
         return None
 

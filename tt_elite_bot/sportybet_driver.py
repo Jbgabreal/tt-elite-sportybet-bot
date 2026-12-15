@@ -3287,51 +3287,50 @@ class SportyBetDriver:
         return bool(re.search(r"cash\s*out|delete", str(label or ""), flags=re.I))
 
     def _bet_history_card_locator(self):
-        """Broad locator for Bet History list/detail cards on the live DOM."""
-        return self.page.locator(
-            "[class*='bet-item'], [class*='BetItem'], [class*='bet-card'], "
-            "[class*='betCard'], [class*='bet-row'], [class*='BetRow'], "
-            "[class*='ticket-card'], [class*='TicketCard'], "
-            "[class*='order-item'], [class*='OrderItem'], "
-            "[class*='history-item'], [class*='HistoryItem'], "
-            "[class*='m-list-item'], [class*='list-item'], "
-            "div[class*='ticket'], li[class*='ticket'], "
-            "div[class*='order'], li[class*='order']"
-        )
+        """
+        Exact SportyBet Bet History order cards.
+
+        Live DOM uses ``div.m-order-list`` per ticket. Broader selectors
+        (``m-list-item``, ``div[class*='order']``) matched side-menu items and
+        nested ``m-order-*`` children — the first 40 were all menu noise, so
+        the body-text fallback never ran and list parse returned 0 rows.
+        """
+        return self.page.locator("div.m-order-list")
 
     def _bet_history_page_text(self) -> str:
-        """Collect Bet History card HTML; fall back to body text once."""
+        """Collect every ``div.m-order-list`` outerHTML; body fallback only if none."""
         chunks: list[str] = []
         found_cards = False
         try:
             cards = self._bet_history_card_locator()
-            if cards.count() > 0:
-                for i in range(min(cards.count(), 40)):
+            n = cards.count()
+            for i in range(n):  # no 40-cap — all order cards
+                try:
+                    node = cards.nth(i)
+                    html = ""
                     try:
-                        node = cards.nth(i)
-                        html = ""
-                        try:
-                            html = node.evaluate("el => el.outerHTML")
-                        except Exception:
-                            html = ""
-                        text = ""
-                        try:
-                            raw = node.inner_text(timeout=1500)
-                            text = raw.strip() if isinstance(raw, str) else ""
-                        except Exception:
-                            text = ""
-                        if html and isinstance(html, str):
-                            chunks.append(html)
-                            found_cards = True
-                        elif text:
-                            chunks.append(f'<div class="bet-item">{text}</div>')
-                            found_cards = True
+                        html = node.evaluate("el => el.outerHTML")
                     except Exception:
+                        html = ""
+                    if html and isinstance(html, str) and "m-order-list" in html:
+                        chunks.append(html)
+                        found_cards = True
                         continue
+                    text = ""
+                    try:
+                        raw = node.inner_text(timeout=1500)
+                        text = raw.strip() if isinstance(raw, str) else ""
+                    except Exception:
+                        text = ""
+                    if text:
+                        chunks.append(
+                            f'<div class="m-order-list"><div class="bet-item">{text}</div></div>'
+                        )
+                        found_cards = True
+                except Exception:
+                    continue
         except Exception:
             pass
-        # Only append body when card scrapes failed — avoids duplicate rows
-        # that skew row_index vs the live DOM locator.
         if not found_cards:
             try:
                 body = self.page.locator("body").inner_text(timeout=5000)
@@ -3433,13 +3432,30 @@ class SportyBetDriver:
         """
         Open a list row's Ticket Details. Never clicks Delete/Cashout.
 
-        Prefers class-based row locators; falls back to clicking the placed
-        datetime / stake text when the live DOM uses unfamiliar class names.
+        Prefer ``i.m-order-detail`` inside ``div.m-order-bar`` on the card;
+        fall back to clicking the card, then placed/stake text.
         """
         try:
             rows = self._bet_history_list_row_locators()
             if 0 <= row_index < rows.count():
                 node = rows.nth(row_index)
+                # Live detail affordance.
+                try:
+                    detail = node.locator(
+                        "i.m-order-detail, .m-order-bar i.m-order-detail"
+                    )
+                    if detail.count() > 0:
+                        target = detail.first
+                        if target.is_visible():
+                            target.click(timeout=2500)
+                            time.sleep(1.0)
+                            return True
+                except Exception as exc:
+                    logger.debug(
+                        "m-order-detail click failed for row %s: %s",
+                        row_index,
+                        exc,
+                    )
                 try:
                     label = node.inner_text(timeout=800)
                     label_s = label if isinstance(label, str) else ""
@@ -3456,7 +3472,6 @@ class SportyBetDriver:
         except Exception as exc:
             logger.debug("Open Bet History row %s by index failed: %s", row_index, exc)
 
-        # Text fallback for live DOM without our class hooks.
         needles: list[str] = []
         if placed_hint:
             needles.append(placed_hint)
@@ -3464,7 +3479,6 @@ class SportyBetDriver:
             needles.append(f"{stake_ngn:,.2f}")
             needles.append(f"{stake_ngn:.2f}")
         if raw_text:
-            # First fixture-ish line from the row text.
             m = re.search(
                 r"([A-Z][A-Za-z'’\-, ]{2,40}\s(?:v|vs\.?)\s[A-Za-z'’\-, ]{2,40})",
                 raw_text,
@@ -3486,6 +3500,22 @@ class SportyBetDriver:
                             txt
                         ):
                             continue
+                        # Prefer climbing to the order card then detail icon.
+                        try:
+                            card = node.locator(
+                                "xpath=ancestor::div[contains(@class,'m-order-list')]"
+                            )
+                            if card.count() > 0:
+                                detail = card.first.locator("i.m-order-detail")
+                                if detail.count() > 0 and detail.first.is_visible():
+                                    detail.first.click(timeout=2500)
+                                    time.sleep(1.0)
+                                    return True
+                                card.first.click(timeout=2500)
+                                time.sleep(1.0)
+                                return True
+                        except Exception:
+                            pass
                         node.click(timeout=2500)
                         time.sleep(1.0)
                         logger.info(
@@ -3555,6 +3585,7 @@ class SportyBetDriver:
             parse_bet_history_list_rows,
             parse_bet_history_tickets,
             should_fetch_next_list_page,
+            ticket_display_label,
         )
 
         def _alog(msg: str, *, level: str = "info") -> None:
@@ -3652,8 +3683,7 @@ class SportyBetDriver:
                     if len(matches) != 1:
                         if len(matches) > 1:
                             codes = [
-                                m.get("booking_code") or m.get("ticket_id")
-                                for m in matches
+                                ticket_display_label(m) for m in matches
                             ]
                             _alog(
                                 "Bet History: ambiguous list row for "
@@ -3662,7 +3692,7 @@ class SportyBetDriver:
                             )
                         continue
                     hit = matches[0]
-                    code = hit.get("booking_code") or hit.get("ticket_id")
+                    code = ticket_display_label(hit)
                     _alog(
                         f"Bet History: opening detail for {code} "
                         f"(placed={row.placed_hint!r} stake={row.stake_ngn})"
@@ -3732,9 +3762,9 @@ class SportyBetDriver:
                     ticket, all_rows_for_diag, settings=self.settings
                 )
                 if info is None:
-                    code = ticket.get("booking_code") or ticket.get("ticket_id")
                     _alog(
-                        f"Bet History: {code}: no list rows to compare"
+                        f"Bet History: {ticket_display_label(ticket)}: "
+                        "no list rows to compare"
                     )
                 else:
                     _alog(f"Bet History prematch: {info['summary']}")
@@ -4278,6 +4308,8 @@ class SportyBetDriver:
                         text = node.inner_text(timeout=1200) or ""
                     except Exception:
                         continue
+                    if not isinstance(text, str):
+                        continue
                     for m in re.finditer(r"\b([A-Z0-9]{6})\b", text.upper()):
                         code = _sanitize_booking_code(m.group(1))
                         if code:
@@ -4291,35 +4323,73 @@ class SportyBetDriver:
             # Page-level fallback: Bet Successful / Booking Code / Share nearby.
             try:
                 body = self.page.locator("body").inner_text(timeout=2000) or ""
-                near = re.search(
-                    r"(?:Bet\s*Successful|Booking\s*Code|Share(?:\s*Code)?|"
-                    r"Ticket\s*(?:ID|No\.?)?)[^A-Z0-9]{0,48}([A-Z0-9]{6})",
-                    body,
-                    flags=re.I,
-                )
-                if near:
-                    code = _sanitize_booking_code(near.group(1))
-                    if code:
-                        return code
+                if isinstance(body, str):
+                    near = re.search(
+                        r"(?:Bet\s*Successful|Booking\s*Code|Share(?:\s*Code)?)"
+                        r"[^A-Z0-9]{0,48}([A-Z0-9]{6})",
+                        body,
+                        flags=re.I,
+                    )
+                    if near:
+                        code = _sanitize_booking_code(near.group(1))
+                        if code:
+                            return code
             except Exception:
                 pass
             time.sleep(0.25)
         return None
 
+    def _dump_post_place_modal_forensics(self, label: str = "post_place_no_booking") -> None:
+        """Screenshot + modal/body text when booking code capture fails."""
+        try:
+            self.screenshot(label)
+        except Exception as exc:
+            logger.debug("Post-place forensic screenshot skipped: %s", exc)
+        try:
+            path = self._artifact_stamp(label, ".txt")
+            chunks: list[str] = []
+            try:
+                modal = self.selectors.locate_success_modal(self.page)
+                for i in range(min(modal.count(), 6)):
+                    try:
+                        node = modal.nth(i)
+                        if node.is_visible():
+                            text = node.inner_text(timeout=1000)
+                            if isinstance(text, str) and text.strip():
+                                chunks.append(f"--- modal[{i}] ---\n{text}")
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+            try:
+                body = self.page.locator("body").inner_text(timeout=1500)
+                if isinstance(body, str) and body.strip():
+                    chunks.append("--- body ---\n" + body[:4000])
+            except Exception:
+                pass
+            if chunks:
+                path.write_text("\n\n".join(chunks), encoding="utf-8")
+                logger.info("Post-place modal forensics saved: %s", path)
+        except Exception as exc:
+            logger.debug("Post-place modal text dump skipped: %s", exc)
+
     def _read_post_place_sportybet_ticket_id(
-        self, *, timeout_s: float = 4.0
+        self,
+        *,
+        timeout_s: float = 4.0,
+        reject_ids: Optional[Sequence[str]] = None,
     ) -> Optional[str]:
         """
-        Read numeric SportyBet Ticket Details ID from the success modal/page.
+        Read numeric SportyBet Ticket Details ID from the success modal only.
 
-        Distinct from the 6-char booking/share code. Never clicks Delete.
+        Never uses the loose ``ID: NNNN`` body scan (that grabbed listing
+        fixture/game ids like 25296). Rejects any value in ``reject_ids``
+        (typically the placed legs' game ids). Never clicks Delete.
         """
+        from tt_elite_bot.bet_history import extract_sportybet_ticket_id_from_modal
+
         deadline = time.time() + max(0.5, timeout_s)
-        patterns = (
-            r"Ticket\s*Details\s*\(\s*ID\s*:\s*(\d{4,})\s*\)",
-            r"Ticket\s*ID\s*[:#]?\s*(\d{4,})",
-            r"\bID\s*:\s*(\d{4,})\b",
-        )
+        rejected = [str(x).strip() for x in (reject_ids or []) if str(x).strip()]
 
         def _as_text(value: Any) -> str:
             return value if isinstance(value, str) else ""
@@ -4337,19 +4407,24 @@ class SportyBetDriver:
                         continue
             except Exception:
                 pass
-            try:
-                texts.append(
-                    _as_text(self.page.locator("body").inner_text(timeout=1500))
-                )
-            except Exception:
-                pass
+            # Do NOT scan the full page body — fixture rows show ``ID: <game_id>``.
             for text in texts:
-                if not text:
-                    continue
-                for pat in patterns:
-                    m = re.search(pat, text, flags=re.I)
-                    if m:
-                        return m.group(1).strip()
+                tid = extract_sportybet_ticket_id_from_modal(
+                    text, reject_ids=rejected
+                )
+                if tid:
+                    return tid
+                # Log when a candidate was rejected as a game id.
+                loose = re.search(
+                    r"Ticket\s*(?:Details\s*\(\s*)?ID\s*[:#)]?\s*(\d{4,})",
+                    text or "",
+                    flags=re.I,
+                )
+                if loose and loose.group(1).strip() in set(rejected):
+                    logger.info(
+                        "Ignoring SportyBet ticket id %s (equals a leg game id)",
+                        loose.group(1).strip(),
+                    )
             time.sleep(0.2)
         return None
 
@@ -4668,14 +4743,31 @@ class SportyBetDriver:
         # Live booking/share code lives on the post-Confirm success modal —
         # never obtained via Book Bet on the live path.
         booking_code = self._read_post_place_booking_code(timeout_s=8.0)
+        if not booking_code:
+            # Short retry — modal can lag behind the success toast.
+            time.sleep(0.8)
+            booking_code = self._read_post_place_booking_code(timeout_s=4.0)
         if booking_code:
             logger.info("Post-place booking code captured: %s", booking_code)
         else:
             logger.warning(
-                "Post-place booking code not found — recording as unknown"
+                "Post-place booking code not found — recording as unknown; "
+                "ticket remains matchable via Bet History fixture ids"
             )
+            self._dump_post_place_modal_forensics("post_place_no_booking")
+        reject_game_ids: list[str] = []
+        for leg in played_legs or []:
+            if not isinstance(leg, dict):
+                continue
+            for key in ("game_id", "match_id"):
+                raw = str(leg.get(key) or "").strip()
+                if not raw:
+                    continue
+                m = re.match(r"^(?:id:)?(\d+)$", raw, flags=re.I)
+                if m:
+                    reject_game_ids.append(m.group(1))
         sportybet_ticket_id = self._read_post_place_sportybet_ticket_id(
-            timeout_s=3.0
+            timeout_s=3.0, reject_ids=reject_game_ids
         )
         if sportybet_ticket_id:
             logger.info(
