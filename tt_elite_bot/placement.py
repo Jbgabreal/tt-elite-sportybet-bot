@@ -34,6 +34,7 @@ REASON_DUPLICATE_LOCK = "DUPLICATE_LOCK"
 REASON_PASS_EXCLUDED = "PASS_EXCLUDED"
 REASON_PAUSED = "PAUSED"
 REASON_PLACE_FAILED = "PLACE_FAILED"
+REASON_ROW_NOT_FOUND = "ROW_NOT_FOUND"
 
 # Drop + rebuild without counting toward infra backoff.
 _REBUILD_LEG_CODES = frozenset({REASON_LEG_LOCKED, REASON_TOO_CLOSE, REASON_LEG_CONFLICT})
@@ -105,7 +106,16 @@ def classify_place_failure(reason: str) -> str:
         r"|".join(DEFAULT_PLACE_DECLINE_PATTERNS), text, flags=re.I
     ):
         return REASON_LEG_CONFLICT
+    if is_row_not_found_failure(text):
+        # Keep PLACE_FAILED for alerts/logs; callers detect row-not-found via
+        # ``is_row_not_found_failure`` for soft-retry handling.
+        return REASON_PLACE_FAILED
     return REASON_PLACE_FAILED
+
+
+def is_row_not_found_failure(reason: str) -> bool:
+    """True when a click/place failure reports ``row_found=False``."""
+    return "row_found=false" in (reason or "").lower()
 
 
 def is_infrastructure_failure(reason_code: str) -> bool:

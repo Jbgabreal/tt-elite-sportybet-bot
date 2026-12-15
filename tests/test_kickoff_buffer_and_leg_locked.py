@@ -226,6 +226,8 @@ class TestLockedRowFixture:
         driver = SportyBetDriver(settings, headed=False)
         driver._page = chromium_page
         monkeypatch.setattr(driver, "ensure_on_tt_elite_page", lambda **kw: None)
+        monkeypatch.setattr(driver, "goto_tournament", lambda url=None: None)
+        monkeypatch.setattr(driver, "_is_on_tournament_page", lambda *a, **k: True)
         monkeypatch.setattr(driver, "_betslip_selection_count", lambda: 0)
         monkeypatch.setattr(
             driver, "_assert_leg_far_enough_from_kickoff", lambda leg: None

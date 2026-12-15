@@ -8,7 +8,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 from tt_elite_bot.config import Settings
 from tt_elite_bot.notifier import match_too_close_to_start
@@ -35,6 +35,7 @@ from tt_elite_bot.strategy import (
 )
 from tt_elite_bot.tournaments import (
     DEFAULT_TOURNAMENT_IDS,
+    combined_listing_url,
     normalize_tournament_id,
     tournament_listing_url,
     tournament_name_for,
@@ -458,6 +459,83 @@ class SportyBetDriver:
             if tid and tid in current:
                 return True
         return False
+
+    def _is_on_tournament_page(
+        self, tournament_id: object, url: Optional[str] = None
+    ) -> bool:
+        """True when the current URL contains ``tournament_id`` (incl. combined)."""
+        tid = normalize_tournament_id(tournament_id)
+        if not tid:
+            return False
+        current = (url if url is not None else self._page_url()).lower()
+        return "sportybet.com" in current and tid in current
+
+    def _url_contains_path(self, candidate: str, url: Optional[str] = None) -> bool:
+        """True when ``url`` (default: current page) already includes ``candidate``."""
+        current = (url if url is not None else self._page_url()).lower().rstrip("/")
+        target = (candidate or "").lower().rstrip("/")
+        if not current or not target:
+            return False
+        # Only one direction: a shorter Elite URL must not "contain" the combined
+        # listing path (which embeds both tournament ids).
+        return target in current
+
+    def ensure_on_tournament_for_leg(
+        self, leg: CleanLeg, *, force: bool = False
+    ) -> None:
+        """
+        Navigate to ``leg.match.tournament_id`` listing when not already there.
+
+        Skips navigation when the current URL already contains that tournament id
+        (including SportyBet combined ``…/sr:tournament:A_sr:tournament:B/``).
+        """
+        tid = normalize_tournament_id(
+            getattr(getattr(leg, "match", None), "tournament_id", "") or ""
+        )
+        if not tid:
+            self.ensure_on_tt_elite_page(force=force)
+            return
+        if not force and self._is_on_tournament_page(tid):
+            try:
+                if self.page.locator(self.selectors.match_row).count() > 0:
+                    return
+            except Exception:
+                pass
+        target = tournament_listing_url(tid)
+        logger.info(
+            "Navigating to tournament %s for %s (was %s)",
+            tid,
+            getattr(leg, "selection", "") or "?",
+            self._page_url() or "<unknown>",
+        )
+        self.goto_tournament(target)
+
+    def _listing_urls_for_leg(self, leg: CleanLeg) -> list[str]:
+        """Ordered listing URLs to search for ``leg`` (own → others → combined)."""
+        primary = normalize_tournament_id(
+            getattr(getattr(leg, "match", None), "tournament_id", "") or ""
+        )
+        urls: list[str] = []
+        seen: set[str] = set()
+
+        def _add(url: str) -> None:
+            key = (url or "").strip().rstrip("/").lower()
+            if not key or key in seen:
+                return
+            seen.add(key)
+            urls.append(url.strip())
+
+        if primary:
+            _add(tournament_listing_url(primary))
+        for tid in self._configured_tournament_ids():
+            if tid and tid != primary:
+                _add(tournament_listing_url(tid))
+        configured = self._configured_tournament_ids()
+        if len(configured) > 1:
+            _add(combined_listing_url(configured))
+        if not urls:
+            _add(self.tt_elite_url)
+        return urls
 
     def _wait_for_match_rows(self, *, timeout_ms: float = 12_000) -> int:
         """Wait until at least one match row is present; return the row count."""
@@ -1891,6 +1969,9 @@ class SportyBetDriver:
         Ensure the slip is ready for ``legs``.
 
         Returns True when existing selections were reused (no clear/re-add).
+
+        Mixed-tournament accas add each leg from its own listing. If navigation
+        clears the betslip, fall back to the combined listing URL and re-add.
         """
         if self.betslip_already_has_legs(legs):
             logger.info(
@@ -1900,11 +1981,42 @@ class SportyBetDriver:
             )
             return True
         self.clear_betslip(require_empty=True)
-        for leg in legs:
+        tids = {
+            normalize_tournament_id(
+                getattr(getattr(leg, "match", None), "tournament_id", "") or ""
+            )
+            for leg in legs
+        }
+        tids.discard("")
+        mixed = len(tids) > 1
+        for i, leg in enumerate(legs):
+            before = self._betslip_selection_count()
             self._click_selection(leg)
             time.sleep(0.3)
             self.wait_for_betslip_loading(timeout_s=10.0)
+            after = self._betslip_selection_count()
+            if mixed and i > 0 and after < before + 1:
+                logger.warning(
+                    "Betslip lost selections after navigating for mixed acca "
+                    "(before=%s after=%s); falling back to combined listing",
+                    before,
+                    after,
+                )
+                self._readd_legs_via_combined_listing(legs)
+                return False
         return False
+
+    def _readd_legs_via_combined_listing(self, legs: Sequence[CleanLeg]) -> None:
+        """Clear slip, open combined tournament page, re-add every leg."""
+        ids = self._configured_tournament_ids()
+        combined = combined_listing_url(ids)
+        self.clear_betslip(require_empty=True)
+        self.goto_tournament(combined)
+        for leg in legs:
+            # Already on combined page containing each tid — skip force-nav.
+            self._click_selection(leg, allow_cross_tournament_fallback=True)
+            time.sleep(0.3)
+            self.wait_for_betslip_loading(timeout_s=10.0)
 
     def _booking_code_modal_visible(self) -> bool:
         """True when the Booking Code popup is still overlaying the page."""
@@ -2326,26 +2438,17 @@ class SportyBetDriver:
         except Exception:
             return False
 
-    def _click_selection(self, leg: CleanLeg) -> None:
+    def _try_click_selection_on_current_page(
+        self, leg: CleanLeg
+    ) -> dict[str, Any]:
         """
-        Click the exact Winner outcome button for this leg.
+        Attempt to click ``leg`` on the current listing page.
 
-        Locates the match row by ``ID: {game_id}`` (whitespace-tolerant) or by
-        both player names, scrolls it into view, then clicks ``side_index``
-        (0=Home/player_a, 1=Away/player_b) among the same clickable 2-Way
-        Winner cells used by ``scrape_upcoming_matches``.
-
-        Small live odds ticks that stay inside allowed bands (e.g. 1.54 → 1.52)
-        must NOT fail the click — ``game_id`` + ``side_index`` uniquely identify
-        the Winner button. Ticks outside the allowed 1.45–1.99 band,
-        into a configured mid-band exclusion, or ≥ +0.08 vs the scanned
-        price abort the click.
-
-        Locked / padlocked rows raise ``LegLockedError`` (not a generic
-        selector failure). Kickoff buffer is re-checked immediately before click.
+        Returns a dict with ``status`` in:
+        ``ok`` | ``row_not_found`` | ``locked`` | ``click_failed``
+        plus diagnostic fields. Raises ``RuntimeError`` only for live-odds
+        band rejection (non-recoverable by changing listing page).
         """
-        self.ensure_on_tt_elite_page()
-        self._assert_leg_far_enough_from_kickoff(leg)
         side = self._leg_side_index(leg)
         before_count = self._betslip_selection_count()
 
@@ -2456,7 +2559,15 @@ class SportyBetDriver:
                         leg.odds,
                         live_odds,
                     )
-                return
+                return {
+                    "status": "ok",
+                    "found_row": True,
+                    "odds_found": odds_found,
+                    "row_count": row_count,
+                    "matched_row": matched_row,
+                    "side": side,
+                    "last_click_error": None,
+                }
             # Click appeared to land but slip did not update — treat as failure
             # and keep searching (rare duplicate ID rows).
             last_click_error = (
@@ -2465,35 +2576,163 @@ class SportyBetDriver:
                 f"{'marked' if looked_selected else 'not marked'} selected"
             )
 
+        status = "row_not_found"
+        if locked_matched or (found_row and odds_found == 0):
+            if locked_matched or (
+                matched_row is not None and self._row_looks_locked(matched_row)
+            ):
+                status = "locked"
+            else:
+                status = "click_failed"
+        elif found_row:
+            status = "click_failed"
+
+        return {
+            "status": status,
+            "found_row": found_row,
+            "odds_found": odds_found,
+            "row_count": row_count,
+            "matched_row": matched_row,
+            "side": side,
+            "last_click_error": last_click_error,
+            "locked_matched": locked_matched,
+        }
+
+    def _click_selection(
+        self,
+        leg: CleanLeg,
+        *,
+        allow_cross_tournament_fallback: bool = True,
+    ) -> None:
+        """
+        Click the exact Winner outcome button for this leg.
+
+        Navigates to ``leg.match.tournament_id`` first (skipped when already on
+        that listing / combined page). If the row is missing, searches the other
+        configured tournament pages and the combined listing before failing.
+
+        Locked / padlocked rows raise ``LegLockedError``. Kickoff buffer is
+        re-checked immediately before click.
+        """
+        self._assert_leg_far_enough_from_kickoff(leg)
+
+        urls = self._listing_urls_for_leg(leg)
+        primary = urls[0] if urls else self.tt_elite_url
+        tried: list[str] = []
+        last_result: dict[str, Any] = {
+            "status": "row_not_found",
+            "found_row": False,
+            "odds_found": 0,
+            "row_count": 0,
+            "matched_row": None,
+            "side": self._leg_side_index(leg),
+            "last_click_error": None,
+        }
+
+        # Prefer current page when it already contains the leg's tournament id
+        # (or we are recovering on the combined listing).
+        tid = normalize_tournament_id(
+            getattr(getattr(leg, "match", None), "tournament_id", "") or ""
+        )
+        if tid and self._is_on_tournament_page(tid):
+            tried.append(self._page_url() or primary)
+            last_result = self._try_click_selection_on_current_page(leg)
+            if last_result["status"] == "ok":
+                return
+            if last_result["status"] == "locked":
+                detail = self._format_click_failure_detail(
+                    leg, last_result, tried_urls=tried
+                )
+                self.save_placement_failure_artifacts(
+                    "leg_locked", matched_row=last_result.get("matched_row")
+                )
+                raise LegLockedError(
+                    leg, detail, reason_code=REASON_LEG_LOCKED
+                )
+        else:
+            self.goto_tournament(primary)
+            tried.append(primary)
+            last_result = self._try_click_selection_on_current_page(leg)
+            if last_result["status"] == "ok":
+                return
+            if last_result["status"] == "locked":
+                detail = self._format_click_failure_detail(
+                    leg, last_result, tried_urls=tried
+                )
+                self.save_placement_failure_artifacts(
+                    "leg_locked", matched_row=last_result.get("matched_row")
+                )
+                raise LegLockedError(
+                    leg, detail, reason_code=REASON_LEG_LOCKED
+                )
+
+        if not allow_cross_tournament_fallback:
+            detail = self._format_click_failure_detail(
+                leg, last_result, tried_urls=tried
+            )
+            self.save_placement_failure_artifacts(
+                "place_click_failed", matched_row=last_result.get("matched_row")
+            )
+            raise RuntimeError(detail)
+
+        # Row missing (or click failed) on the primary listing — search others.
+        for url in urls[1:]:
+            if any(self._url_contains_path(url, t) for t in tried):
+                continue
+            logger.info(
+                "Selection row not found for game_id=%s on current page; "
+                "trying listing %s",
+                getattr(leg.match, "game_id", None),
+                url,
+            )
+            self.goto_tournament(url)
+            tried.append(url)
+            last_result = self._try_click_selection_on_current_page(leg)
+            if last_result["status"] == "ok":
+                return
+            if last_result["status"] == "locked":
+                detail = self._format_click_failure_detail(
+                    leg, last_result, tried_urls=tried
+                )
+                self.save_placement_failure_artifacts(
+                    "leg_locked", matched_row=last_result.get("matched_row")
+                )
+                raise LegLockedError(
+                    leg, detail, reason_code=REASON_LEG_LOCKED
+                )
+
+        detail = self._format_click_failure_detail(
+            leg, last_result, tried_urls=tried
+        )
+        self.save_placement_failure_artifacts(
+            "place_click_failed", matched_row=last_result.get("matched_row")
+        )
+        raise RuntimeError(detail)
+
+    def _format_click_failure_detail(
+        self,
+        leg: CleanLeg,
+        result: Mapping[str, Any],
+        *,
+        tried_urls: Sequence[str],
+    ) -> str:
         page_url = self._page_url() or "<unknown>"
+        found_row = bool(result.get("found_row"))
         detail = (
             f"Could not click selection for {leg.selection} @ {leg.odds}"
             + (f" (game_id={leg.match.game_id})" if leg.match.game_id else "")
             + f"; page.url={page_url!r}"
             + f"; row_found={found_row}"
-            + f"; odds_buttons_in_row={odds_found}"
-            + f"; match_rows_on_page={row_count}"
-            + f"; side_index={side}"
+            + f"; odds_buttons_in_row={result.get('odds_found', 0)}"
+            + f"; match_rows_on_page={result.get('row_count', 0)}"
+            + f"; side_index={result.get('side', self._leg_side_index(leg))}"
         )
+        if tried_urls:
+            detail += f"; tried_urls={list(tried_urls)!r}"
+        last_click_error = result.get("last_click_error")
         if last_click_error:
             detail += f"; last_error={last_click_error}"
-
-        if locked_matched or (found_row and odds_found == 0):
-            # Matched row with zero clickable odds → treat as LEG_LOCKED when
-            # lock markers present, or when the only match has no open buttons
-            # (SportyBet greys padlocks right before kickoff).
-            if locked_matched or (
-                matched_row is not None and self._row_looks_locked(matched_row)
-            ):
-                self.save_placement_failure_artifacts(
-                    "leg_locked", matched_row=matched_row
-                )
-                raise LegLockedError(leg, detail, reason_code=REASON_LEG_LOCKED)
-
-        self.save_placement_failure_artifacts(
-            "place_click_failed", matched_row=matched_row
-        )
-        raise RuntimeError(detail)
+        return detail
 
     def read_betslip(self) -> tuple[list[dict[str, Any]], float, float]:
         """

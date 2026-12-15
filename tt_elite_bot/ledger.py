@@ -1021,6 +1021,56 @@ class Ledger:
             ).fetchall()
         return {str(r["signature"]) for r in rows}
 
+    def _combo_soft_fail_meta_key(
+        self, signature: str, *, session_date: Optional[str] = None
+    ) -> str:
+        session_date = session_date or _today()
+        return f"combo_soft_fail:{session_date}:{signature}"
+
+    def combo_soft_fail_count(
+        self, signature: str, *, session_date: Optional[str] = None
+    ) -> int:
+        """How many soft (retryable) failures this combo has had today."""
+        signature = (signature or "").strip()
+        if not signature:
+            return 0
+        key = self._combo_soft_fail_meta_key(signature, session_date=session_date)
+        raw = self.get_meta(key) or "0"
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError):
+            return 0
+
+    def note_combo_soft_fail(
+        self,
+        signature: str,
+        *,
+        reason: str = "",
+        session_date: Optional[str] = None,
+    ) -> int:
+        """
+        Record a soft combo failure that still allows one more attempt.
+
+        Returns the new soft-fail count for this signature/session.
+        Does **not** add the combo to ``failed_combos``.
+        """
+        signature = (signature or "").strip()
+        if not signature:
+            return 0
+        session_date = session_date or _today()
+        count = self.combo_soft_fail_count(signature, session_date=session_date) + 1
+        self.set_meta(
+            self._combo_soft_fail_meta_key(signature, session_date=session_date),
+            str(count),
+        )
+        if reason:
+            self.set_meta(
+                self._combo_soft_fail_meta_key(signature, session_date=session_date)
+                + ":reason",
+                str(reason)[:300],
+            )
+        return count
+
     # --- auto-place pause (infra backoff; one alert per session) ---
 
     def is_auto_place_paused(self, *, session_date: Optional[str] = None) -> bool:
