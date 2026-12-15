@@ -33,6 +33,7 @@ Bukola 2026-12-13 fade cold opponent:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from itertools import combinations
 from typing import Any, Optional, Sequence
@@ -80,6 +81,45 @@ def match_key_for(match: MatchCandidate) -> str:
     b = (match.player_b or "").strip().lower()
     left, right = sorted([a, b])
     return f"pair:{left}|{right}"
+
+
+def match_key_from_leg_payload(leg: dict) -> Optional[str]:
+    """
+    Fixture key for a ticket / open-bet leg dict.
+
+    Prefers ``game_id``, then ``id:{n}`` stripped from ``match_id`` (ignoring
+    ``|a`` / ``|b`` side suffixes), then a sorted player-pair key.
+    """
+    if not isinstance(leg, dict):
+        return None
+    gid = leg.get("game_id")
+    if gid is not None and str(gid).strip():
+        return f"id:{str(gid).strip()}"
+    mid = str(leg.get("match_id") or "").strip()
+    if mid:
+        # ``id:27446|a`` / ``id:27446`` / bare numeric game id.
+        m = re.match(r"^(?:id:)?(\d+)(?:\|[ab])?$", mid, flags=re.I)
+        if m:
+            return f"id:{m.group(1)}"
+        if mid.lower().startswith("id:"):
+            raw = mid.split("|", 1)[0][3:].strip()
+            if raw:
+                return f"id:{raw}"
+    a = str(leg.get("player_a") or "").strip()
+    b = str(leg.get("player_b") or "").strip()
+    if a and b:
+        return match_key_for(
+            MatchCandidate(
+                match_id=mid or f"open:{a}|{b}",
+                player_a=a,
+                player_b=b,
+                selection=str(leg.get("selection") or a),
+                odds=float(leg.get("odds") or 0.0),
+                start_time=leg.get("start_time"),
+                game_id=None,
+            )
+        )
+    return None
 
 
 @dataclass

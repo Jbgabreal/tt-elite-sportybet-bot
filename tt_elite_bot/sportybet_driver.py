@@ -3389,6 +3389,21 @@ class SportyBetDriver:
             logger.info("Open bet scrape failed: %s", exc)
             return []
 
+        open_legs = self._parse_open_bet_card_blocks(raw_blocks)
+        if candidates:
+            self._match_open_legs_to_candidates(open_legs, candidates)
+        return open_legs
+
+    @classmethod
+    def _parse_open_bet_card_blocks(cls, raw_blocks: list[str]) -> list[OpenBetLeg]:
+        """
+        Parse Bet History card text into open legs.
+
+        Singles (≤2 unique names): treat the two names as that fixture's pair.
+        Accas (3+ names): emit one leg per selection name with **no** invented
+        opponent pair — consecutive-name pairing created false keys like
+        Baron|Glanowski from names that never play each other.
+        """
         open_legs: list[OpenBetLeg] = []
         seen: set[str] = set()
         time_re = re.compile(r"\b(\d{1,2}:\d{2})(?:\s*[AP]M)?\b", re.I)
@@ -3405,39 +3420,53 @@ class SportyBetDriver:
             ):
                 continue
             times = time_re.findall(block)
-            start_time = times[0] if times else None
             names = [_clean_player_name(m) for m in name_re.findall(block)]
-            # Deduplicate while preserving order.
             uniq_names: list[str] = []
             for n in names:
                 if n not in uniq_names:
                     uniq_names.append(n)
+            if not uniq_names:
+                continue
+
+            booking = ""
+            for m in re.finditer(r"\b([A-Z0-9]{6})\b", block.upper()):
+                if _is_valid_booking_code(m.group(1)):
+                    booking = m.group(1)
+                    break
+
             n_matches = max(1, len(uniq_names) // 2) if len(uniq_names) >= 2 else 1
             card_bet_type = "single" if n_matches <= 1 else "acca"
-            card_fp = f"{card_bet_type}:" + "|".join(
-                n.lower() for n in uniq_names[:8]
+            card_fp = booking or (
+                f"{card_bet_type}:"
+                + "|".join(n.lower() for n in uniq_names[:8])
             )
-            if len(uniq_names) >= 2:
-                # Pair consecutive names as match participants; selection is each name.
-                for i in range(0, len(uniq_names) - 1, 2):
-                    a, b = uniq_names[i], uniq_names[i + 1]
-                    for selection in (a, b):
-                        key = f"{selection.lower()}|{start_time or ''}|{card_fp}"
-                        if key in seen:
-                            continue
-                        seen.add(key)
-                        open_legs.append(
-                            OpenBetLeg(
-                                selection=selection,
-                                player_a=a,
-                                player_b=b,
-                                start_time=start_time,
-                                raw_text=block[:400],
-                                bet_type=card_bet_type,
-                                ticket_fingerprint=card_fp,
-                            )
+            name_times = cls._kickoffs_for_card_names(block, uniq_names, times)
+
+            if card_bet_type == "single" and len(uniq_names) == 2:
+                a, b = uniq_names[0], uniq_names[1]
+                start_time = name_times.get(a) or name_times.get(b) or (
+                    times[0] if times else None
+                )
+                for selection in (a, b):
+                    key = f"{selection.lower()}|{start_time or ''}|{card_fp}"
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    open_legs.append(
+                        OpenBetLeg(
+                            selection=selection,
+                            player_a=a,
+                            player_b=b,
+                            start_time=start_time,
+                            raw_text=block[:400],
+                            bet_type="single",
+                            ticket_fingerprint=card_fp,
                         )
-            else:
+                    )
+            elif card_bet_type == "single":
+                start_time = name_times.get(uniq_names[0]) or (
+                    times[0] if times else None
+                )
                 for selection in uniq_names:
                     key = f"{selection.lower()}|{start_time or ''}|{card_fp}"
                     if key in seen:
@@ -3448,14 +3477,57 @@ class SportyBetDriver:
                             selection=selection,
                             start_time=start_time,
                             raw_text=block[:400],
-                            bet_type=card_bet_type,
+                            bet_type="single",
                             ticket_fingerprint=card_fp,
                         )
                     )
-
-        if candidates:
-            self._match_open_legs_to_candidates(open_legs, candidates)
+            else:
+                # Acca: one selection per real name; never invent cross-pairs.
+                for selection in uniq_names:
+                    start_time = name_times.get(selection) or (
+                        times[0] if times else None
+                    )
+                    key = f"{selection.lower()}|{start_time or ''}|{card_fp}"
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    open_legs.append(
+                        OpenBetLeg(
+                            selection=selection,
+                            start_time=start_time,
+                            raw_text=block[:400],
+                            bet_type="acca",
+                            ticket_fingerprint=card_fp,
+                        )
+                    )
         return open_legs
+
+    @classmethod
+    def _kickoffs_for_card_names(
+        cls,
+        block: str,
+        names: list[str],
+        times: list[str],
+    ) -> dict[str, str]:
+        """Map each card name to the nearest preceding HH:MM when possible."""
+        if not names:
+            return {}
+        if not times:
+            return {}
+        time_spans = [
+            (m.start(), m.group(1))
+            for m in re.finditer(r"\b(\d{1,2}:\d{2})(?:\s*[AP]M)?\b", block, re.I)
+        ]
+        out: dict[str, str] = {}
+        for name in names:
+            # Prefer the last occurrence of the display name in the card.
+            pos = block.lower().rfind(name.lower())
+            if pos < 0:
+                out[name] = times[0]
+                continue
+            preceding = [t for p, t in time_spans if p <= pos]
+            out[name] = preceding[-1] if preceding else times[0]
+        return out
 
     @staticmethod
     def _norm_name(value: str) -> str:
@@ -3471,9 +3543,10 @@ class SportyBetDriver:
         """
         True when ``cand`` is the same fixture as open ``leg``.
 
-        Requires selection (or player) name match. When both sides have a
-        kickoff time and they differ, never match — that was the Glanowski
-        11:05 vs Schaniel 12:20 false block.
+        Requires selection (or player) name match. When the open bet carries
+        both players, the candidate pair must match. When both sides have a
+        kickoff and they differ, never match — that was the Glanowski 11:05
+        vs Schaniel 12:20 false block.
         """
         sel_n = self._norm_name(leg.selection)
         if not sel_n:
@@ -3516,6 +3589,10 @@ class SportyBetDriver:
         Prefer game_id / exact kickoff. Never soft-match a same-name rematch
         at a different kickoff — leave unmatched so the caller can use a
         pair-key fallback without stamping an unrelated fixture id.
+
+        Singles require an exact kickoff match when the bet carries a time;
+        without a kickoff they are not mapped to an upcoming fixture id
+        (finished/started singles must not block a later rematch).
         """
         for leg in open_legs:
             exact: list[MatchCandidate] = []
@@ -3531,7 +3608,25 @@ class SportyBetDriver:
                     exact.append(cand)
                 elif not leg_t or not cand_t:
                     unknown_time.append(cand)
-            pool = exact or unknown_time
+
+            bet_kind = (getattr(leg, "bet_type", None) or "single").strip().lower()
+            if bet_kind == "single":
+                # Players + kickoff must agree. No unknown-time soft map onto
+                # a later fixture of the same player (Glanowski→Schaniel).
+                if self._kickoff_hhmm(leg.start_time):
+                    pool = exact
+                else:
+                    pool = []
+            else:
+                # Acca selections: prefer exact kickoff; if no times, only
+                # accept when the selection uniquely identifies one fixture.
+                if exact:
+                    pool = exact
+                elif len(unknown_time) == 1:
+                    pool = unknown_time
+                else:
+                    pool = []
+
             if not pool:
                 continue
             # Prefer a candidate that already carries a SportyBet game_id.
