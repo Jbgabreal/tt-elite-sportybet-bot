@@ -3286,15 +3286,25 @@ class SportyBetDriver:
     def _is_forbidden_history_control(self, label: str) -> bool:
         return bool(re.search(r"cash\s*out|delete", str(label or ""), flags=re.I))
 
+    def _bet_history_card_locator(self):
+        """Broad locator for Bet History list/detail cards on the live DOM."""
+        return self.page.locator(
+            "[class*='bet-item'], [class*='BetItem'], [class*='bet-card'], "
+            "[class*='betCard'], [class*='bet-row'], [class*='BetRow'], "
+            "[class*='ticket-card'], [class*='TicketCard'], "
+            "[class*='order-item'], [class*='OrderItem'], "
+            "[class*='history-item'], [class*='HistoryItem'], "
+            "[class*='m-list-item'], [class*='list-item'], "
+            "div[class*='ticket'], li[class*='ticket'], "
+            "div[class*='order'], li[class*='order']"
+        )
+
     def _bet_history_page_text(self) -> str:
-        """Collect Bet History card HTML + body text for ticket parsing."""
+        """Collect Bet History card HTML; fall back to body text once."""
         chunks: list[str] = []
+        found_cards = False
         try:
-            cards = self.page.locator(
-                "[class*='bet-item'], [class*='BetItem'], [class*='ticket'], "
-                "[class*='order'], [class*='bet-card'], [class*='betCard'], "
-                "[class*='bet-row'], [class*='BetRow']"
-            )
+            cards = self._bet_history_card_locator()
             if cards.count() > 0:
                 for i in range(min(cards.count(), 40)):
                     try:
@@ -3304,52 +3314,98 @@ class SportyBetDriver:
                             html = node.evaluate("el => el.outerHTML")
                         except Exception:
                             html = ""
-                        text = node.inner_text(timeout=1500).strip()
-                        if html:
+                        text = ""
+                        try:
+                            raw = node.inner_text(timeout=1500)
+                            text = raw.strip() if isinstance(raw, str) else ""
+                        except Exception:
+                            text = ""
+                        if html and isinstance(html, str):
                             chunks.append(html)
+                            found_cards = True
                         elif text:
                             chunks.append(f'<div class="bet-item">{text}</div>')
+                            found_cards = True
                     except Exception:
                         continue
         except Exception:
             pass
-        try:
-            body = self.page.locator("body").inner_text(timeout=5000)
-            if body.strip():
-                chunks.append(body)
-        except Exception:
-            pass
+        # Only append body when card scrapes failed — avoids duplicate rows
+        # that skew row_index vs the live DOM locator.
+        if not found_cards:
+            try:
+                body = self.page.locator("body").inner_text(timeout=5000)
+                if isinstance(body, str) and body.strip():
+                    chunks.append(body)
+            except Exception:
+                pass
         return "\n".join(chunks)
 
     def _bet_history_list_row_locators(self):
         """Locator for Bet History list rows (never Cashout/Delete buttons)."""
-        return self.page.locator(
-            "[class*='bet-item'], [class*='BetItem'], [class*='bet-card'], "
-            "[class*='betCard'], [class*='bet-row'], [class*='BetRow'], "
-            "[class*='ticket-card']"
-        )
+        return self._bet_history_card_locator()
 
-    def _try_bet_history_date_filter(self) -> None:
-        """Select Today / recent date filter when SportyBet exposes one."""
-        for label in ("Today", "Last 7 Days", "Last 7 days", "Recent"):
-            if self._is_forbidden_history_control(label):
-                continue
+    def _bet_history_date_filter_label(self) -> str:
+        """Best-effort label of the current date filter (All Dates / Today / …)."""
+        for label in ("All Dates", "Today", "Last 7 Days", "Last 7 days", "Recent"):
             try:
-                # Open "All Dates" dropdown if present.
-                dropdown = self.page.get_by_text(
-                    re.compile(r"All\s*Dates?", re.I)
-                )
-                if dropdown.count() > 0:
-                    self._click_first_visible(dropdown, timeout=1200)
-                    time.sleep(0.3)
-                opt = self.page.get_by_text(
+                node = self.page.get_by_text(
                     re.compile(rf"^{re.escape(label)}$", re.I)
                 )
-                if opt.count() > 0 and self._click_first_visible(opt, timeout=1200):
-                    time.sleep(0.8)
-                    return
+                if node.count() > 0:
+                    return label
             except Exception:
                 continue
+        return "unknown"
+
+    def _try_bet_history_date_filter(self) -> str:
+        """
+        Leave All Dates alone (Bukola: settled tickets appear under All Dates).
+
+        Previously forced Today, which could hide same-day tickets when the
+        site's "today" boundary disagreed with site_timezone. Returns the
+        active filter label for logging.
+        """
+        label = self._bet_history_date_filter_label()
+        logger.info("Bet History date filter left as: %s", label)
+        return label
+
+    def _save_bet_history_list_snapshot(self, *, page_number: int = 1) -> Optional[Path]:
+        """
+        Save a sanitized Bet History list HTML snapshot under artifacts/logs.
+
+        Strips obvious balance / account / phone / email strings. Never clicks
+        Delete or Cashout.
+        """
+        try:
+            html = ""
+            try:
+                html = self.page.locator("body").inner_html(timeout=3000) or ""
+            except Exception:
+                html = self.page.content() or ""
+            if not isinstance(html, str) or not html.strip():
+                return None
+            sanitized = re.sub(
+                r"(?i)(balance|available|wallet|account\s*(?:id|no\.?|#)?|"
+                r"phone|tel|email|mobile)\s*[:#]?\s*"
+                r"(?:NGN|₦)?\s*[0-9A-Za-z@.+_\-]{3,}",
+                r"\1: [redacted]",
+                html,
+            )
+            # Keep Total Stake / Odds / Return figures for fixture building.
+            logs_dir = Path(self.settings.artifacts_dir) / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            path = self._artifact_stamp(
+                f"bet_history_list_p{page_number}", ".html"
+            )
+            # Place under logs/ explicitly.
+            path = logs_dir / path.name
+            path.write_text(sanitized, encoding="utf-8")
+            logger.info("Bet History list snapshot saved: %s", path)
+            return path
+        except Exception as exc:
+            logger.info("Bet History list snapshot skipped: %s", exc)
+            return None
 
     def _click_bet_history_page(self, page_number: int) -> bool:
         """Click numbered pagination (1..10). Never Cashout/Delete."""
@@ -3366,26 +3422,86 @@ class SportyBetDriver:
             return False
         return False
 
-    def _open_bet_history_list_row(self, row_index: int) -> bool:
-        """Open a list row's Ticket Details. Never clicks Delete/Cashout."""
+    def _open_bet_history_list_row(
+        self,
+        row_index: int,
+        *,
+        placed_hint: str = "",
+        stake_ngn: Optional[float] = None,
+        raw_text: str = "",
+    ) -> bool:
+        """
+        Open a list row's Ticket Details. Never clicks Delete/Cashout.
+
+        Prefers class-based row locators; falls back to clicking the placed
+        datetime / stake text when the live DOM uses unfamiliar class names.
+        """
         try:
             rows = self._bet_history_list_row_locators()
-            if row_index < 0 or row_index >= rows.count():
-                return False
-            node = rows.nth(row_index)
-            # Guard: skip if the only clickable text is Delete/Cashout.
-            try:
-                label = (node.inner_text(timeout=800) or "")[:80]
-                if self._is_forbidden_history_control(label) and len(label) < 24:
-                    return False
-            except Exception:
-                pass
-            node.click(timeout=2500)
-            time.sleep(1.0)
-            return True
+            if 0 <= row_index < rows.count():
+                node = rows.nth(row_index)
+                try:
+                    label = node.inner_text(timeout=800)
+                    label_s = label if isinstance(label, str) else ""
+                    if (
+                        self._is_forbidden_history_control(label_s)
+                        and len(label_s) < 24
+                    ):
+                        return False
+                except Exception:
+                    pass
+                node.click(timeout=2500)
+                time.sleep(1.0)
+                return True
         except Exception as exc:
-            logger.debug("Open Bet History row %s failed: %s", row_index, exc)
-            return False
+            logger.debug("Open Bet History row %s by index failed: %s", row_index, exc)
+
+        # Text fallback for live DOM without our class hooks.
+        needles: list[str] = []
+        if placed_hint:
+            needles.append(placed_hint)
+        if stake_ngn is not None:
+            needles.append(f"{stake_ngn:,.2f}")
+            needles.append(f"{stake_ngn:.2f}")
+        if raw_text:
+            # First fixture-ish line from the row text.
+            m = re.search(
+                r"([A-Z][A-Za-z'’\-, ]{2,40}\s(?:v|vs\.?)\s[A-Za-z'’\-, ]{2,40})",
+                raw_text,
+            )
+            if m:
+                needles.append(m.group(1)[:60])
+        for needle in needles:
+            if not needle or self._is_forbidden_history_control(needle):
+                continue
+            try:
+                loc = self.page.get_by_text(needle, exact=False)
+                for i in range(min(loc.count(), 6)):
+                    node = loc.nth(i)
+                    try:
+                        if not node.is_visible():
+                            continue
+                        txt = node.inner_text(timeout=500)
+                        if isinstance(txt, str) and self._is_forbidden_history_control(
+                            txt
+                        ):
+                            continue
+                        node.click(timeout=2500)
+                        time.sleep(1.0)
+                        logger.info(
+                            "Opened Bet History row via text fallback %r", needle
+                        )
+                        return True
+                    except Exception:
+                        continue
+            except Exception:
+                continue
+        logger.info(
+            "Could not open Bet History row index=%s placed=%r",
+            row_index,
+            placed_hint,
+        )
+        return False
 
     def _navigate_back_from_ticket_detail(self) -> None:
         """Return from Ticket Details to the Settled list (never Delete)."""
@@ -3414,22 +3530,26 @@ class SportyBetDriver:
         navigate: bool = True,
         return_to_tournament: bool = True,
         open_tickets: Optional[Sequence[dict[str, Any]]] = None,
+        activity_log: Optional[Any] = None,
     ) -> list[Any]:
         """
         Read settled SportyBet tickets for open local tickets only.
 
         Flow (Bukola):
         1. Start from open local tickets.
-        2. Settled filter (+ today/recent date filter when available).
+        2. Settled filter; leave All Dates alone.
         3. Read list page 1; page further only while rows are newer than the
            oldest open ticket (cap ~3 pages).
-        4. Pre-match list rows by placed time, type, player-name set, stake.
+        4. Pre-match list rows by placed time, type, surname set, stake.
         5. Open Ticket Details only for rows that match an open local ticket;
            confirm Game IDs / picks / odds there; navigate back after each.
         6. Never open unmatched rows. Never click Delete or Cashout.
+
+        Always logs pass progress (filter, rows/page, per-ticket match reasons).
         """
         from tt_elite_bot.bet_history import (
             HistoryTicket,
+            best_prematch_for_ticket,
             find_open_tickets_for_list_row,
             oldest_open_placed_at,
             parse_bet_history_list_rows,
@@ -3437,31 +3557,59 @@ class SportyBetDriver:
             should_fetch_next_list_page,
         )
 
+        def _alog(msg: str, *, level: str = "info") -> None:
+            logger.info("%s", msg)
+            if activity_log is None:
+                return
+            try:
+                activity_log(str(msg), level=level, category="settle")
+            except TypeError:
+                try:
+                    activity_log(str(msg), category="settle")
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
         history_url = getattr(self.settings, "bet_history_url", None) or _BET_HISTORY_URL
         locals_open = [dict(t) for t in (open_tickets or []) if t]
         detail_tickets: list[HistoryTicket] = []
         seen_detail_ids: set[str] = set()
         try:
             if navigate:
+                _alog(f"Bet History: opening {history_url}")
                 self.page.goto(history_url, wait_until="domcontentloaded")
                 time.sleep(1.5)
+            else:
+                _alog("Bet History: using current page (navigate=False)")
             self.assert_session_ok()
-            # Prefer Settled for settlement; ignore Cashout/Delete labels.
             settled_clicked = False
+            clicked_filters: list[str] = []
             for label in views:
                 if self._is_forbidden_history_control(str(label)):
                     continue
                 if self._click_bet_history_tab(str(label)):
+                    clicked_filters.append(str(label))
                     if re.search(r"settled", str(label), flags=re.I):
                         settled_clicked = True
             if not settled_clicked:
-                self._click_bet_history_tab("Settled")
-            self._try_bet_history_date_filter()
+                if self._click_bet_history_tab("Settled"):
+                    clicked_filters.append("Settled")
+                    settled_clicked = True
+            date_label = self._try_bet_history_date_filter()
+            _alog(
+                "Bet History: filters clicked="
+                f"{clicked_filters or ['(none)']} settled={settled_clicked} "
+                f"date={date_label} open_locals={len(locals_open)}"
+            )
 
             if not locals_open:
-                # Loss-streak / status-only path: list statuses, no detail clicks.
                 combined = self._bet_history_page_text()
                 list_rows = parse_bet_history_list_rows(combined)
+                _alog(
+                    f"Bet History: no open locals — list rows={len(list_rows)} "
+                    "(status-only, no detail clicks)"
+                )
                 for row in list_rows:
                     if row.status in {"won", "lost", "void", "cashout"}:
                         detail_tickets.append(
@@ -3474,7 +3622,6 @@ class SportyBetDriver:
                                 raw_text=row.raw_text,
                             )
                         )
-                # Also accept detail-shaped HTML if the page already shows it.
                 for t in parse_bet_history_tickets(combined):
                     detail_tickets.append(t)
                 return detail_tickets
@@ -3483,27 +3630,64 @@ class SportyBetDriver:
                 locals_open, settings=self.settings
             )
             page_number = 1
+            all_rows_for_diag: list[Any] = []
             while True:
                 page_text = self._bet_history_page_text()
+                if page_number == 1:
+                    snap = self._save_bet_history_list_snapshot(
+                        page_number=page_number
+                    )
+                    if snap is not None:
+                        _alog(f"Bet History: list snapshot {snap}")
                 rows = parse_bet_history_list_rows(page_text)
+                all_rows_for_diag.extend(rows)
+                _alog(
+                    f"Bet History: page {page_number} parsed rows={len(rows)} "
+                    f"dom_cards={self._bet_history_list_row_locators().count()}"
+                )
                 for row in rows:
                     matches = find_open_tickets_for_list_row(
                         row, locals_open, settings=self.settings
                     )
                     if len(matches) != 1:
                         if len(matches) > 1:
-                            logger.info(
-                                "Bet History list row ambiguous (%d open locals) "
-                                "— not opening detail: %s",
-                                len(matches),
-                                (row.raw_text or "")[:120],
+                            codes = [
+                                m.get("booking_code") or m.get("ticket_id")
+                                for m in matches
+                            ]
+                            _alog(
+                                "Bet History: ambiguous list row for "
+                                f"{codes} — not opening "
+                                f"placed={row.placed_hint!r} stake={row.stake_ngn}"
                             )
                         continue
-                    if not self._open_bet_history_list_row(row.row_index):
+                    hit = matches[0]
+                    code = hit.get("booking_code") or hit.get("ticket_id")
+                    _alog(
+                        f"Bet History: opening detail for {code} "
+                        f"(placed={row.placed_hint!r} stake={row.stake_ngn})"
+                    )
+                    opened = self._open_bet_history_list_row(
+                        row.row_index,
+                        placed_hint=row.placed_hint,
+                        stake_ngn=row.stake_ngn,
+                        raw_text=row.raw_text,
+                    )
+                    if not opened:
+                        _alog(
+                            f"Bet History: FAILED to open detail for {code}",
+                            level="warning",
+                        )
                         continue
                     try:
                         detail_html = self._bet_history_page_text()
                         parsed = parse_bet_history_tickets(detail_html)
+                        if not parsed:
+                            _alog(
+                                f"Bet History: detail opened for {code} but "
+                                "parser found no Ticket Details",
+                                level="warning",
+                            )
                         for ticket in parsed:
                             tid = (ticket.ticket_id or "").strip()
                             if tid and tid in seen_detail_ids:
@@ -3511,9 +3695,16 @@ class SportyBetDriver:
                             if tid:
                                 seen_detail_ids.add(tid)
                             detail_tickets.append(ticket)
+                            _alog(
+                                f"Bet History: detail ok id={tid or '?'} "
+                                f"status={ticket.status} "
+                                f"odds={ticket.total_odds} "
+                                f"legs={len(ticket.legs)} "
+                                f"games_ids="
+                                f"{[lg.game_id for lg in ticket.legs]}"
+                            )
                     finally:
                         self._navigate_back_from_ticket_detail()
-                        # Re-assert Settled filter after back navigation.
                         self._click_bet_history_tab("Settled")
 
                 if not should_fetch_next_list_page(
@@ -3522,13 +3713,39 @@ class SportyBetDriver:
                     oldest_open=oldest,
                     settings=self.settings,
                 ):
+                    _alog(
+                        f"Bet History: stop paging after page {page_number} "
+                        f"(oldest_open={oldest.isoformat() if oldest else None})"
+                    )
                     break
                 page_number += 1
                 if not self._click_bet_history_page(page_number):
+                    _alog(
+                        f"Bet History: pagination control for page "
+                        f"{page_number} not found — stop"
+                    )
                     break
+
+            # Per open local: log best candidate row + match reasons.
+            for ticket in locals_open:
+                info = best_prematch_for_ticket(
+                    ticket, all_rows_for_diag, settings=self.settings
+                )
+                if info is None:
+                    code = ticket.get("booking_code") or ticket.get("ticket_id")
+                    _alog(
+                        f"Bet History: {code}: no list rows to compare"
+                    )
+                else:
+                    _alog(f"Bet History prematch: {info['summary']}")
+
+            _alog(
+                f"Bet History: done details={len(detail_tickets)} "
+                f"ids={[t.ticket_id for t in detail_tickets]}"
+            )
             return detail_tickets
         except Exception as exc:
-            logger.info("Bet history ticket scrape failed: %s", exc)
+            _alog(f"Bet History ticket scrape failed: {exc}", level="warning")
             return detail_tickets
         finally:
             if return_to_tournament:

@@ -12,6 +12,7 @@ import pytest
 from tt_elite_bot.bet_history import (
     HistoryTicket,
     HistoryTicketLeg,
+    explain_prematch_list_row,
     find_open_tickets_for_list_row,
     match_history_ticket,
     parse_bet_history_list_rows,
@@ -886,3 +887,139 @@ def test_pipeline_settles_from_sportybet_history(
     assert ticket["status"] == "settled"
     assert ticket["result"] == "win"
     assert ticket["sportybet_ticket_id"] == "746100"
+
+
+def _tpx2yx_open_ticket_payload(tmp_settings: Settings) -> dict:
+    return {
+        "booking_code": "TPX2YX",
+        "total_odds": 2.56,
+        "stake_ngn": 6600.0,
+        "legs": [
+            {
+                "match_id": "id:29239|a",
+                "game_id": "29239",
+                "player_a": "Glanowski, Jakub",
+                "player_b": "Schaniel, Tomasz",
+                "selection": "Schaniel, Tomasz",
+                "side_index": 1,
+                "odds": 1.54,
+                "start_time": _past(1, tmp_settings),
+            },
+            {
+                "match_id": "id:43033|a",
+                "game_id": "43033",
+                "player_a": "Strejc, Martin",
+                "player_b": "Flicek, Petr",
+                "selection": "Strejc, Martin",
+                "side_index": 0,
+                "odds": 1.66,
+                "start_time": _past(1, tmp_settings),
+            },
+        ],
+        "mode": "live",
+        "bet_type": BET_TYPE_ACCA,
+    }
+
+
+def test_list_parses_comma_less_sportybet_names() -> None:
+    """Live list shows 'Schaniel Tomasz' without a comma — must still parse."""
+    rows = parse_bet_history_list_rows(_load("settled_list_tpx2yx_won.html"))
+    assert len(rows) == 4
+    won = next(r for r in rows if float(r.stake_ngn or 0) == 6600.0)
+    assert won.status == "won"
+    assert won.bet_type == "multiple"
+    assert {p for pair in won.fixtures for p in pair} >= {
+        "Glanowski, Jakub",
+        "Schaniel Tomasz",
+        "Strejc, Martin",
+        "Flicek Petr",
+    }
+    assert won.surname_set() == frozenset(
+        {"glanowski", "schaniel", "strejc", "flicek"}
+    )
+
+
+def test_tpx2yx_list_prematch_and_detail_settle_won(
+    tmp_settings: Settings, ledger: Ledger
+) -> None:
+    """
+    End-to-end: TPX2YX list-prematches the ₦6,600 Won row (mixed name formats),
+    detail confirms Game IDs 29239/43033, settles win with sportybet_ticket_id=746218.
+    """
+    rows = parse_bet_history_list_rows(_load("settled_list_tpx2yx_won.html"))
+    detail = parse_bet_history_tickets(_load("settled_detail_tpx2yx_won.html"))
+    payload = _tpx2yx_open_ticket_payload(tmp_settings)
+    ledger.record_open_ticket("t-tpx2yx", **payload)
+    with ledger._conn() as conn:
+        conn.execute(
+            "UPDATE tickets SET placed_at = ? WHERE ticket_id = ?",
+            (_placed_iso("15/12/2026 12:05"), "t-tpx2yx"),
+        )
+    open_ticket = next(
+        t for t in ledger.list_tickets() if t["ticket_id"] == "t-tpx2yx"
+    )
+
+    won_row = next(r for r in rows if float(r.stake_ngn or 0) == 6600.0)
+    diag = explain_prematch_list_row(
+        won_row, open_ticket, settings=tmp_settings
+    )
+    assert diag["matched"] is True, diag["summary"]
+    assert "MATCH" in diag["summary"]
+    hits = find_open_tickets_for_list_row(
+        won_row, [open_ticket], settings=tmp_settings
+    )
+    assert len(hits) == 1
+
+    matched = match_history_ticket(
+        open_ticket, detail, settings=tmp_settings
+    )
+    assert matched is not None
+    assert matched.ticket_id == "746218"
+    assert matched.status == "won"
+    assert matched.payout_ngn == 17378.41
+
+    result = ledger.settle_tickets_from_sportybet(
+        detail, settings=tmp_settings
+    )
+    assert result["tickets"] == 1
+    ticket = next(t for t in ledger.list_tickets() if t["ticket_id"] == "t-tpx2yx")
+    assert ticket["status"] == "settled"
+    assert ticket["result"] == "win"
+    assert ticket["sportybet_ticket_id"] == "746218"
+
+
+def test_pipeline_settles_tpx2yx_won_from_detail(
+    tmp_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POST /api/outcomes/settle path: TPX2YX → Won + sportybet_ticket_id=746218."""
+    html = _load("settled_detail_tpx2yx_won.html")
+
+    def _factory(s, headed=True):
+        return _SettleDriver(s, history_html=html, headed=headed)
+
+    service = DashboardService(tmp_settings, driver_factory=_factory)
+    payload = _tpx2yx_open_ticket_payload(tmp_settings)
+    service.ledger.record_open_ticket("pipe-tpx", **payload)
+    with service.ledger._conn() as conn:
+        conn.execute(
+            "UPDATE tickets SET placed_at = ? WHERE ticket_id = ?",
+            (_placed_iso("15/12/2026 12:05"), "pipe-tpx"),
+        )
+    monkeypatch.setattr(
+        "tt_elite_bot.web.service.H2HClient.apply_pongdata_session_sweeps",
+        lambda self, ledger, candidates, extra_players=None: 0,
+    )
+    out = service.settle_outcomes()
+    assert out.ok
+    ticket = {
+        t["ticket_id"]: t for t in service.ledger.list_tickets()
+    }["pipe-tpx"]
+    assert ticket["status"] == "settled"
+    assert ticket["result"] == "win"
+    assert ticket["sportybet_ticket_id"] == "746218"
+    # Always-on Bet History activity log (even when details_read > 0).
+    activity = " ".join(
+        str(a.get("message") or "") for a in service.ledger.list_activity(limit=30)
+    )
+    assert "SportyBet" in activity
+    assert "746218" in activity or "settlement" in activity.lower()

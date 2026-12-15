@@ -3256,6 +3256,15 @@ class DashboardService:
                         for t in self.ledger.list_tickets(limit=200)
                         if str(t.get("status") or "").lower() == "open"
                     ]
+                    self.ledger.log_activity(
+                        (
+                            "SportyBet Bet History pass starting: "
+                            f"open_locals={len(open_locals)} "
+                            f"codes="
+                            f"{[t.get('booking_code') or t.get('ticket_id') for t in open_locals[:12]]}"
+                        ),
+                        category="settle",
+                    )
                     # Open-local-first: only open Ticket Details for list rows
                     # that soft-match an open local ticket (never Delete/Cashout).
                     try:
@@ -3264,14 +3273,30 @@ class DashboardService:
                             navigate=True,
                             return_to_tournament=True,
                             open_tickets=open_locals,
+                            activity_log=self.ledger.log_activity,
                         )
                     except TypeError:
-                        # Older driver stubs in tests may lack open_tickets=.
-                        hist = reader(
-                            views=("Settled",),
-                            navigate=True,
-                            return_to_tournament=True,
-                        )
+                        # Older driver stubs in tests may lack new kwargs.
+                        try:
+                            hist = reader(
+                                views=("Settled",),
+                                navigate=True,
+                                return_to_tournament=True,
+                                open_tickets=open_locals,
+                            )
+                        except TypeError:
+                            hist = reader(
+                                views=("Settled",),
+                                navigate=True,
+                                return_to_tournament=True,
+                            )
+                else:
+                    self.ledger.log_activity(
+                        "SportyBet Bet History pass skipped: driver has no reader",
+                        level="warning",
+                        category="settle",
+                    )
+                hist_n = len(hist) if hist else 0
                 if hist:
                     sporty = self.ledger.settle_tickets_from_sportybet(
                         hist, settings=settings
@@ -3282,16 +3307,27 @@ class DashboardService:
                     summary["sportybet_legs"] = int(
                         sporty.get("scan_legs") or 0
                     )
-                    if summary["sportybet_tickets"] or summary["sportybet_legs"]:
-                        self.ledger.log_activity(
-                            (
-                                "SportyBet settlement: "
-                                f"tickets={summary['sportybet_tickets']} "
-                                f"legs={summary['sportybet_legs']} "
-                                f"unmatched={sporty.get('unmatched', 0)}"
-                            ),
-                            category="settle",
-                        )
+                    self.ledger.log_activity(
+                        (
+                            "SportyBet settlement: "
+                            f"details_read={hist_n} "
+                            f"tickets={summary['sportybet_tickets']} "
+                            f"legs={summary['sportybet_legs']} "
+                            f"unmatched={sporty.get('unmatched', 0)} "
+                            f"ids="
+                            f"{[getattr(h, 'ticket_id', None) for h in hist[:12]]}"
+                        ),
+                        category="settle",
+                    )
+                else:
+                    self.ledger.log_activity(
+                        (
+                            "SportyBet settlement: no Ticket Details collected "
+                            f"(details_read=0; check Bet History prematch logs)"
+                        ),
+                        level="warning",
+                        category="settle",
+                    )
             except Exception as exc:
                 logger.info("SportyBet settlement skipped: %s", exc)
                 self.ledger.log_activity(
