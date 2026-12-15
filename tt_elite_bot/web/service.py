@@ -1526,8 +1526,6 @@ class DashboardService:
         keyed so an open/placed single does not block that leg in an acca.
         Rebuilds remaining accas after dropping conflicting acca legs.
         """
-        from tt_elite_bot.strategy import BET_TYPE_ACCA, BET_TYPE_SINGLE
-
         placed_out: list[AccaOut] = []
         pending: dict[str, AccaTicket] = {}
         stakes: dict[str, float] = {}
@@ -1915,6 +1913,14 @@ class DashboardService:
                     open_legs = driver.read_open_bet_legs(
                         candidates=candidates, navigate=True
                     )
+                    # Drop prior open_bet rows (incl. stale soft-matched singles
+                    # like Glanowski→Schaniel) then rewrite from this sync.
+                    cleared = self.ledger.clear_leg_blocks(source="open_bet")
+                    if cleared:
+                        self.ledger.log_activity(
+                            f"Cleared {cleared} stale open-bet block(s) before sync",
+                            category="scan",
+                        )
                     for ob in open_legs:
                         key = ob.match_key
                         if not key and ob.selection:
@@ -2045,8 +2051,6 @@ class DashboardService:
                     self._set_scan(phase="book", message=phase_msg)
                     # Dry-run: rebuild with bet-type-scoped open-bet exclusions
                     # so an open single still joins an acca.
-                    from tt_elite_bot.strategy import BET_TYPE_ACCA, BET_TYPE_SINGLE
-
                     skip_open = bool(
                         getattr(settings, "skip_legs_in_open_bets", True)
                     )
