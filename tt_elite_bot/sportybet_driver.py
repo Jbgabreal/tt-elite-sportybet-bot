@@ -3268,57 +3268,110 @@ class SportyBetDriver:
 
     # --- bet history / loss streak ---
 
+    def _click_bet_history_tab(self, label: str) -> bool:
+        """Click Settled / Unsettled filter tab. Never clicks Cashout."""
+        if re.search(r"cash\s*out", label, flags=re.I):
+            return False
+        try:
+            tab = self.page.get_by_text(re.compile(rf"^{re.escape(label)}$", re.I))
+            if tab.count() > 0 and self._click_first_visible(tab, timeout=1500):
+                time.sleep(0.8)
+                return True
+        except Exception:
+            return False
+        return False
+
+    def _bet_history_page_text(self) -> str:
+        """Collect Bet History card HTML + body text for ticket parsing."""
+        chunks: list[str] = []
+        try:
+            cards = self.page.locator(
+                "[class*='bet-item'], [class*='BetItem'], [class*='ticket'], "
+                "[class*='order'], [class*='bet-card'], [class*='betCard']"
+            )
+            if cards.count() > 0:
+                for i in range(min(cards.count(), 40)):
+                    try:
+                        node = cards.nth(i)
+                        html = ""
+                        try:
+                            html = node.evaluate("el => el.outerHTML")
+                        except Exception:
+                            html = ""
+                        text = node.inner_text(timeout=1500).strip()
+                        if html:
+                            chunks.append(html)
+                        elif text:
+                            chunks.append(f'<div class="bet-item">{text}</div>')
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        try:
+            body = self.page.locator("body").inner_text(timeout=5000)
+            if body.strip():
+                chunks.append(body)
+        except Exception:
+            pass
+        return "\n".join(chunks)
+
+    def read_bet_history_tickets(
+        self,
+        *,
+        views: Sequence[str] = ("Settled",),
+        navigate: bool = True,
+        return_to_tournament: bool = True,
+    ) -> list[Any]:
+        """
+        Read SportyBet Bet History tickets (Settled / Unsettled) as structured
+        records matched later by booking code.
+
+        Read-only: never clicks Cashout. Restores the tournament page afterward
+        so placement / betslip state is undisturbed.
+        """
+        from tt_elite_bot.bet_history import parse_bet_history_tickets
+
+        history_url = getattr(self.settings, "bet_history_url", None) or _BET_HISTORY_URL
+        combined = ""
+        try:
+            if navigate:
+                self.page.goto(history_url, wait_until="domcontentloaded")
+                time.sleep(1.5)
+            self.assert_session_ok()
+            for label in views:
+                if re.search(r"cash\s*out", str(label), flags=re.I):
+                    continue
+                self._click_bet_history_tab(str(label))
+                combined += "\n" + self._bet_history_page_text()
+            tickets = parse_bet_history_tickets(combined)
+            return tickets
+        except Exception as exc:
+            logger.info("Bet history ticket scrape failed: %s", exc)
+            return []
+        finally:
+            if return_to_tournament:
+                try:
+                    self.goto_tournament()
+                except Exception as exc:
+                    logger.debug("Return to tournament after history skipped: %s", exc)
+
     def read_bet_history_results(
         self, *, limit: int = 20, navigate: bool = True
     ) -> list[str]:
         """
         Read recent settled SportyBet tickets newest-first as
-        ``won`` / ``lost`` / ``void`` labels.
-        """
-        if navigate:
-            self.page.goto(_BET_HISTORY_URL, wait_until="domcontentloaded")
-            time.sleep(2)
-        self.assert_session_ok()
-        results: list[str] = []
-        try:
-            # Prefer dedicated status nodes; fall back to scanning ticket cards.
-            status_nodes = self.page.locator(
-                "[class*='status'], [class*='Status'], [class*='bet-status']"
-            )
-            texts: list[str] = []
-            if status_nodes.count() > 0:
-                for i in range(min(status_nodes.count(), limit * 3)):
-                    try:
-                        t = status_nodes.nth(i).inner_text(timeout=1500).strip()
-                        if t:
-                            texts.append(t)
-                    except Exception:
-                        continue
-            if not texts:
-                body = self.page.locator("body").inner_text(timeout=5000)
-                # Pull Won/Lost/Void tokens in document order (approx newest first
-                # when SportyBet lists newest at top).
-                for m in re.finditer(
-                    r"\b(Won|Lost|Void|Pending|Open)\b", body, flags=re.I
-                ):
-                    texts.append(m.group(1))
+        ``won`` / ``lost`` / ``void`` labels (for loss-streak sync).
 
-            for t in texts:
-                label = t.strip().lower()
-                if "won" in label or label == "w":
-                    results.append("won")
-                elif "lost" in label or label == "l":
-                    results.append("lost")
-                elif "void" in label:
-                    results.append("void")
-                elif "pending" in label or "open" in label:
-                    # Skip unsettled
-                    continue
-                if len(results) >= limit:
-                    break
-        except Exception as exc:
-            logger.info("Bet history scrape failed: %s", exc)
-        return results
+        Uses ticket-matched Bet History parsing (not bare Won/Lost regex).
+        """
+        from tt_elite_bot.bet_history import history_results_newest_first
+
+        tickets = self.read_bet_history_tickets(
+            views=("Settled",),
+            navigate=navigate,
+            return_to_tournament=True,
+        )
+        return history_results_newest_first(tickets, limit=limit)
 
     def sync_loss_streak_from_history(
         self, *, limit: int = 20, navigate: bool = True

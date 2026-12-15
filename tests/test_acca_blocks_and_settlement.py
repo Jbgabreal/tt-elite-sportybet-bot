@@ -224,7 +224,7 @@ def test_schaniel_regression_gets_his_single(
         1.48,
         mid="id:29239|b",
         gid="29239",
-        start="12:20",
+        start=_future_hhmm(4),
     )
     # Only the Madej 11:05 open single exists — must not block Schaniel.
     ledger.add_leg_block(

@@ -69,6 +69,8 @@ class StrategySettingsOut(BaseModel):
     skip_legs_in_open_bets: bool = True
     # Skip book/place when kickoff is within this many minutes of now.
     min_minutes_to_start_for_placement: int = 2
+    # Ticket settlement: sportybet_then_pongdata | sportybet | pongdata
+    settlement_source: str = "sportybet_then_pongdata"
     # Comma-separated SportyBet tournament ids (default TT Elite + TT Cup).
     tournament_ids: list[str] = Field(default_factory=lambda: ["36377", "32129"])
 

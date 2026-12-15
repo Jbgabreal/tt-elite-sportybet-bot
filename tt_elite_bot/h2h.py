@@ -825,6 +825,8 @@ class PongdataScoreline:
     score_opponent: int
     match_date: date
     player_id: str = ""
+    # Stable page order (0 = earliest row on today's list).
+    match_order: int = 0
 
 
 @dataclass(frozen=True)
@@ -1224,6 +1226,7 @@ def parse_pongdata_player_matches(
                 score_opponent=so,
                 match_date=match_day,
                 player_id=player_id,
+                match_order=len(out),
             )
         )
     return out
@@ -1954,6 +1957,7 @@ class H2HClient:
         self,
         ledger: object,
         candidates: Sequence[object],
+        extra_players: Optional[Sequence[str]] = None,
     ) -> int:
         """
         Record today's finished PongData scorelines + same-day W–L into ledger.
@@ -1961,7 +1965,13 @@ class H2HClient:
         Persists every completed match (not only 0–3 sweeps) so forensic
         backtests and same-day first-match / cold-net vetoes have clean data.
         Uses SportyBet display names from ``candidates`` so vetoes match
-        ``selection`` strings exactly. Returns number of scorelines recorded.
+        ``selection`` strings exactly.
+
+        Also fetches every player on open tickets (via
+        ``ledger.open_ticket_player_names`` / ``extra_players``) so unsettled
+        tickets whose fixtures left the upcoming board still get results.
+
+        Returns number of scorelines recorded.
         """
         record = getattr(ledger, "record_leg_scoreline", None)
         record_form = getattr(ledger, "record_same_day_form", None)
@@ -1971,16 +1981,31 @@ class H2HClient:
         # Unique SportyBet selections / players appearing in this window.
         sporty_names: list[str] = []
         seen_names: set[str] = set()
+
+        def _add_name(name: object) -> None:
+            if not name:
+                return
+            text = str(name).strip()
+            if not text:
+                return
+            key = text.lower()
+            if key in seen_names:
+                return
+            seen_names.add(key)
+            sporty_names.append(text)
+
         for c in candidates:
             for attr in ("selection", "player_a", "player_b"):
-                name = getattr(c, attr, None)
-                if not name:
-                    continue
-                key = str(name).strip().lower()
-                if key in seen_names:
-                    continue
-                seen_names.add(key)
-                sporty_names.append(str(name).strip())
+                _add_name(getattr(c, attr, None))
+        for name in extra_players or ():
+            _add_name(name)
+        open_names = getattr(ledger, "open_ticket_player_names", None)
+        if callable(open_names):
+            try:
+                for name in open_names() or []:
+                    _add_name(name)
+            except Exception as exc:
+                logger.info("open-ticket player names skipped: %s", exc)
 
         recorded = 0
         for sporty in sporty_names:
@@ -2031,6 +2056,7 @@ class H2HClient:
                 match_id = (
                     f"pongdata:{pid}:{row.match_date.isoformat()}:"
                     f"{slugify_name(row.opponent)}:"
+                    f"{int(getattr(row, 'match_order', 0))}:"
                     f"{row.score_player}-{row.score_opponent}"
                 )
                 try:
@@ -2041,6 +2067,7 @@ class H2HClient:
                         winner=winner,
                         score_a=score_a,
                         score_b=score_b,
+                        match_order=int(getattr(row, "match_order", 0)),
                     )
                     recorded += 1
                 except Exception as exc:

@@ -178,6 +178,13 @@ class Settings(BaseSettings):
         "https://www.sportybet.com/ng/my_accounts/bet_history/sport_bets"
     )
 
+    # Ticket settlement source:
+    # - sportybet_then_pongdata (default): Bet History is authoritative; PongData
+    #   fills remaining open tickets / scan_legs and never overrides SportyBet
+    # - sportybet: Bet History only
+    # - pongdata: scorelines only (legacy)
+    settlement_source: str = "sportybet_then_pongdata"
+
     silent_on_pass: bool = True
 
     # Exclude legs already present in the user's open/unsettled SportyBet bets
