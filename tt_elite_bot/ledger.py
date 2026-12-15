@@ -9,9 +9,14 @@ import unicodedata
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional, Sequence
+
+# Scoreline may arrive slightly before wall-clock kickoff; still require it not
+# come from an earlier same-day rematch.
+_SCORELINE_KICKOFF_TOLERANCE = timedelta(minutes=5)
+_ACCA_BLOCK_POST_KICKOFF_MINUTES = 20.0
 
 
 def _utc_now() -> str:
@@ -134,48 +139,102 @@ def _parse_iso_timestamp(value: Optional[str]) -> Optional[datetime]:
         return None
 
 
+def _kickoff_not_before(
+    start_time: Optional[str],
+    *,
+    session_date: Optional[str] = None,
+    settings: Any = None,
+) -> Optional[datetime]:
+    """Earliest UTC instant a scoreline may settle this leg (kickoff − tolerance)."""
+    text = (start_time or "").strip()
+    if not text:
+        return None
+    try:
+        from tt_elite_bot.notifier import kickoff_in_site_tz
+
+        on_date = None
+        if session_date:
+            try:
+                on_date = date.fromisoformat(str(session_date)[:10])
+            except ValueError:
+                on_date = None
+        kickoff = kickoff_in_site_tz(
+            text, on_date=on_date, settings=settings
+        )
+    except Exception:
+        kickoff = None
+    if kickoff is None:
+        return None
+    return (kickoff - _SCORELINE_KICKOFF_TOLERANCE).astimezone(timezone.utc)
+
+
+def acca_block_expires_at(
+    start_time: Optional[str],
+    *,
+    buffer_minutes: float = _ACCA_BLOCK_POST_KICKOFF_MINUTES,
+    settings: Any = None,
+) -> Optional[str]:
+    """ISO expiry for an acca leg block: kickoff + buffer (UTC)."""
+    try:
+        from tt_elite_bot.notifier import kickoff_in_site_tz
+
+        kickoff = kickoff_in_site_tz(start_time, settings=settings)
+    except Exception:
+        kickoff = None
+    if kickoff is None:
+        return None
+    return (
+        kickoff + timedelta(minutes=float(buffer_minutes))
+    ).astimezone(timezone.utc).isoformat()
+
+
 def _pick_scoreline_for_leg(
     candidates: Sequence[Mapping[str, Any]],
     *,
     created_at: Optional[str] = None,
+    not_before: Optional[datetime] = None,
 ) -> Optional[Mapping[str, Any]]:
     """
     Choose a scoreline for a scan/ticket leg among same-day pair matches.
 
-    Mirror rows of one match are collapsed. Multiple distinct same-day results
-    prefer ``settled_at >= created_at`` (closest after); if none qualify, the
-    closest overall. Still-ambiguous ties (equal distance) refuse to settle.
+    Mirror rows of one match are collapsed. Candidates that settled before
+    ``not_before`` (kickoff − tolerance) or before ``created_at`` (ticket
+    placed / scan logged) are ignored — never reuse an earlier same-pair
+    rematch. Among remaining rows, prefer the closest ``settled_at`` after
+    the floor. Ambiguous ties refuse to settle.
     """
     unique = _dedupe_mirror_scorelines(candidates)
     if not unique:
         return None
-    if len(unique) == 1:
-        return unique[0]
 
     created = _parse_iso_timestamp(created_at)
-    if created is None:
-        # Without a scan timestamp we only settle when the match result is unique.
-        return None
+    floor = not_before
+    if created is not None:
+        floor = created if floor is None else max(floor, created)
 
     dated: list[tuple[datetime, Mapping[str, Any]]] = []
     for row in unique:
         settled = _parse_iso_timestamp(str(_row_get(row, "settled_at") or ""))
         if settled is None:
             continue
+        if floor is not None and settled < floor:
+            continue
         dated.append((settled, row))
     if not dated:
         return None
+    if len(dated) == 1:
+        return dated[0][1]
 
-    after = [(ts, row) for ts, row in dated if ts >= created]
-    pool = after if after else dated
+    anchor = floor or created
+    if anchor is None:
+        return None
 
     def _distance(ts: datetime) -> float:
-        return abs((ts - created).total_seconds())
+        return abs((ts - anchor).total_seconds())
 
-    pool_sorted = sorted(pool, key=lambda item: _distance(item[0]))
+    pool_sorted = sorted(dated, key=lambda item: _distance(item[0]))
     best_ts, best_row = pool_sorted[0]
     best_dist = _distance(best_ts)
-    # Refuse when two distinct matches are equally close.
     ties = [row for ts, row in pool_sorted if _distance(ts) == best_dist]
     if len(ties) > 1:
         return None
@@ -2259,8 +2318,84 @@ class Ledger:
                 (outcome, final_score, _utc_now(), leg_id),
             )
 
+    def reopen_ticket(self, ticket_id: str) -> bool:
+        """Clear settlement fields so a ticket can settle again from scorelines."""
+        ticket_id = (ticket_id or "").strip()
+        if not ticket_id:
+            return False
+        with self._conn() as conn:
+            cur = conn.execute(
+                """
+                UPDATE tickets
+                SET result = NULL, status = 'open', settled_at = NULL,
+                    outcome = NULL
+                WHERE ticket_id = ? AND status = 'settled'
+                """,
+                (ticket_id,),
+            )
+            return int(cur.rowcount or 0) > 0
+
+    def reopen_prematurely_settled_tickets(
+        self, *, session_date: Optional[str] = None, settings: Any = None
+    ) -> list[dict[str, Any]]:
+        """
+        One-time correction: reopen today's tickets settled before kickoff.
+
+        A ticket is premature when ``settled_at`` is earlier than every leg's
+        kickoff (minus tolerance) — typically an earlier same-pair rematch
+        scoreline. Returns the list of reopened ticket summaries for logging.
+        """
+        session_date = session_date or _today()
+        reopened: list[dict[str, Any]] = []
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT ticket_id, booking_code, placed_at, settled_at, legs_json,
+                       result, bet_type
+                FROM tickets
+                WHERE session_date = ? AND status = 'settled'
+                """,
+                (session_date,),
+            ).fetchall()
+        for row in rows:
+            settled = _parse_iso_timestamp(str(row["settled_at"] or ""))
+            if settled is None:
+                continue
+            legs = json.loads(row["legs_json"] or "[]")
+            if not legs:
+                continue
+            kickoffs: list[datetime] = []
+            for leg in legs:
+                floor = _kickoff_not_before(
+                    str(leg.get("start_time") or ""),
+                    session_date=session_date,
+                    settings=settings,
+                )
+                if floor is not None:
+                    # Compare against true kickoff (floor already − tolerance).
+                    kickoffs.append(floor + _SCORELINE_KICKOFF_TOLERANCE)
+            if not kickoffs:
+                continue
+            earliest = min(kickoffs)
+            # Settled before the earliest leg could have finished tipping off.
+            if settled.astimezone(timezone.utc) < earliest.astimezone(timezone.utc):
+                tid = str(row["ticket_id"])
+                if self.reopen_ticket(tid):
+                    reopened.append(
+                        {
+                            "ticket_id": tid,
+                            "booking_code": row["booking_code"],
+                            "placed_at": row["placed_at"],
+                            "settled_at": row["settled_at"],
+                            "result": row["result"],
+                            "bet_type": row["bet_type"],
+                            "earliest_kickoff": earliest.isoformat(),
+                        }
+                    )
+        return reopened
+
     def settle_outcomes_from_scorelines(
-        self, *, session_date: Optional[str] = None
+        self, *, session_date: Optional[str] = None, settings: Any = None
     ) -> dict[str, int]:
         """
         Backfill WON/LOST/VOID onto scan_legs and open tickets using
@@ -2271,6 +2406,9 @@ class Ledger:
         ``session_date`` (so SportyBet ``Last, First`` matches PongData
         ``First Last``, including Polish diacritics / ł). Mirror scorelines
         for the same match are deduplicated before disambiguation.
+        Scorelines that settled before the leg's kickoff (or before the
+        ticket was placed) are ignored so earlier same-pair rematches cannot
+        instantly settle a later ticket.
         Ticket settlement requires every leg to have a known outcome.
         """
         session_date = session_date or _today()
@@ -2289,14 +2427,14 @@ class Ledger:
             if not score_rows:
                 return {"scan_legs": 0, "tickets": 0}
 
-            by_match_id: dict[str, sqlite3.Row] = {}
+            by_match_id: dict[str, list[sqlite3.Row]] = defaultdict(list)
             by_pair: dict[
                 frozenset[tuple[str, ...]], list[sqlite3.Row]
             ] = defaultdict(list)
             for row in score_rows:
                 mid = str(row["match_id"] or "").strip()
                 if mid:
-                    by_match_id[mid] = row
+                    by_match_id[mid].append(row)
                 pair = _pair_key(str(row["player_a"]), str(row["player_b"]))
                 if pair is not None:
                     by_pair[pair].append(row)
@@ -2307,21 +2445,35 @@ class Ledger:
                 player_a: str,
                 player_b: str,
                 created_at: Optional[str] = None,
+                start_time: Optional[str] = None,
             ) -> Optional[Mapping[str, Any]]:
+                not_before = _kickoff_not_before(
+                    start_time,
+                    session_date=session_date,
+                    settings=settings,
+                )
                 mid = (match_id or "").strip()
                 if mid and mid in by_match_id:
-                    return by_match_id[mid]
+                    picked = _pick_scoreline_for_leg(
+                        by_match_id[mid],
+                        created_at=created_at,
+                        not_before=not_before,
+                    )
+                    if picked is not None:
+                        return picked
                 pair = _pair_key(player_a, player_b)
                 if pair is None:
                     return None
                 return _pick_scoreline_for_leg(
                     by_pair.get(pair, []),
                     created_at=created_at,
+                    not_before=not_before,
                 )
 
             unsettled = conn.execute(
                 """
-                SELECT id, match_id, player_a, player_b, selection, created_at
+                SELECT id, match_id, player_a, player_b, selection, created_at,
+                       start_time
                 FROM scan_legs
                 WHERE session_date = ?
                   AND (outcome IS NULL OR outcome = '')
@@ -2334,6 +2486,9 @@ class Ledger:
                     player_a=str(leg["player_a"] or ""),
                     player_b=str(leg["player_b"] or ""),
                     created_at=str(leg["created_at"] or ""),
+                    start_time=str(leg["start_time"] or "")
+                    if "start_time" in leg.keys()
+                    else "",
                 )
                 if score is None:
                     continue
@@ -2378,6 +2533,7 @@ class Ledger:
                         player_a=str(leg.get("player_a") or ""),
                         player_b=str(leg.get("player_b") or ""),
                         created_at=ticket_created,
+                        start_time=str(leg.get("start_time") or ""),
                     )
                     if score is None:
                         outcomes = []
