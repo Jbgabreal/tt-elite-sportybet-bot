@@ -9,7 +9,15 @@ from typing import Optional, Sequence
 
 from tt_elite_bot.config import Settings
 from tt_elite_bot.notifier import match_too_close_to_start
-from tt_elite_bot.strategy import AccaTicket, CleanLeg, build_independent_accas
+from tt_elite_bot.strategy import (
+    BET_TYPE_ACCA,
+    BET_TYPE_SINGLE,
+    AccaTicket,
+    CleanLeg,
+    build_clean_singles,
+    build_independent_accas,
+    build_session_tickets,
+)
 
 # Reason codes surfaced in logs / alerts / PlaceResult.reason_code
 REASON_OK = "OK"
@@ -62,11 +70,14 @@ class PlacementAttemptLog:
 
 
 def combo_signature(ticket: AccaTicket) -> str:
-    """Stable identity for a combo (sorted match keys + selections)."""
+    """Stable identity for a combo (bet type + sorted match keys + selections)."""
+    bet_type = getattr(ticket, "bet_type", None) or (
+        "single" if len(ticket.legs) == 1 else "acca"
+    )
     parts = sorted(
         f"{leg.match_key}:{leg.selection.strip().lower()}" for leg in ticket.legs
     )
-    return "+".join(parts)
+    return f"{bet_type}:" + "+".join(parts)
 
 
 def classify_place_failure(reason: str) -> str:
@@ -182,12 +193,15 @@ def rebuild_tickets(
     exclude_keys: set[str],
     failed_combo_sigs: set[str] | None = None,
     now: Optional[datetime] = None,
+    bet_type: str | None = None,
 ) -> tuple[list[AccaTicket], list[CleanLeg], set[str]]:
     """
-    Rebuild independent accas from clean legs after exclusions.
+    Rebuild session tickets from clean legs after exclusions.
 
     Prefer clean 2-folds ≥ min_acca_odds; fall back to 3-folds via existing
-    ``prefer_two_folds`` / ``build_independent_accas`` rules.
+    ``prefer_two_folds`` / ``build_independent_accas`` rules. When
+    ``place_clean_singles`` is on, also emit one single per available leg.
+    Pass ``bet_type='single'|'acca'`` to rebuild only that pool.
     Skips tickets whose combo signature is in ``failed_combo_sigs``.
     Also drops legs inside the kickoff placement buffer.
     """
@@ -197,7 +211,13 @@ def rebuild_tickets(
         now=now,
         exclude_keys=exclude_keys,
     )
-    tickets = build_independent_accas(available, settings)
+    kind = (bet_type or "").strip().lower()
+    if kind == BET_TYPE_SINGLE:
+        tickets = build_clean_singles(available, settings)
+    elif kind == BET_TYPE_ACCA:
+        tickets = build_independent_accas(available, settings)
+    else:
+        tickets = build_session_tickets(available, settings)
     skipped: set[str] = set(failed_combo_sigs or ())
     if skipped:
         tickets = [t for t in tickets if combo_signature(t) not in skipped]

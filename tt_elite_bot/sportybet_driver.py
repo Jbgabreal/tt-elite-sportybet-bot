@@ -324,6 +324,9 @@ class OpenBetLeg:
     start_time: Optional[str] = None
     match_key: Optional[str] = None
     raw_text: str = ""
+    # single | acca — inferred from how many matches appear on the card.
+    bet_type: str = "single"
+    ticket_fingerprint: str = ""
 
 
 class SportyBetDriver:
@@ -3089,12 +3092,17 @@ class SportyBetDriver:
             for n in names:
                 if n not in uniq_names:
                     uniq_names.append(n)
+            n_matches = max(1, len(uniq_names) // 2) if len(uniq_names) >= 2 else 1
+            card_bet_type = "single" if n_matches <= 1 else "acca"
+            card_fp = f"{card_bet_type}:" + "|".join(
+                n.lower() for n in uniq_names[:8]
+            )
             if len(uniq_names) >= 2:
                 # Pair consecutive names as match participants; selection is each name.
                 for i in range(0, len(uniq_names) - 1, 2):
                     a, b = uniq_names[i], uniq_names[i + 1]
                     for selection in (a, b):
-                        key = f"{selection.lower()}|{start_time or ''}"
+                        key = f"{selection.lower()}|{start_time or ''}|{card_fp}"
                         if key in seen:
                             continue
                         seen.add(key)
@@ -3105,11 +3113,13 @@ class SportyBetDriver:
                                 player_b=b,
                                 start_time=start_time,
                                 raw_text=block[:400],
+                                bet_type=card_bet_type,
+                                ticket_fingerprint=card_fp,
                             )
                         )
             else:
                 for selection in uniq_names:
-                    key = f"{selection.lower()}|{start_time or ''}"
+                    key = f"{selection.lower()}|{start_time or ''}|{card_fp}"
                     if key in seen:
                         continue
                     seen.add(key)
@@ -3118,6 +3128,8 @@ class SportyBetDriver:
                             selection=selection,
                             start_time=start_time,
                             raw_text=block[:400],
+                            bet_type=card_bet_type,
+                            ticket_fingerprint=card_fp,
                         )
                     )
 

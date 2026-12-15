@@ -476,6 +476,7 @@ class Ledger:
             self._ensure_column(conn, "tickets", "odds_drift", "REAL")
             self._ensure_column(conn, "tickets", "mode", "TEXT")
             self._ensure_column(conn, "tickets", "outcome", "TEXT")
+            self._ensure_column(conn, "tickets", "bet_type", "TEXT")
             # Forensic fade-cold-opp columns (idempotent upgrade for older DBs).
             self._ensure_column(conn, "scan_legs", "opp_same_day_wins", "INTEGER")
             self._ensure_column(conn, "scan_legs", "opp_same_day_losses", "INTEGER")
@@ -484,6 +485,8 @@ class Ledger:
             self._ensure_column(
                 conn, "scan_legs", "fade_cold_opp", "INTEGER NOT NULL DEFAULT 0"
             )
+            # Bet-type-aware blocklist (single vs acca). Legacy rows have NULL.
+            self._ensure_column(conn, "leg_blocklist", "bet_type", "TEXT")
 
     @staticmethod
     def _ensure_column(
@@ -547,24 +550,29 @@ class Ledger:
         scan_odds: Optional[float] = None,
         booking_odds: Optional[float] = None,
         mode: str = "dry_run",
+        bet_type: Optional[str] = None,
     ) -> None:
         """
         Persist a booked / paper / live ticket.
 
         ``scan_odds`` = strategy total at scan time; ``booking_odds`` = SportyBet
         slip total at Book a Bet. Drift = booking - scan when both present.
+        ``bet_type`` is ``single`` or ``acca`` (defaults from leg count).
         """
         book = float(booking_odds) if booking_odds is not None else float(total_odds)
         scan = float(scan_odds) if scan_odds is not None else float(total_odds)
         drift = round(book - scan, 4)
+        kind = (bet_type or "").strip().lower()
+        if not kind:
+            kind = "single" if len(legs) == 1 else "acca"
         with self._conn() as conn:
             conn.execute(
                 """
                 INSERT INTO tickets(
                     ticket_id, booking_code, total_odds, stake_ngn, result,
                     status, placed_at, settled_at, legs_json, session_date,
-                    scan_odds, booking_odds, odds_drift, mode, outcome
-                ) VALUES (?, ?, ?, ?, NULL, 'open', ?, NULL, ?, ?, ?, ?, ?, ?, NULL)
+                    scan_odds, booking_odds, odds_drift, mode, outcome, bet_type
+                ) VALUES (?, ?, ?, ?, NULL, 'open', ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?)
                 """,
                 (
                     ticket_id,
@@ -578,6 +586,7 @@ class Ledger:
                     book,
                     drift,
                     mode,
+                    kind,
                 ),
             )
 
@@ -697,6 +706,8 @@ class Ledger:
     def make_lock_key(
         match_ids: list[str] | list[tuple[str, str]],
         start_time: Optional[str] = None,
+        *,
+        bet_type: Optional[str] = None,
     ) -> str:
         parts: list[str] = []
         for item in match_ids:
@@ -708,7 +719,10 @@ class Ledger:
         parts = sorted(parts)
         base = "+".join(parts)
         if start_time:
-            return f"{base}@{start_time}"
+            base = f"{base}@{start_time}"
+        kind = (bet_type or "").strip().lower()
+        if kind:
+            return f"{kind}:{base}"
         return base
 
     def has_duplicate_lock(self, lock_key: str) -> bool:
@@ -775,10 +789,13 @@ class Ledger:
         source: str,
         expires_at: Optional[str] = None,
         session_date: Optional[str] = None,
+        bet_type: Optional[str] = None,
     ) -> None:
         """
         Block a fixture (by match_key) for the rest of the session / until expires_at.
 
+        ``bet_type`` scopes the block to ``single`` or ``acca`` so an open
+        single does not keep that leg out of an acca (and vice versa).
         Sources: ``open_bet``, ``leg_conflict``, ``place_failed_leg``.
         """
         session_date = session_date or _today()
@@ -786,24 +803,31 @@ class Ledger:
         if not match_key:
             return
         source = (source or "place_failed_leg").strip() or "place_failed_leg"
+        kind = (bet_type or "").strip().lower() or None
+        # Encode bet_type into the unique key so single/acca blocks coexist
+        # under the existing UNIQUE(session_date, match_key, source).
+        stored_key = f"{kind}:{match_key}" if kind else match_key
         with self._conn() as conn:
             conn.execute(
                 """
                 INSERT INTO leg_blocklist(
-                    session_date, match_key, reason, source, created_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    session_date, match_key, reason, source, created_at, expires_at,
+                    bet_type
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_date, match_key, source) DO UPDATE SET
                     reason = excluded.reason,
                     expires_at = excluded.expires_at,
-                    created_at = excluded.created_at
+                    created_at = excluded.created_at,
+                    bet_type = excluded.bet_type
                 """,
                 (
                     session_date,
-                    match_key,
+                    stored_key,
                     reason or source,
                     source,
                     _utc_now(),
                     expires_at,
+                    kind,
                 ),
             )
 
@@ -820,7 +844,7 @@ class Ledger:
             rows = conn.execute(
                 """
                 SELECT id, session_date, match_key, reason, source,
-                       created_at, expires_at
+                       created_at, expires_at, bet_type
                 FROM leg_blocklist
                 WHERE session_date = ?
                 ORDER BY created_at DESC, id DESC
@@ -836,23 +860,60 @@ class Ledger:
                 and str(expires) <= now
             ):
                 continue
+            raw_key = str(r["match_key"] or "")
+            kind = r["bet_type"]
+            display_key = raw_key
+            # Stored keys are ``{bet_type}:{match_key}`` so single/acca blocks
+            # coexist under UNIQUE(session_date, match_key, source). Always
+            # strip the typed prefix for callers.
+            if ":" in raw_key:
+                maybe_kind, rest = raw_key.split(":", 1)
+                if maybe_kind in {"single", "acca"} and rest:
+                    if not kind:
+                        kind = maybe_kind
+                    display_key = rest
             out.append(
                 {
                     "id": r["id"],
                     "session_date": r["session_date"],
-                    "match_key": r["match_key"],
+                    "match_key": display_key,
                     "reason": r["reason"],
                     "source": r["source"],
                     "created_at": r["created_at"],
                     "expires_at": r["expires_at"],
+                    "bet_type": kind,
                 }
             )
         return out
 
     def get_blocked_match_keys(
-        self, *, session_date: Optional[str] = None
+        self,
+        *,
+        session_date: Optional[str] = None,
+        bet_type: Optional[str] = None,
     ) -> set[str]:
-        return {row["match_key"] for row in self.get_leg_blocks(session_date=session_date)}
+        """
+        Match keys blocked for ``bet_type`` (``single`` / ``acca``).
+
+        Untyped legacy rows apply to every bet type. Typed rows only apply to
+        their own kind — so an open single does not exclude that fixture from
+        accas.
+        """
+        kind = (bet_type or "").strip().lower()
+        keys: set[str] = set()
+        for row in self.get_leg_blocks(session_date=session_date):
+            row_kind = (row.get("bet_type") or "").strip().lower()
+            if kind and row_kind and row_kind != kind:
+                continue
+            if kind and not row_kind:
+                # Legacy untyped open_bet blocks: only apply to singles so they
+                # do not keep a fixture out of accas after a manual single.
+                if kind == "acca" and row.get("source") == "open_bet":
+                    continue
+            mk = row.get("match_key")
+            if mk:
+                keys.add(str(mk))
+        return keys
 
     # --- failed combos (session-scoped; never re-attempt) ---
 
@@ -1812,7 +1873,8 @@ class Ledger:
                 """
                 SELECT ticket_id, booking_code, total_odds, stake_ngn, result,
                        status, placed_at, settled_at, legs_json, session_date,
-                       scan_odds, booking_odds, odds_drift, mode, outcome
+                       scan_odds, booking_odds, odds_drift, mode, outcome,
+                       bet_type
                 FROM tickets
                 ORDER BY placed_at DESC
                 LIMIT ?
@@ -1823,6 +1885,12 @@ class Ledger:
             for r in rows:
                 keys = r.keys()
                 mode = (r["mode"] if "mode" in keys else None) or "dry_run"
+                legs = json.loads(r["legs_json"] or "[]")
+                bet_type = None
+                if "bet_type" in keys:
+                    bet_type = r["bet_type"]
+                if not bet_type:
+                    bet_type = "single" if len(legs) == 1 else "acca"
                 out.append(
                     {
                         "ticket_id": r["ticket_id"],
@@ -1833,7 +1901,7 @@ class Ledger:
                         "status": r["status"],
                         "placed_at": r["placed_at"],
                         "settled_at": r["settled_at"],
-                        "legs": json.loads(r["legs_json"] or "[]"),
+                        "legs": legs,
                         "session_date": r["session_date"],
                         "scan_odds": r["scan_odds"] if "scan_odds" in keys else None,
                         "booking_odds": (
@@ -1845,6 +1913,7 @@ class Ledger:
                         "mode": mode,
                         # Alias for UI / watchers: test singles use mode=test_single.
                         "kind": mode,
+                        "bet_type": bet_type,
                         "outcome": r["outcome"] if "outcome" in keys else None,
                     }
                 )

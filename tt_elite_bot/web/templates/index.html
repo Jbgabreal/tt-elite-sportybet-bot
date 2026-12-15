@@ -56,7 +56,7 @@
       </section>
 
       <section class="panel scanner" aria-labelledby="scan-title">
-        <h2 id="scan-title">Scanner &amp; Qualifying Accas</h2>
+        <h2 id="scan-title">Scanner &amp; Qualifying Tickets</h2>
         <p class="sub">TT Elite window — booking codes, legs, H2H notes, and Place Bet confirmation.</p>
         <div class="actions">
           <button class="primary" id="btn-scan" type="button">Scan Now</button>
@@ -115,6 +115,11 @@
             <label for="stake-pct">Stake % of available NGN</label>
             <input id="stake-pct" type="number" step="0.005" min="0.01" max="1" value="0.025" />
           </div>
+          <div class="field">
+            <label for="min-acca-odds">Min acca combined odds</label>
+            <input id="min-acca-odds" type="number" step="0.01" min="1.01" max="20" value="2.00" />
+            <div class="hint">Clean 2-folds (or leftover 3-fold) must clear this floor. Default 2.00.</div>
+          </div>
           <div class="toggle-row">
             <div>
               <strong>5R kill switch</strong>
@@ -131,14 +136,16 @@
           <label class="hint"><input type="checkbox" id="sync-loss-streak" /> Sync streak from Bet History on next Refresh</label>
           <div class="hint">
             Ban ≤ 1.35 · continuous allowed band 1.45–1.99 (hard 2.00+ cap) ·
-            negative-drift veto +0.08 · min acca 3.00+ · prefer clean 2-folds ·
+            negative-drift veto +0.08 · every clean leg as a single · accas ≥ min floor (default 2.00) ·
+            prefer clean 2-folds · open single still allowed in an acca ·
             veto first-match-of-day (0-0) + same-day net ≤ -2 · soft prefer net ≥ +2 ·
             soft fade cold opp (opp net ≤ -2) ·
             recent H2H ~65%+ across ≥4 · all-time floor ≥52% when ≥20 meetings ·
             reject thin 3-2 set margins · stale &gt;21d soft all-time · default stake 2.5%
           </div>
+          <label class="hint"><input type="checkbox" id="place-clean-singles" checked /> Place every clean leg as a single</label>
           <label class="hint"><input type="checkbox" id="prefer-two-folds" checked /> Prefer clean 2-folds over stretched 3-folds</label>
-          <label class="hint"><input type="checkbox" id="skip-open-bets" checked /> Skip legs already in open/unsettled bets</label>
+          <label class="hint"><input type="checkbox" id="skip-open-bets" checked /> Skip exact-duplicate open bets (same single / identical acca)</label>
           <label class="hint"><input type="checkbox" id="chase-streaks" /> Chase same-day 1–2 match streaks (off by default)</label>
         </div>
 

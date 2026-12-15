@@ -123,7 +123,9 @@ class TestPreferTwoFolds:
             legs_src, tmp_settings, h2h_client=client  # type: ignore[arg-type]
         )
         assert result.status == "QUALIFY"
-        ticket = result.tickets[0]
+        accas = [t for t in result.tickets if not t.is_single]
+        assert len(accas) == 1
+        ticket = accas[0]
         assert len(ticket.legs) == 2
         assert ticket.total_odds >= 3.00
         assert ticket.total_odds < 4.00
@@ -301,9 +303,11 @@ class TestStrictCleanH2HGateLiveScanRegression:
         assert len(result.clean_legs) == 1
         assert result.clean_legs[0].selection == "Panczyk, Adrian"
         assert result.clean_legs[0].h2h_strong is True
-        assert result.tickets == []
-        assert result.status == "PASS"
-        assert "Fewer than 2 clean legs" in result.reason
+        # One clean leg → single ticket (no acca without a 2nd clean leg).
+        assert result.status == "QUALIFY"
+        assert len(result.tickets) == 1
+        assert result.tickets[0].is_single
+        assert result.tickets[0].legs[0].selection == "Panczyk, Adrian"
         assert any(
             w.match.selection == "Fira, Damian" and "Coin-flip" in w.reason
             for w in result.watch_list
@@ -313,7 +317,7 @@ class TestStrictCleanH2HGateLiveScanRegression:
     def test_fira_at_205_still_cannot_build_acca(
         self, tmp_settings: Settings
     ) -> None:
-        """1.52 × 2.05 = 3.12 ≥ 3.00 — still PASS if Fira is a 51% coin flip."""
+        """1.52 × 2.05 would clear 3.00 — still no acca if Fira is a 51% coin flip."""
         panczyk = _strong_report(
             "Mucha, Grzegorz",
             "Panczyk, Adrian",
@@ -353,11 +357,11 @@ class TestStrictCleanH2HGateLiveScanRegression:
         result = evaluate_window(
             legs, tmp_settings, h2h_client=client  # type: ignore[arg-type]
         )
-        assert result.status == "PASS"
-        assert "Fewer than 2 clean legs" in result.reason
-        assert result.tickets == []
+        # Panczyk alone is clean → single only; Fira outside sweet spot / coin-flip.
+        assert result.status == "QUALIFY"
         assert len(result.clean_legs) == 1
         assert result.clean_legs[0].selection == "Panczyk, Adrian"
+        assert all(t.is_single for t in result.tickets)
         assert all(
             "Fira" not in leg.selection
             for ticket in result.tickets
