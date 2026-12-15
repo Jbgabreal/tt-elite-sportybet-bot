@@ -319,6 +319,9 @@ class PlaceResult:
     conflict_match_keys: list[str] | None = None
     # Live path: booking/share code from the post-place success modal (not Book Bet).
     booking_code: Optional[str] = None
+    # Betslip odds observed at placement (final pre-confirm read when available).
+    slip_total_odds: Optional[float] = None
+    slip_legs: list[dict[str, Any]] | None = None
 
 
 @dataclass
@@ -3539,6 +3542,10 @@ class SportyBetDriver:
 
         slip_legs, slip_total, slip_stake = self.read_betslip()
         self._stamp_slip_legs_from_expected(legs, slip_legs)
+        # Track the latest betslip odds through Accept/Confirm so Telegram /
+        # ledger can report the price actually played.
+        played_legs = list(slip_legs or [])
+        played_total = float(slip_total or 0.0) or None
 
         if len(slip_legs) != len(legs):
             shot = self.save_placement_failure_artifacts("place_bet_leg_count_mismatch")
@@ -3637,6 +3644,12 @@ class SportyBetDriver:
             return abort_post
         if accepted_post:
             time.sleep(0.4)
+            slip_legs_post, slip_total_post, _ = self.read_betslip()
+            self._stamp_slip_legs_from_expected(legs, slip_legs_post)
+            if slip_legs_post:
+                played_legs = list(slip_legs_post)
+            if slip_total_post:
+                played_total = float(slip_total_post)
             if not _click_place_control():
                 shot = self.save_placement_failure_artifacts(
                     "place_bet_missing_after_accept"
@@ -3673,6 +3686,10 @@ class SportyBetDriver:
                 # Re-check drift right before final confirm
                 slip_legs2, slip_total2, slip_stake2 = self.read_betslip()
                 self._stamp_slip_legs_from_expected(legs, slip_legs2)
+                if slip_legs2:
+                    played_legs = list(slip_legs2)
+                if slip_total2:
+                    played_total = float(slip_total2)
                 # Accept Changes may appear again on the confirm step.
                 accepted_confirm, abort_confirm = self.try_accept_odds_changes(
                     legs, min_total_odds=min_total_odds
@@ -3683,6 +3700,10 @@ class SportyBetDriver:
                 if accepted_confirm:
                     slip_legs2, slip_total2, slip_stake2 = self.read_betslip()
                     self._stamp_slip_legs_from_expected(legs, slip_legs2)
+                    if slip_legs2:
+                        played_legs = list(slip_legs2)
+                    if slip_total2:
+                        played_total = float(slip_total2)
                 drift2 = drift_checker(
                     legs,
                     slip_legs=slip_legs2 or slip_legs,
@@ -3768,6 +3789,8 @@ class SportyBetDriver:
             reason_code=REASON_OK,
             place_clicked=place_clicked,
             booking_code=booking_code,
+            slip_total_odds=played_total,
+            slip_legs=played_legs or None,
         )
 
     def _read_place_feedback_text(self) -> str:

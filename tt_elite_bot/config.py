@@ -15,6 +15,40 @@ from tt_elite_bot.tournaments import (
 )
 
 
+def parse_telegram_forward_chat_ids(raw: object) -> list[str]:
+    """
+    Parse comma-/space-separated Telegram chat ids (strings; keep leading '-').
+
+    Empty / missing → []. Duplicates removed; order preserved.
+    """
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple, set)):
+        parts = [str(x).strip() for x in raw]
+    else:
+        text = str(raw).strip()
+        if not text:
+            return []
+        parts = [
+            p.strip()
+            for p in text.replace(";", ",").replace("|", ",").split(",")
+            if p.strip()
+        ]
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        # Allow " -5527750734 " and integer-like values; reject blanks.
+        if not part or part in seen:
+            continue
+        # Drop accidental whitespace inside tokens.
+        cleaned = part.replace(" ", "")
+        if not cleaned:
+            continue
+        seen.add(cleaned)
+        out.append(cleaned)
+    return out
+
+
 class ExecutionMode(str, Enum):
     DRY_RUN = "dry_run"
     LIVE = "live"
@@ -30,6 +64,9 @@ class Settings(BaseSettings):
 
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
+    # Extra Telegram chats for successful live placements only (comma-separated;
+    # group ids are negative, e.g. -5527750734). Empty = no forwarding.
+    telegram_forward_chat_ids: list[str] = Field(default_factory=list)
     # Alert when a scan finds new clean legs (even on PASS / no ticket).
     telegram_clean_leg_alerts: bool = True
     # Long-poll /scan /status /help while the local dashboard is running.
@@ -207,8 +244,16 @@ class Settings(BaseSettings):
     def _normalize_tournament_ids(cls, value: object) -> list[str]:
         return parse_tournament_ids(value)
 
+    @field_validator("telegram_forward_chat_ids", mode="before")
+    @classmethod
+    def _normalize_forward_chat_ids(cls, value: object) -> list[str]:
+        return parse_telegram_forward_chat_ids(value)
+
     def tournament_ids_csv(self) -> str:
         return ",".join(self.tournament_ids or list(DEFAULT_TOURNAMENT_IDS))
+
+    def telegram_forward_chat_ids_csv(self) -> str:
+        return ",".join(self.telegram_forward_chat_ids or [])
 
     def ensure_dirs(self) -> None:
         self.user_data_dir.mkdir(parents=True, exist_ok=True)

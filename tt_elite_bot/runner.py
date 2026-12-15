@@ -347,6 +347,8 @@ class Runner:
                     ticket=ticket,
                     mode=mode_label,
                     dry_run=True,
+                    played_legs=list(book.legs or []),
+                    played_total_odds=booking_odds,
                 )
                 messages.append(
                     f"Booked {code} stake=₦{stake:.2f} odds={ticket.total_odds:.2f}"
@@ -396,16 +398,22 @@ class Runner:
                 code_display = code or "unknown"
                 if code:
                     codes.append(code)
-                booking_odds = float(ticket.total_odds)
+                slip_legs = list(getattr(place, "slip_legs", None) or [])
+                try:
+                    booking_odds = float(
+                        getattr(place, "slip_total_odds", None) or ticket.total_odds
+                    )
+                except (TypeError, ValueError):
+                    booking_odds = float(ticket.total_odds)
                 bet_type = getattr(ticket, "bet_type", None) or (
                     "single" if len(ticket.legs) == 1 else "acca"
                 )
                 self.ledger.record_open_ticket(
                     ticket_id,
                     booking_code=code,
-                    total_odds=ticket.total_odds,
+                    total_odds=float(booking_odds or ticket.total_odds),
                     stake_ngn=stake,
-                    legs=_legs_payload([]),
+                    legs=_legs_payload(slip_legs),
                     scan_odds=ticket.total_odds,
                     booking_odds=booking_odds,
                     mode="live",
@@ -419,6 +427,8 @@ class Runner:
                     ticket=ticket,
                     mode=mode_label,
                     dry_run=False,
+                    played_legs=slip_legs,
+                    played_total_odds=booking_odds,
                 )
                 messages.append(
                     f"LIVE placed ticket {ticket_id} code={code_display} "

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import html as html_lib
 import logging
 import re
 from datetime import date, datetime, timedelta, timezone, tzinfo
-from typing import Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
@@ -15,6 +16,33 @@ from tt_elite_bot.ledger import Ledger
 from tt_elite_bot.strategy import AccaTicket, CleanLeg, StrategyResult
 
 logger = logging.getLogger(__name__)
+
+_HTML_TAG_RE = re.compile(r"</?(?:b|strong|i|em|u|s|code|pre|a)(?:\s[^>]*)?>", re.I)
+_ANY_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def escape_html(value: object) -> str:
+    """Escape ``&``, ``<``, ``>`` for Telegram HTML parse_mode."""
+    return html_lib.escape("" if value is None else str(value), quote=False)
+
+
+def format_booking_code_line(booking_code: object) -> str:
+    """
+    Tap-to-copy booking code line for Telegram HTML.
+
+    Example: ``Booking code: <code>GE90DP</code>``
+    """
+    code = str(booking_code or "").strip() or "unknown"
+    return f"Booking code: <code>{escape_html(code)}</code>"
+
+
+def html_to_plain(text: str) -> str:
+    """Strip Telegram HTML tags for a plain-text sendMessage fallback."""
+    raw = text or ""
+    # Keep code contents; drop only the tags.
+    plain = _HTML_TAG_RE.sub("", raw)
+    plain = _ANY_TAG_RE.sub("", plain)
+    return html_lib.unescape(plain)
 
 
 def load_zoneinfo(
@@ -442,16 +470,16 @@ def format_clean_leg_block(
 ) -> str:
     tname = (getattr(leg.match, "tournament_name", "") or "").strip()
     lines = [
-        f"• {leg.match.player_a} v {leg.match.player_b}",
-        f"  {leg.selection} @ {leg.odds:.2f}",
+        f"• {escape_html(leg.match.player_a)} v {escape_html(leg.match.player_b)}",
+        f"  {escape_html(leg.selection)} @ {leg.odds:.2f}",
     ]
     if tname:
-        lines.append(f"  {tname}")
+        lines.append(f"  {escape_html(tname)}")
     lines.extend(
         [
-            f"  {format_kickoff_line(leg.match.start_time, settings=settings, tz=tz, now=now)}",
-            f"  {format_h2h_summary(leg)}",
-            f"  {format_same_day_net(leg)}",
+            f"  {escape_html(format_kickoff_line(leg.match.start_time, settings=settings, tz=tz, now=now))}",
+            f"  {escape_html(format_h2h_summary(leg))}",
+            f"  {escape_html(format_same_day_net(leg))}",
         ]
     )
     if leg.fade_cold_opp:
@@ -467,11 +495,11 @@ def format_scan_ticket_note(
     tickets: Optional[int] = None,
 ) -> str:
     """One-line note: ticket formed/placed this scan, or PASS and why."""
-    codes = [c for c in (booking_codes or []) if c]
+    codes = [str(c).strip() for c in (booking_codes or []) if str(c).strip()]
     status_u = (status or "").strip().upper() or "PASS"
-    why = (reason or "").strip()
+    why = escape_html((reason or "").strip())
     if codes:
-        joined = ", ".join(codes)
+        joined = ", ".join(f"<code>{escape_html(c)}</code>" for c in codes)
         return f"Ticket this scan: booked/placed — {joined}"
     if status_u == "QUALIFY" and tickets:
         base = f"Ticket this scan: formed ({tickets} single/acca"
@@ -481,7 +509,164 @@ def format_scan_ticket_note(
         return f"Ticket this scan: QUALIFY" + (f" — {why}" if why else "")
     if status_u == "PASS":
         return f"PASS" + (f" — {why}" if why else "")
-    return f"{status_u}" + (f" — {why}" if why else "")
+    return f"{escape_html(status_u)}" + (f" — {why}" if why else "")
+
+
+def _format_ngn(amount: float) -> str:
+    return f"₦{float(amount):,.2f}"
+
+
+def _format_odds(value: float) -> str:
+    return f"{float(value):.2f}"
+
+
+def format_played_odds_line(*, played: float, scanned: float) -> str:
+    """Show played odds; annotate scanned when they differ."""
+    played_f = float(played)
+    scanned_f = float(scanned)
+    if abs(played_f - scanned_f) >= 0.005:
+        return (
+            f"played @{_format_odds(played_f)} "
+            f"(scanned {_format_odds(scanned_f)})"
+        )
+    return f"played @{_format_odds(played_f)}"
+
+
+def format_booking_alert_message(
+    *,
+    booking_code: str,
+    stake_ngn: float,
+    ticket: AccaTicket,
+    mode: str,
+    dry_run: bool,
+    kind: Optional[str] = None,
+    played_legs: Optional[Sequence[Mapping[str, Any]]] = None,
+    played_total_odds: Optional[float] = None,
+    settings: Optional[Settings] = None,
+    tz: Optional[tzinfo] = None,
+    now: Optional[datetime] = None,
+    include_stake: bool = True,
+) -> str:
+    """
+    Placed / booked ticket message for Telegram.
+
+    Main chat (``include_stake=True``): stake + potential return + odds/legs.
+    Forward/group chats (``include_stake=False``): no ₦ stake/return amounts.
+    """
+    is_test = (kind or mode or "").strip().lower() == "test_single"
+    bet_type = getattr(ticket, "bet_type", None) or (
+        "single" if len(ticket.legs) == 1 else "acca"
+    )
+    scan_total = float(ticket.total_odds)
+    try:
+        played_total = (
+            float(played_total_odds)
+            if played_total_odds is not None
+            else scan_total
+        )
+    except (TypeError, ValueError):
+        played_total = scan_total
+    if played_total <= 0:
+        played_total = scan_total
+    stake = float(stake_ngn)
+    potential = stake * played_total
+
+    header = "TEST SINGLE" if is_test else ("SINGLE" if bet_type == "single" else "ACCA")
+    lines: list[str] = [
+        f"<b>{escape_html(header)}</b>",
+        "",
+        format_booking_code_line(booking_code),
+    ]
+    if include_stake:
+        lines.append(f"<b>STAKE: {escape_html(_format_ngn(stake))}</b>")
+        lines.append(
+            f"<b>POTENTIAL RETURN: {escape_html(_format_ngn(potential))}</b>"
+        )
+    lines.append(f"Bet type: <code>{escape_html(bet_type)}</code>")
+    if bet_type == "acca" or len(ticket.legs) > 1:
+        if abs(played_total - scan_total) >= 0.005:
+            lines.append(
+                f"Combined odds: <b>{escape_html(_format_odds(played_total))}</b> "
+                f"(scanned {escape_html(_format_odds(scan_total))})"
+            )
+        else:
+            lines.append(
+                f"Combined odds: <b>{escape_html(_format_odds(played_total))}</b>"
+            )
+    else:
+        # Singles still show the played price at ticket level for clarity.
+        if abs(played_total - scan_total) >= 0.005:
+            lines.append(
+                f"Odds: <b>{escape_html(_format_odds(played_total))}</b> "
+                f"(scanned {escape_html(_format_odds(scan_total))})"
+            )
+        else:
+            lines.append(
+                f"Odds: <b>{escape_html(_format_odds(played_total))}</b>"
+            )
+
+    if is_test:
+        lines.append(
+            "Mode: <code>test_single</code> (manual live proof — real money)"
+        )
+    else:
+        mode_line = f"Mode: <code>{escape_html(mode)}</code>"
+        if dry_run:
+            mode_line += " (DRY-RUN — zero money placed)"
+        lines.append(mode_line)
+    if ticket.label:
+        lines.append(f"Ticket: {escape_html(ticket.label)}")
+
+    tid, tname = ticket.ensure_tournament_tag()
+    if tname and tid != "mixed":
+        lines.append(f"Tournament: <b>{escape_html(tname)}</b>")
+    elif tid == "mixed":
+        lines.append("Tournament: <b>Mixed</b>")
+
+    time_line = format_site_timestamp(
+        now or datetime.now(timezone.utc),
+        settings=settings,
+        tz=tz,
+        with_date=True,
+    )
+    lines.extend(
+        [
+            f"Time: {escape_html(time_line)}",
+            "",
+            "<b>Legs</b>:",
+        ]
+    )
+
+    played_by_index = list(played_legs or [])
+    for i, leg in enumerate(ticket.legs):
+        scanned = float(leg.odds)
+        played = scanned
+        booked = played_by_index[i] if i < len(played_by_index) else {}
+        if isinstance(booked, Mapping):
+            raw = booked.get("odds", booked.get("booking_odds"))
+            try:
+                if raw is not None and float(raw) > 1.0:
+                    played = float(raw)
+            except (TypeError, ValueError):
+                played = scanned
+        leg_tname = (getattr(leg.match, "tournament_name", "") or "").strip()
+        if not leg_tname and tid and tid != "mixed":
+            leg_tname = tname
+        if leg_tname:
+            lines.append(f"• <b>{escape_html(leg_tname)}</b>")
+        else:
+            lines.append("•")
+        lines.append(
+            f"  {escape_html(leg.match.player_a)} vs {escape_html(leg.match.player_b)}"
+        )
+        lines.append(f"  Selection: {escape_html(leg.selection)}")
+        lines.append(
+            f"  {escape_html(format_played_odds_line(played=played, scanned=scanned))}"
+        )
+        lines.append(
+            f"  {escape_html(format_kickoff_line(leg.match.start_time, settings=settings, tz=tz, now=now))}"
+        )
+    return "\n".join(lines)
 
 
 def format_clean_legs_message(
@@ -648,32 +833,106 @@ class TelegramNotifier:
     def configured(self) -> bool:
         return bool(self.settings.telegram_bot_token and self.settings.telegram_chat_id)
 
+    def forward_chat_ids(self) -> list[str]:
+        from tt_elite_bot.config import parse_telegram_forward_chat_ids
+
+        return parse_telegram_forward_chat_ids(
+            getattr(self.settings, "telegram_forward_chat_ids", None)
+        )
+
+    def send_to_chat(
+        self,
+        chat_id: str,
+        text: str,
+        *,
+        silent: bool = False,
+        parse_mode: Optional[str] = "HTML",
+    ) -> bool:
+        """
+        Send ``text`` to one Telegram chat.
+
+        Tries HTML first (for tap-to-copy ``<code>``). On failure, retries once
+        as plain text. Never logs the bot token.
+        """
+        token = (self.settings.telegram_bot_token or "").strip()
+        target = str(chat_id or "").strip()
+        if not token or not target:
+            logger.warning("Telegram send_to_chat skipped (missing token or chat_id)")
+            return False
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        attempts: list[tuple[Optional[str], str]] = [(parse_mode, text)]
+        if parse_mode:
+            attempts.append((None, html_to_plain(text)))
+
+        last_exc: Optional[BaseException] = None
+        for mode, body in attempts:
+            payload: dict[str, Any] = {
+                "chat_id": target,
+                "text": body,
+                "disable_notification": silent,
+            }
+            if mode:
+                payload["parse_mode"] = mode
+            try:
+                resp = self.client.post(url, json=payload)
+                resp.raise_for_status()
+                try:
+                    data = resp.json()
+                except Exception:
+                    data = {"ok": True}
+                if isinstance(data, dict) and data.get("ok") is False:
+                    raise httpx.HTTPError(
+                        f"Telegram API ok=false: {data.get('description') or data}"
+                    )
+                if mode is None and parse_mode:
+                    logger.warning(
+                        "Telegram HTML send failed; plain-text fallback ok "
+                        "chat_id=%s",
+                        target,
+                    )
+                return True
+            except httpx.HTTPError as exc:
+                last_exc = exc
+                continue
+        logger.error(
+            "Telegram send failed chat_id=%s: %s", target, last_exc
+        )
+        return False
+
     def send(self, text: str, *, silent: bool = False) -> bool:
         if not self.configured:
             logger.warning("Telegram not configured; message skipped")
             return False
-        url = (
-            f"https://api.telegram.org/bot{self.settings.telegram_bot_token}/sendMessage"
+        return self.send_to_chat(
+            str(self.settings.telegram_chat_id), text, silent=silent
         )
-        payload = {
-            "chat_id": self.settings.telegram_chat_id,
-            "text": text,
-            "disable_notification": silent,
-            "parse_mode": "HTML",
-        }
-        try:
-            resp = self.client.post(url, json=payload)
-            resp.raise_for_status()
-            return True
-        except httpx.HTTPError as exc:
-            logger.error("Telegram send failed: %s", exc)
-            return False
+
+    def _forward_placement_message(self, text: str) -> None:
+        """
+        Best-effort copy of a successful live placement alert to forward chats.
+
+        Failures are logged per chat and never raised.
+        """
+        for chat_id in self.forward_chat_ids():
+            try:
+                ok = self.send_to_chat(chat_id, text)
+                if not ok:
+                    logger.error(
+                        "Telegram forward placement failed chat_id=%s", chat_id
+                    )
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.error(
+                    "Telegram forward placement error chat_id=%s: %s",
+                    chat_id,
+                    exc,
+                    exc_info=True,
+                )
 
     def alert_session_wall(self, kind: str, detail: str = "") -> bool:
         msg = (
             f"🚨 <b>TT Elite — session wall</b>\n"
-            f"Kind: <code>{kind}</code>\n"
-            f"{detail}\n"
+            f"Kind: <code>{escape_html(kind)}</code>\n"
+            f"{escape_html(detail)}\n"
             f"Action: aborting. Re-run <code>--login</code> manually."
         )
         return self.send(msg)
@@ -681,8 +940,8 @@ class TelegramNotifier:
     def alert_kill_switch(self, streak: int, reason: str) -> bool:
         msg = (
             f"🛑 <b>TT Elite — 5R KILL SWITCH</b>\n"
-            f"Consecutive losses: <b>{streak}</b>\n"
-            f"Reason: {reason}\n"
+            f"Consecutive losses: <b>{escape_html(streak)}</b>\n"
+            f"Reason: {escape_html(reason)}\n"
             f"Resume only with <code>--reset-kill-switch</code>."
         )
         return self.send(msg)
@@ -696,73 +955,38 @@ class TelegramNotifier:
         mode: str,
         dry_run: bool,
         kind: Optional[str] = None,
+        played_legs: Optional[Sequence[Mapping[str, Any]]] = None,
+        played_total_odds: Optional[float] = None,
     ) -> bool:
-        """Booking Code + exact NGN stake at the top of qualifying alerts."""
-        is_test = (kind or mode or "").strip().lower() == "test_single"
-        bet_type = getattr(ticket, "bet_type", None) or (
-            "single" if len(ticket.legs) == 1 else "acca"
+        """
+        Booking / placed-ticket alert (main chat + optional forward chats).
+
+        ``played_legs`` / ``played_total_odds`` should be betslip prices at
+        placement when available; otherwise scan-time ticket odds are used.
+
+        Forward/group copies omit stake and potential return (no ₦ amounts).
+        """
+        common = dict(
+            booking_code=booking_code,
+            stake_ngn=stake_ngn,
+            ticket=ticket,
+            mode=mode,
+            dry_run=dry_run,
+            kind=kind,
+            played_legs=played_legs,
+            played_total_odds=played_total_odds,
+            settings=self.settings,
         )
-        lines: list[str] = []
-        if is_test:
-            lines.append("<b>TEST SINGLE</b>")
-            lines.append("")
-        else:
-            lines.append(
-                f"<b>{'SINGLE' if bet_type == 'single' else 'ACCA'}</b>"
+        main_text = format_booking_alert_message(**common, include_stake=True)
+        ok = self.send(main_text)
+        # Forward chats: successful live placements only (never dry-run / PASS /
+        # clean-leg / settlements). Failures must not affect the main alert.
+        if ok and not dry_run:
+            forward_text = format_booking_alert_message(
+                **common, include_stake=False
             )
-            lines.append("")
-        lines.extend(
-            [
-                f"<b>BOOKING CODE: {booking_code}</b>",
-                (
-                    f"<b>STAKE: ₦{stake_ngn:,.2f}</b>"
-                    if is_test
-                    else (
-                        f"<b>STAKE: ₦{stake_ngn:,.2f}</b> "
-                        f"(stake_pct of balance, floored ₦100)"
-                    )
-                ),
-                "",
-                (
-                    f"Mode: <code>test_single</code> (manual live proof — real money)"
-                    if is_test
-                    else (
-                        f"Mode: <code>{mode}</code>"
-                        f"{' (DRY-RUN — zero money placed)' if dry_run else ''}"
-                    )
-                ),
-                f"Bet type: <code>{bet_type}</code>",
-                f"Total odds: <b>{ticket.total_odds:.2f}</b>",
-                f"Ticket: {ticket.label}",
-            ]
-        )
-        tid, tname = ticket.ensure_tournament_tag()
-        if tname:
-            lines.append(f"Tournament: <b>{tname}</b> (<code>{tid}</code>)")
-        lines.extend(
-            [
-                (
-                    "Time: "
-                    + format_site_timestamp(
-                        datetime.now(timezone.utc),
-                        settings=self.settings,
-                        with_date=True,
-                    )
-                ),
-                "",
-                "<b>Legs</b>:",
-            ]
-        )
-        for leg in ticket.legs:
-            t_suffix = ""
-            leg_tname = (getattr(leg.match, "tournament_name", "") or "").strip()
-            if leg_tname and (tid == "mixed" or len(ticket.legs) > 1):
-                t_suffix = f" · {leg_tname}"
-            lines.append(
-                f"• {leg.selection} @ {leg.odds:.2f} "
-                f"({leg.match.player_a} vs {leg.match.player_b}){t_suffix}"
-            )
-        return self.send("\n".join(lines))
+            self._forward_placement_message(forward_text)
+        return ok
 
     def maybe_alert_pass(self, result: StrategyResult) -> bool:
         if self.settings.silent_on_pass:

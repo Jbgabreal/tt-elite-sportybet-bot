@@ -304,7 +304,7 @@ def test_qualify_note_mentions_booking_codes(
         result, ledger, booking_codes=["ABC123"]
     ) is True
     text = captured[0]["text"]
-    assert "Ticket this scan: booked/placed — ABC123" in text
+    assert "Ticket this scan: booked/placed — <code>ABC123</code>" in text
     notifier.close()
 
 
