@@ -2,31 +2,58 @@
 
 from __future__ import annotations
 
+import logging
 import re
+import unicodedata
 from dataclasses import dataclass, field
-from typing import Optional
+from datetime import datetime, timedelta
+from typing import Any, Optional, Sequence
 
-# Booking codes are 6 alphanumeric with at least one digit.
-_BOOKING_RE = re.compile(r"\b([A-Z0-9]{6})\b")
+logger = logging.getLogger(__name__)
+
 _STAKE_RE = re.compile(
-    r"(?:stake|total\s*stake|bet\s*amount)[:\s]*"
+    r"(?:total\s*stake|stake|bet\s*amount)[:\s]*"
     r"(?:NGN|₦)?\s*([0-9][0-9,]*(?:\.\d+)?)",
     re.I,
 )
-_PAYOUT_RE = re.compile(
-    r"(?:returns?|payout|paid|won)[:\s]*"
-    r"(?:NGN|₦)?\s*([0-9][0-9,]*(?:\.\d+)?)",
+_ODDS_TOTAL_RE = re.compile(
+    r"(?:total\s*odds)[:\s]*([0-9]+(?:\.\d+)?)",
     re.I,
 )
-_TIME_RE = re.compile(r"\b(\d{1,2}:\d{2})(?:\s*[AP]M)?\b", re.I)
-_NAME_RE = re.compile(
-    r"\b([A-Z][A-Za-z'’\-]+,\s*[A-Z][A-Za-z'’\-]+)\b"
+_RETURN_RE = re.compile(
+    r"(?:total\s*return|returns?|payout)[:\s]*"
+    r"(?:NGN|₦)?\s*([0-9][0-9,]*(?:\.\d+)?|--)",
+    re.I,
+)
+_TICKET_ID_RE = re.compile(
+    r"(?:ticket\s*details\s*)?\(?\s*(?:ticket\s*)?id\s*[:#]?\s*(\d{4,})\s*\)?",
+    re.I,
+)
+_GAME_ID_RE = re.compile(r"game\s*id\s*[:#]?\s*(\d{3,})", re.I)
+_PICK_RE = re.compile(
+    r"pick\s*(home|away|[A-Z][A-Za-z'’\-]+(?:,\s*[A-Z][A-Za-z'’\-]+)?)"
+    r"\s*@\s*(\d+\.\d{2})",
+    re.I,
 )
 _SCORE_RE = re.compile(r"\b(\d+)\s*[-–:]\s*(\d+)\b")
 _STATUS_RE = re.compile(
     r"\b(Won|Lost|Void|Cash\s*out|Cashout|Open|Pending|Unsettled|Running)\b",
     re.I,
 )
+_TIME_RE = re.compile(r"\b(\d{1,2}:\d{2})(?:\s*[AP]M)?\b", re.I)
+_NAME_RE = re.compile(
+    r"\b([A-Z][A-Za-z'’\-]+,\s*[A-Z][A-Za-z'’\-]+)\b"
+)
+_VS_FIXTURE_RE = re.compile(
+    r"([A-Z][A-Za-z'’\-]+,\s*[A-Z][A-Za-z'’\-]+)\s+"
+    r"(?:v|vs\.?|[-–])\s+"
+    r"([A-Z][A-Za-z'’\-]+,\s*[A-Z][A-Za-z'’\-]+)",
+    re.I,
+)
+_PLACED_DT_RE = re.compile(
+    r"\b(\d{1,2}[/.-]\d{1,2}(?:[/.-]\d{2,4})?\s+\d{1,2}:\d{2})\b"
+)
+_BOOKING_RE = re.compile(r"\b([A-Z0-9]{6})\b")
 _INVALID_BOOKING = frozenset(
     {
         "LOGOUT",
@@ -46,8 +73,43 @@ _INVALID_BOOKING = frozenset(
         "FILTER",
         "SETTLE",
         "HISTORY",
+        "DETAIL",
+        "WINNER",
+        "MARKET",
+        "DELETE",
+        "CASHOU",
     }
 )
+
+_POLISH_FOLD = str.maketrans(
+    {
+        "ł": "l",
+        "Ł": "l",
+        "ą": "a",
+        "Ą": "a",
+        "ć": "c",
+        "Ć": "c",
+        "ę": "e",
+        "Ę": "e",
+        "ń": "n",
+        "Ń": "n",
+        "ó": "o",
+        "Ó": "o",
+        "ś": "s",
+        "Ś": "s",
+        "ź": "z",
+        "Ź": "z",
+        "ż": "z",
+        "Ż": "z",
+    }
+)
+
+# Match tolerances (Bukola).
+_STAKE_TOLERANCE = 0.01
+_ODDS_TOLERANCE = 0.02
+_PLACED_WITHIN = timedelta(minutes=10)
+# List scrape: stop paging once rows are older than the oldest open ticket.
+MAX_HISTORY_LIST_PAGES = 3
 
 
 def _valid_booking(code: str) -> bool:
@@ -56,14 +118,12 @@ def _valid_booking(code: str) -> bool:
         return False
     if text in _INVALID_BOOKING:
         return False
-    # SportyBet codes are mixed alnum — reject pure digits (ticket-id tails)
-    # and pure letters (chrome words).
     return bool(re.search(r"\d", text) and re.search(r"[A-Z]", text))
 
 
 def _parse_money(raw: str) -> Optional[float]:
     text = (raw or "").replace(",", "").strip()
-    if not text:
+    if not text or text == "--":
         return None
     try:
         return float(text)
@@ -86,6 +146,83 @@ def _norm_status(label: str) -> Optional[str]:
     return None
 
 
+def _norm_side(raw: str) -> str:
+    t = (raw or "").strip().lower()
+    if t in {"home", "1", "h"}:
+        return "home"
+    if t in {"away", "2", "a"}:
+        return "away"
+    return t
+
+
+def _norm_bet_type(raw: str) -> str:
+    t = re.sub(r"\s+", "", (raw or "").strip().lower())
+    if t in {"multiple", "multi", "acca", "accumulator"}:
+        return "multiple"
+    if t in {"single", "singles"}:
+        return "single"
+    return ""
+
+
+def _clean_name(raw: str) -> str:
+    return " ".join((raw or "").split())
+
+
+def _canonical_player_tokens(name: str) -> tuple[str, ...]:
+    translated = (name or "").translate(_POLISH_FOLD)
+    normalized = unicodedata.normalize("NFKD", translated)
+    ascii_only = normalized.encode("ascii", "ignore").decode("ascii").lower()
+    return tuple(re.findall(r"[a-z]+", ascii_only))
+
+
+def _canonical_player_key(name: str) -> tuple[str, ...]:
+    return tuple(sorted(_canonical_player_tokens(name)))
+
+
+def player_name_key_set(names: Sequence[str]) -> frozenset[tuple[str, ...]]:
+    """Order-independent set of canonical player identity keys."""
+    keys: set[tuple[str, ...]] = set()
+    for name in names:
+        key = _canonical_player_key(str(name or ""))
+        if key:
+            keys.add(key)
+    return frozenset(keys)
+
+
+def game_id_from_leg_payload(leg: dict[str, Any]) -> str:
+    """Extract SportyBet fixture/game id from a stored ticket leg."""
+    gid = leg.get("game_id")
+    if gid is not None and str(gid).strip():
+        return str(gid).strip()
+    mid = str(leg.get("match_id") or "").strip()
+    m = re.match(r"^(?:id:)?(\d+)", mid, flags=re.I)
+    if m:
+        return m.group(1)
+    return ""
+
+
+def pick_side_from_leg_payload(leg: dict[str, Any]) -> str:
+    """Home/away pick for a stored ticket leg."""
+    side = leg.get("side_index")
+    try:
+        if side is not None and str(side).strip() != "":
+            return "home" if int(side) == 0 else "away"
+    except (TypeError, ValueError):
+        pass
+    sel = str(leg.get("selection") or "").strip()
+    a = str(leg.get("player_a") or "").strip()
+    b = str(leg.get("player_b") or "").strip()
+    if sel and a and _canonical_player_key(sel) == _canonical_player_key(a):
+        return "home"
+    if sel and b and _canonical_player_key(sel) == _canonical_player_key(b):
+        return "away"
+    return ""
+
+
+def fixture_pick_key(game_id: str, pick_side: str) -> tuple[str, str]:
+    return (str(game_id).strip(), _norm_side(pick_side))
+
+
 @dataclass
 class HistoryTicketLeg:
     """One leg as shown on a SportyBet Bet History card/detail."""
@@ -96,19 +233,24 @@ class HistoryTicketLeg:
     start_time: Optional[str] = None
     odds: Optional[float] = None
     result: Optional[str] = None  # won | lost | void | open
-    score: Optional[str] = None  # e.g. "3-2"
+    score: Optional[str] = None  # e.g. "0-3"
+    game_id: str = ""
+    pick_side: str = ""  # home | away
+    pick_label: str = ""  # Away / player name as shown
 
 
 @dataclass
 class HistoryTicket:
-    """One SportyBet Bet History ticket (settled or open)."""
+    """One SportyBet Bet History ticket (settled or open) — usually from detail."""
 
     booking_code: str = ""
-    ticket_id: str = ""
+    ticket_id: str = ""  # SportyBet numeric Ticket Details ID
     status: str = ""  # won | lost | void | cashout | open
     stake_ngn: Optional[float] = None
+    total_odds: Optional[float] = None
     payout_ngn: Optional[float] = None
     placed_hint: str = ""
+    bet_type: str = ""  # single | multiple
     raw_text: str = ""
     legs: list[HistoryTicketLeg] = field(default_factory=list)
 
@@ -116,131 +258,270 @@ class HistoryTicket:
     def is_settled(self) -> bool:
         return self.status in {"won", "lost", "void", "cashout"}
 
+    def fixture_pick_set(self) -> frozenset[tuple[str, str]]:
+        keys: set[tuple[str, str]] = set()
+        for leg in self.legs:
+            gid = (leg.game_id or "").strip()
+            side = _norm_side(leg.pick_side)
+            if gid and side in {"home", "away"}:
+                keys.add((gid, side))
+        return frozenset(keys)
 
-def _clean_name(raw: str) -> str:
-    return " ".join((raw or "").split())
+    def player_name_set(self) -> frozenset[tuple[str, ...]]:
+        names: list[str] = []
+        for leg in self.legs:
+            if leg.player_a:
+                names.append(leg.player_a)
+            if leg.player_b:
+                names.append(leg.player_b)
+            if leg.selection:
+                names.append(leg.selection)
+        return player_name_key_set(names)
+
+
+@dataclass
+class HistoryListRow:
+    """One Bet History *list* row (Sport Bets tab) before opening detail."""
+
+    placed_hint: str = ""
+    bet_type: str = ""  # single | multiple
+    status: str = ""  # won | lost | void | open | …
+    stake_ngn: Optional[float] = None
+    payout_ngn: Optional[float] = None
+    fixtures: list[tuple[str, str]] = field(default_factory=list)  # (home, away)
+    raw_text: str = ""
+    row_index: int = -1
+
+    def player_name_set(self) -> frozenset[tuple[str, ...]]:
+        names: list[str] = []
+        for home, away in self.fixtures:
+            if home:
+                names.append(home)
+            if away:
+                names.append(away)
+        return player_name_key_set(names)
+
+    @property
+    def is_settled(self) -> bool:
+        return self.status in {"won", "lost", "void", "cashout"}
+
+
+def local_ticket_fixture_pick_set(
+    open_ticket: dict[str, Any],
+) -> frozenset[tuple[str, str]]:
+    keys: set[tuple[str, str]] = set()
+    for leg in open_ticket.get("legs") or []:
+        if not isinstance(leg, dict):
+            continue
+        gid = game_id_from_leg_payload(leg)
+        side = pick_side_from_leg_payload(leg)
+        if gid and side in {"home", "away"}:
+            keys.add((gid, side))
+    return frozenset(keys)
+
+
+def local_ticket_player_name_set(
+    open_ticket: dict[str, Any],
+) -> frozenset[tuple[str, ...]]:
+    names: list[str] = []
+    for leg in open_ticket.get("legs") or []:
+        if not isinstance(leg, dict):
+            continue
+        for key in ("player_a", "player_b", "selection"):
+            val = str(leg.get(key) or "").strip()
+            if val:
+                names.append(val)
+    return player_name_key_set(names)
+
+
+def local_ticket_bet_type(open_ticket: dict[str, Any]) -> str:
+    raw = str(open_ticket.get("bet_type") or "").strip().lower()
+    if raw in {"acca", "accumulator", "multiple", "multi"}:
+        return "multiple"
+    if raw in {"single", "singles"}:
+        return "single"
+    legs = open_ticket.get("legs") or []
+    return "single" if len(legs) <= 1 else "multiple"
+
+
+def _looks_like_ticket_detail(chunk: str) -> bool:
+    """True when a chunk has a numeric Ticket ID and/or per-leg Game IDs."""
+    plain = re.sub(r"<[^>]+>", " ", chunk or "")
+    if _GAME_ID_RE.search(plain):
+        return True
+    if _TICKET_ID_RE.search(plain) and _STAKE_RE.search(plain):
+        return True
+    return False
 
 
 def _split_history_cards(text: str) -> list[str]:
-    """Split page text into rough ticket cards."""
+    """Split page text into rough ticket cards / detail blocks."""
     body = (text or "").strip()
     if not body:
         return []
-    # Prefer explicit card markers when present in HTML fixtures.
-    if 'class="bet-item"' in body or "class='bet-item'" in body:
-        parts = re.split(
-            r'(?=<div[^>]+class=["\'][^"\']*bet-item)',
-            body,
+    for marker in (
+        r'(?=<div[^>]+class=["\'][^"\']*(?:bet-item|ticket-detail|TicketDetail))',
+        r'(?=Ticket\s*Details\s*\(ID\s*:)',
+    ):
+        parts = re.split(marker, body, flags=re.I)
+        cards = [p.strip() for p in parts if _looks_like_ticket_detail(p)]
+        if len(cards) >= 1:
+            return cards
+    matches = list(_TICKET_ID_RE.finditer(body))
+    # Prefer Ticket Details (ID: NNNN) anchors over bare "id:" noise in titles.
+    detail_matches = [
+        m
+        for m in matches
+        if re.search(
+            r"ticket\s*details\s*\(\s*id\s*:",
+            body[max(0, m.start() - 40) : m.end() + 5],
             flags=re.I,
         )
-        cards = [p.strip() for p in parts if "bet-item" in p.lower()]
+        or (
+            m.start() > 0
+            and _looks_like_ticket_detail(body[m.start() : m.start() + 400])
+        )
+    ]
+    use = detail_matches or matches
+    if len(use) >= 2:
+        cards = []
+        for i, m in enumerate(use):
+            start = max(0, m.start() - 40)
+            end = use[i + 1].start() if i + 1 < len(use) else len(body)
+            chunk = body[start:end].strip()
+            if _looks_like_ticket_detail(chunk):
+                cards.append(chunk)
         if cards:
             return cards
-    # Booking-code anchored split (works on plain text dumps).
-    matches = list(_BOOKING_RE.finditer(body.upper()))
-    valid_spans: list[tuple[int, str]] = []
-    for m in matches:
-        code = m.group(1)
-        if _valid_booking(code):
-            valid_spans.append((m.start(), code))
-    if len(valid_spans) >= 2:
-        cards = []
-        for i, (start, _) in enumerate(valid_spans):
-            end = valid_spans[i + 1][0] if i + 1 < len(valid_spans) else len(body)
-            # Include a little context before the code for stake/status.
-            chunk_start = max(0, start - 120)
-            cards.append(body[chunk_start:end].strip())
-        return [c for c in cards if c]
-    if valid_spans:
+    if use and _looks_like_ticket_detail(body):
         return [body]
-    # Last resort: split on Won/Lost/Void lines.
     parts = re.split(r"(?=\b(?:Won|Lost|Void|Cash\s*out)\b)", body, flags=re.I)
-    return [p.strip() for p in parts if p.strip() and _STATUS_RE.search(p)]
+    return [
+        p.strip()
+        for p in parts
+        if p.strip() and _STATUS_RE.search(p) and _looks_like_ticket_detail(p)
+    ]
 
 
-def _leg_result_near(fragment: str) -> Optional[str]:
-    m = _STATUS_RE.search(fragment)
-    if not m:
-        return None
-    return _norm_status(m.group(1))
+def _split_list_rows(text: str) -> list[str]:
+    """Split Bet History list HTML/text into per-row chunks."""
+    body = (text or "").strip()
+    if not body:
+        return []
+    # Prefer explicit list-row markers from fixtures / DOM scrapes.
+    for marker in (
+        r'(?=<div[^>]+class=["\'][^"\']*(?:bet-item|bet-row|BetItem|ticket-card))',
+        r'(?=<li[^>]+class=["\'][^"\']*(?:bet-item|bet-row))',
+    ):
+        parts = re.split(marker, body, flags=re.I)
+        rows = [
+            p.strip()
+            for p in parts
+            if re.search(
+                r"total\s*stake|multiple|singles?|\bwon\b|\blost\b|\brunning\b",
+                p,
+                flags=re.I,
+            )
+        ]
+        if len(rows) >= 1:
+            return rows
+    # Fallback: split on placed datetime stamps.
+    matches = list(_PLACED_DT_RE.finditer(body))
+    if len(matches) >= 2:
+        rows = []
+        for i, m in enumerate(matches):
+            start = m.start()
+            end = matches[i + 1].start() if i + 1 < len(matches) else len(body)
+            chunk = body[start:end].strip()
+            if chunk:
+                rows.append(chunk)
+        return rows
+    if matches:
+        return [body[matches[0].start() :].strip()]
+    return []
 
 
-def _parse_legs_from_card(card: str, *, ticket_status: str) -> list[HistoryTicketLeg]:
-    names = [_clean_name(n) for n in _NAME_RE.findall(card)]
-    uniq: list[str] = []
-    for n in names:
-        if n not in uniq:
-            uniq.append(n)
-    times = _TIME_RE.findall(card)
+def _parse_leg_blocks(plain: str) -> list[HistoryTicketLeg]:
+    """Parse per-leg Game ID / Pick / Result blocks from a detail page."""
+    parts = re.split(r"(?=Game\s*ID\s*:)", plain, flags=re.I)
     legs: list[HistoryTicketLeg] = []
-
-    # Prefer explicit "Selection @ odds Result [score]" lines.
-    line_re = re.compile(
-        r"([A-Z][A-Za-z'’\-]+,\s*[A-Z][A-Za-z'’\-]+)\s*"
-        r"(?:@\s*(\d+\.\d{2}))?\s*"
-        r"(Won|Lost|Void|Open|Pending)?\s*"
-        r"(\d+\s*[-–:]\s*\d+)?",
-        re.I,
-    )
-    by_sel: dict[str, HistoryTicketLeg] = {}
-    for m in line_re.finditer(card):
-        sel = _clean_name(m.group(1))
-        key = sel.lower()
-        odds = float(m.group(2)) if m.group(2) else None
-        result = _norm_status(m.group(3) or "") if m.group(3) else None
-        score = None
-        if m.group(4):
-            sm = _SCORE_RE.search(m.group(4))
-            if sm:
-                score = f"{sm.group(1)}-{sm.group(2)}"
-        # Skip bare name hits with no odds/result/score (e.g. "A vs B" headers).
-        if odds is None and not result and not score:
+    for part in parts:
+        gid_m = _GAME_ID_RE.search(part)
+        if not gid_m:
             continue
-        prev = by_sel.get(key)
-        if prev is None:
-            by_sel[key] = HistoryTicketLeg(
-                selection=sel,
+        game_id = gid_m.group(1)
+        pick_side = ""
+        pick_label = ""
+        odds = None
+        pm = _PICK_RE.search(part)
+        if pm:
+            pick_label = pm.group(1).strip()
+            pick_side = _norm_side(pick_label)
+            try:
+                odds = float(pm.group(2))
+            except ValueError:
+                odds = None
+        names = [_clean_name(n) for n in _NAME_RE.findall(part)]
+        # Prefer "Home v Away" fixture line when present.
+        vs = _VS_FIXTURE_RE.search(part)
+        if vs:
+            player_a = _clean_name(vs.group(1))
+            player_b = _clean_name(vs.group(2))
+        else:
+            player_a = names[0] if names else ""
+            player_b = names[1] if len(names) > 1 else ""
+        if pick_side not in {"home", "away"} and pick_label:
+            if player_a and _canonical_player_key(pick_label) == _canonical_player_key(
+                player_a
+            ):
+                pick_side = "home"
+            elif player_b and _canonical_player_key(
+                pick_label
+            ) == _canonical_player_key(player_b):
+                pick_side = "away"
+        result = None
+        # Prefer per-leg Won/Lost tick over Result Home/Away market label.
+        for sm in _STATUS_RE.finditer(part):
+            cand = _norm_status(sm.group(1))
+            if cand in {"won", "lost", "void"}:
+                result = cand
+                break
+        if result is None:
+            rm = re.search(
+                r"\bResult\s*(Home|Away|Won|Lost|Void)\b", part, flags=re.I
+            )
+            if rm:
+                token = rm.group(1).lower()
+                if token in {"won", "lost", "void"}:
+                    result = token
+                elif pick_side in {"home", "away"}:
+                    result = "won" if _norm_side(token) == pick_side else "lost"
+        score = None
+        sm = _SCORE_RE.search(part)
+        if sm:
+            score = f"{sm.group(1)}-{sm.group(2)}"
+        times = _TIME_RE.findall(part)
+        selection = ""
+        if pick_side == "home" and player_a:
+            selection = player_a
+        elif pick_side == "away" and player_b:
+            selection = player_b
+        elif pick_label and "," in pick_label:
+            selection = _clean_name(pick_label)
+        elif player_a:
+            selection = player_a
+        legs.append(
+            HistoryTicketLeg(
+                selection=selection,
+                player_a=player_a,
+                player_b=player_b,
+                start_time=times[-1] if times else None,
                 odds=odds,
                 result=result,
                 score=score,
-                start_time=times[0] if times else None,
-            )
-        else:
-            if odds is not None:
-                prev.odds = odds
-            if result:
-                prev.result = result
-            if score:
-                prev.score = score
-    legs = list(by_sel.values())
-
-    if legs:
-        # If per-leg results missing on a settled single, inherit ticket status.
-        if len(legs) == 1 and ticket_status in {"won", "lost", "void"}:
-            if not legs[0].result:
-                legs[0].result = ticket_status
-        return legs
-
-    # Fallback: selection-only names (no invented pairs on multi-leg cards).
-    n_matches = max(1, len(uniq) // 2) if len(uniq) >= 2 else 1
-    if n_matches <= 1 and len(uniq) == 2:
-        a, b = uniq[0], uniq[1]
-        # Single: both names are the fixture; pick first as selection default.
-        legs.append(
-            HistoryTicketLeg(
-                selection=a,
-                player_a=a,
-                player_b=b,
-                start_time=times[0] if times else None,
-                result=ticket_status if ticket_status in {"won", "lost", "void"} else None,
-            )
-        )
-        return legs
-    for i, sel in enumerate(uniq):
-        legs.append(
-            HistoryTicketLeg(
-                selection=sel,
-                start_time=times[i] if i < len(times) else (times[0] if times else None),
+                game_id=game_id,
+                pick_side=pick_side if pick_side in {"home", "away"} else "",
+                pick_label=pick_label,
             )
         )
     return legs
@@ -248,13 +529,13 @@ def _parse_legs_from_card(card: str, *, ticket_status: str) -> list[HistoryTicke
 
 def parse_bet_history_tickets(text: str) -> list[HistoryTicket]:
     """
-    Parse SportyBet Bet History page HTML/text into ticket records.
+    Parse SportyBet Ticket Details HTML or plain text.
 
-    Robust to layout churn: works on card HTML fixtures and plain inner_text.
-    Read-only — no interaction implied.
+    Detail pages show numeric Ticket ID and per-leg Game IDs — not booking
+    codes. Read-only — no interaction implied.
     """
     tickets: list[HistoryTicket] = []
-    seen_codes: set[str] = set()
+    seen_ids: set[str] = set()
     for card in _split_history_cards(text):
         plain = re.sub(r"<[^>]+>", " ", card)
         plain = re.sub(r"\s+", " ", plain).strip()
@@ -268,62 +549,116 @@ def parse_bet_history_tickets(text: str) -> list[HistoryTicket]:
         if not status:
             continue
 
+        tid_m = _TICKET_ID_RE.search(plain)
+        ticket_id = tid_m.group(1).strip() if tid_m else ""
+        if ticket_id and ticket_id in seen_ids:
+            continue
+        if ticket_id:
+            seen_ids.add(ticket_id)
+
         booking = ""
         for m in _BOOKING_RE.finditer(plain.upper()):
             if _valid_booking(m.group(1)):
                 booking = m.group(1)
                 break
-        if booking and booking in seen_codes:
-            continue
-        if booking:
-            seen_codes.add(booking)
 
         stake = None
         sm = _STAKE_RE.search(plain)
         if sm:
             stake = _parse_money(sm.group(1))
+        total_odds = None
+        om = _ODDS_TOTAL_RE.search(plain)
+        if om:
+            try:
+                total_odds = float(om.group(1))
+            except ValueError:
+                total_odds = None
         payout = None
-        # Prefer explicit Returns/Payout over a bare "Won" money match.
-        for pat in (
-            r"(?:returns?|payout)[:\s]*(?:NGN|₦)?\s*([0-9][0-9,]*(?:\.\d+)?)",
-            r"(?:potential\s*win)[:\s]*(?:NGN|₦)?\s*([0-9][0-9,]*(?:\.\d+)?)",
-        ):
-            pm = re.search(pat, plain, flags=re.I)
-            if pm:
-                payout = _parse_money(pm.group(1))
-                break
-
-        ticket_id = ""
-        tid_m = re.search(
-            r"(?:ticket|bet)\s*(?:id|#|no\.?)\s*[:#]?\s*([A-Z0-9][A-Z0-9-]{5,})",
-            plain,
-            flags=re.I,
-        )
-        if tid_m:
-            ticket_id = tid_m.group(1).strip()
+        pm = _RETURN_RE.search(plain)
+        if pm:
+            payout = _parse_money(pm.group(1))
 
         placed_hint = ""
-        dt_m = re.search(
-            r"\b(\d{1,2}[/.-]\d{1,2}(?:[/.-]\d{2,4})?\s+\d{1,2}:\d{2})\b",
-            plain,
-        )
+        dt_m = _PLACED_DT_RE.search(plain)
         if dt_m:
             placed_hint = dt_m.group(1)
 
-        legs = _parse_legs_from_card(plain, ticket_status=status)
+        bet_type = ""
+        if re.search(r"\bMultiple\b", plain, flags=re.I):
+            bet_type = "multiple"
+        elif re.search(r"\bSingles?\b", plain, flags=re.I):
+            bet_type = "single"
+
+        legs = _parse_leg_blocks(plain)
         tickets.append(
             HistoryTicket(
                 booking_code=booking,
                 ticket_id=ticket_id,
                 status=status,
                 stake_ngn=stake,
+                total_odds=total_odds,
                 payout_ngn=payout,
                 placed_hint=placed_hint,
-                raw_text=plain[:800],
+                bet_type=bet_type,
+                raw_text=plain[:1000],
                 legs=legs,
             )
         )
     return tickets
+
+
+def parse_bet_history_list_rows(text: str) -> list[HistoryListRow]:
+    """
+    Parse SportyBet Bet History *list* rows (Sport Bets tab).
+
+    List rows show placed datetime, Multiple/Singles, status, Home v Away
+    fixtures, Total Stake, and Total Return — not Game IDs or booking codes.
+    """
+    rows: list[HistoryListRow] = []
+    for idx, chunk in enumerate(_split_list_rows(text)):
+        plain = re.sub(r"<[^>]+>", " ", chunk)
+        plain = re.sub(r"\s+", " ", plain).strip()
+        if not plain:
+            continue
+        status = None
+        for m in _STATUS_RE.finditer(plain):
+            status = _norm_status(m.group(1))
+            if status:
+                break
+        if not status:
+            continue
+        placed_hint = ""
+        dt_m = _PLACED_DT_RE.search(plain)
+        if dt_m:
+            placed_hint = dt_m.group(1)
+        bet_type = ""
+        tm = re.search(r"\b(Multiple|Singles?)\b", plain, flags=re.I)
+        if tm:
+            bet_type = _norm_bet_type(tm.group(1))
+        stake = None
+        sm = _STAKE_RE.search(plain)
+        if sm:
+            stake = _parse_money(sm.group(1))
+        payout = None
+        pm = _RETURN_RE.search(plain)
+        if pm:
+            payout = _parse_money(pm.group(1))
+        fixtures: list[tuple[str, str]] = []
+        for vm in _VS_FIXTURE_RE.finditer(plain):
+            fixtures.append((_clean_name(vm.group(1)), _clean_name(vm.group(2))))
+        rows.append(
+            HistoryListRow(
+                placed_hint=placed_hint,
+                bet_type=bet_type,
+                status=status,
+                stake_ngn=stake,
+                payout_ngn=payout,
+                fixtures=fixtures,
+                raw_text=plain[:800],
+                row_index=idx,
+            )
+        )
+    return rows
 
 
 def history_results_newest_first(
@@ -335,57 +670,292 @@ def history_results_newest_first(
         if t.status in {"won", "lost", "void"}:
             out.append(t.status)
         elif t.status == "cashout":
-            # Cashout is settled but not a clean win/loss for streak.
             out.append("void")
         if len(out) >= limit:
             break
     return out
 
 
+def _parse_placed_hint(
+    hint: str, *, settings: Any = None
+) -> Optional[datetime]:
+    """Parse ``15/12/2026 12:05`` (or ``15/12 12:05``) in site timezone."""
+    text = (hint or "").strip()
+    if not text:
+        return None
+    try:
+        from tt_elite_bot.notifier import site_tz_from_settings
+
+        tz = site_tz_from_settings(settings)
+    except Exception:
+        tz = None
+    for fmt in ("%d/%m/%Y %H:%M", "%d/%m/%y %H:%M", "%d-%m-%Y %H:%M"):
+        try:
+            dt = datetime.strptime(text, fmt)
+            return dt.replace(tzinfo=tz) if tz else dt
+        except ValueError:
+            continue
+    m = re.match(r"(\d{1,2})[/.-](\d{1,2})\s+(\d{1,2}:\d{2})", text)
+    if m:
+        try:
+            from tt_elite_bot.notifier import site_tz_from_settings
+
+            now = datetime.now(site_tz_from_settings(settings))
+            hh, mm = m.group(3).split(":")
+            dt = now.replace(
+                day=int(m.group(1)),
+                month=int(m.group(2)),
+                hour=int(hh),
+                minute=int(mm),
+                second=0,
+                microsecond=0,
+            )
+            return dt
+        except Exception:
+            return None
+    return None
+
+
+def _placed_at_dt(open_ticket: dict[str, Any], settings: Any = None) -> Optional[datetime]:
+    raw = str(open_ticket.get("placed_at") or "").strip()
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _dt_delta_abs(left: datetime, right: datetime) -> Optional[timedelta]:
+    try:
+        if left.tzinfo and right.tzinfo is None:
+            right = right.replace(tzinfo=left.tzinfo)
+        elif right.tzinfo and left.tzinfo is None:
+            left = left.replace(tzinfo=right.tzinfo)
+        elif left.tzinfo and right.tzinfo and left.tzinfo != right.tzinfo:
+            right = right.astimezone(left.tzinfo)
+        return abs(left - right)
+    except Exception:
+        return None
+
+
+def oldest_open_placed_at(
+    open_tickets: Sequence[dict[str, Any]], *, settings: Any = None
+) -> Optional[datetime]:
+    """Earliest ``placed_at`` among open local tickets (for list pagination)."""
+    oldest: Optional[datetime] = None
+    for ticket in open_tickets:
+        dt = _placed_at_dt(ticket, settings=settings)
+        if dt is None:
+            continue
+        if oldest is None or dt < oldest:
+            oldest = dt
+    return oldest
+
+
+def list_page_still_relevant(
+    rows: Sequence[HistoryListRow],
+    *,
+    oldest_open: Optional[datetime],
+    settings: Any = None,
+    buffer: timedelta = _PLACED_WITHIN,
+) -> bool:
+    """
+    True when this list page may still contain tickets at/after ``oldest_open``.
+
+    SportyBet lists newest-first. Stop paging when every row on the page is
+    older than ``oldest_open - buffer`` (or when no placed times parse).
+    """
+    if oldest_open is None:
+        return False
+    floor = oldest_open - buffer
+    any_parsed = False
+    for row in rows:
+        remote = _parse_placed_hint(row.placed_hint, settings=settings)
+        if remote is None:
+            continue
+        any_parsed = True
+        # Compare with tz alignment.
+        try:
+            if remote.tzinfo is None and oldest_open.tzinfo is not None:
+                remote = remote.replace(tzinfo=oldest_open.tzinfo)
+            elif (
+                remote.tzinfo is not None
+                and oldest_open.tzinfo is not None
+                and remote.tzinfo != oldest_open.tzinfo
+            ):
+                remote = remote.astimezone(oldest_open.tzinfo)
+        except Exception:
+            continue
+        if remote >= floor:
+            return True
+    # No parseable times — do not keep paging blindly.
+    return False if any_parsed or not rows else False
+
+
+def should_fetch_next_list_page(
+    *,
+    page_number: int,
+    rows: Sequence[HistoryListRow],
+    oldest_open: Optional[datetime],
+    settings: Any = None,
+    max_pages: int = MAX_HISTORY_LIST_PAGES,
+) -> bool:
+    """Pagination stop: cap ``max_pages`` and stop when rows are too old."""
+    if page_number >= max_pages:
+        return False
+    if not rows:
+        return False
+    return list_page_still_relevant(
+        rows, oldest_open=oldest_open, settings=settings
+    )
+
+
+def prematch_list_row(
+    row: HistoryListRow,
+    open_ticket: dict[str, Any],
+    *,
+    settings: Any = None,
+) -> bool:
+    """
+    Soft list-page pre-match: placed time (±10 min, site tz), bet type,
+    player-name set, and stake (±0.01). Does not open the detail page.
+    """
+    if not row.is_settled:
+        return False
+    local_type = local_ticket_bet_type(open_ticket)
+    if local_type and row.bet_type and local_type != row.bet_type:
+        return False
+    try:
+        stake = float(open_ticket.get("stake_ngn") or 0)
+    except (TypeError, ValueError):
+        stake = 0.0
+    if stake and row.stake_ngn is not None:
+        if abs(float(row.stake_ngn) - stake) > _STAKE_TOLERANCE:
+            return False
+    local_names = local_ticket_player_name_set(open_ticket)
+    remote_names = row.player_name_set()
+    if not local_names or not remote_names or local_names != remote_names:
+        return False
+    local_placed = _placed_at_dt(open_ticket, settings=settings)
+    remote_placed = _parse_placed_hint(row.placed_hint, settings=settings)
+    if local_placed is not None and remote_placed is not None:
+        delta = _dt_delta_abs(local_placed, remote_placed)
+        if delta is None or delta > _PLACED_WITHIN:
+            return False
+    return True
+
+
+def find_open_tickets_for_list_row(
+    row: HistoryListRow,
+    open_tickets: Sequence[dict[str, Any]],
+    *,
+    settings: Any = None,
+) -> list[dict[str, Any]]:
+    """Return open local tickets that soft-match a list row (0, 1, or many)."""
+    return [
+        t
+        for t in open_tickets
+        if prematch_list_row(row, t, settings=settings)
+    ]
+
+
 def match_history_ticket(
-    open_ticket: dict,
-    history: list[HistoryTicket],
+    open_ticket: dict[str, Any],
+    history: Sequence[HistoryTicket],
+    *,
+    settings: Any = None,
 ) -> Optional[HistoryTicket]:
     """
-    Match one open ledger ticket to a History card.
+    Match one open ledger ticket to a History / Ticket Details entry.
 
-    Prefer booking code, then SportyBet ticket id, then stake + placed hint.
+    Primary: exact set of (game_id, pick_side) legs, confirmed by stake
+    (±0.01) and total odds (±0.02). Placement time within ~10 minutes
+    (site timezone) is the tie-breaker. Persisted ``sportybet_ticket_id``
+    wins when unique. Ambiguous or empty matches return None (caller logs
+    and leaves the ticket for PongData / retry).
     """
-    code = str(open_ticket.get("booking_code") or "").strip().upper()
-    tid = str(open_ticket.get("ticket_id") or "").strip().upper()
-    if code:
-        for h in history:
-            if (h.booking_code or "").upper() == code:
-                return h
-    if tid:
-        for h in history:
-            if (h.ticket_id or "").upper() == tid:
-                return h
-            # Some paths store booking code as ticket_id.
-            if (h.booking_code or "").upper() == tid:
-                return h
+    settled = [h for h in history if h.is_settled]
+    if not settled:
+        return None
+
+    known = str(open_ticket.get("sportybet_ticket_id") or "").strip()
+    if known:
+        hits = [h for h in settled if (h.ticket_id or "").strip() == known]
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            logger.warning(
+                "Ambiguous SportyBet ticket id %s for local %s — skip",
+                known,
+                open_ticket.get("ticket_id"),
+            )
+            return None
+
+    local_keys = local_ticket_fixture_pick_set(open_ticket)
+    if not local_keys:
+        return None
 
     try:
         stake = float(open_ticket.get("stake_ngn") or 0)
     except (TypeError, ValueError):
         stake = 0.0
-    placed = str(open_ticket.get("placed_at") or "")
-    placed_hm = ""
-    if "T" in placed:
-        try:
-            placed_hm = placed.split("T", 1)[1][:5]
-        except Exception:
-            placed_hm = ""
+    try:
+        odds = float(
+            open_ticket.get("booking_odds")
+            or open_ticket.get("total_odds")
+            or 0
+        )
+    except (TypeError, ValueError):
+        odds = 0.0
 
-    fallback: list[HistoryTicket] = []
-    for h in history:
-        if not h.is_settled:
+    candidates: list[HistoryTicket] = []
+    for h in settled:
+        remote_keys = h.fixture_pick_set()
+        if not remote_keys or remote_keys != local_keys:
             continue
-        if stake and h.stake_ngn is not None and abs(h.stake_ngn - stake) > 0.51:
+        if stake and h.stake_ngn is not None:
+            if abs(float(h.stake_ngn) - stake) > _STAKE_TOLERANCE:
+                continue
+        if odds and h.total_odds is not None:
+            if abs(float(h.total_odds) - odds) > _ODDS_TOLERANCE:
+                continue
+        candidates.append(h)
+
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+
+    local_placed = _placed_at_dt(open_ticket, settings=settings)
+    if local_placed is None:
+        logger.warning(
+            "Ambiguous History match for local %s (%d candidates, no placed_at) — skip",
+            open_ticket.get("ticket_id"),
+            len(candidates),
+        )
+        return None
+
+    timed: list[tuple[float, HistoryTicket]] = []
+    for h in candidates:
+        remote_dt = _parse_placed_hint(h.placed_hint, settings=settings)
+        if remote_dt is None:
             continue
-        if placed_hm and h.placed_hint and placed_hm not in h.placed_hint:
-            continue
-        fallback.append(h)
-    if len(fallback) == 1:
-        return fallback[0]
+        delta = _dt_delta_abs(local_placed, remote_dt)
+        if delta is not None and delta <= _PLACED_WITHIN:
+            timed.append((delta.total_seconds(), h))
+
+    if len(timed) == 1:
+        return timed[0][1]
+    if len(timed) > 1:
+        timed.sort(key=lambda item: item[0])
+        if timed[1][0] - timed[0][0] > 30:
+            return timed[0][1]
+
+    logger.warning(
+        "Ambiguous History match for local %s (fixtures=%s, candidates=%d) — skip",
+        open_ticket.get("ticket_id"),
+        sorted(local_keys),
+        len(candidates),
+    )
     return None

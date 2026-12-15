@@ -5,25 +5,28 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
-from unittest.mock import MagicMock
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from tt_elite_bot.bet_history import (
     HistoryTicket,
     HistoryTicketLeg,
+    find_open_tickets_for_list_row,
     match_history_ticket,
+    parse_bet_history_list_rows,
     parse_bet_history_tickets,
+    should_fetch_next_list_page,
 )
 from tt_elite_bot.config import Settings
 from tt_elite_bot.h2h import H2HClient, PongdataScoreline
 from tt_elite_bot.ledger import Ledger, _pick_scoreline_for_leg
-from tt_elite_bot.strategy import BET_TYPE_ACCA, BET_TYPE_SINGLE, MatchCandidate
+from tt_elite_bot.strategy import BET_TYPE_ACCA, BET_TYPE_SINGLE
 from tt_elite_bot.web.service import DashboardService
-from tests.conftest import make_match
 
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "bet_history"
+TORONTO = ZoneInfo("America/Toronto")
 
 
 def _load(name: str) -> str:
@@ -31,8 +34,6 @@ def _load(name: str) -> str:
 
 
 def _site_now(settings: Settings | None = None) -> datetime:
-    from zoneinfo import ZoneInfo
-
     tz_name = (settings.site_timezone if settings else None) or "America/Toronto"
     try:
         return datetime.now(ZoneInfo(tz_name))
@@ -48,14 +49,24 @@ def _future(hours: float = 3.0, settings: Settings | None = None) -> str:
     return (_site_now(settings) + timedelta(hours=hours)).strftime("%H:%M")
 
 
+def _placed_iso(hint: str = "15/12/2026 12:05") -> str:
+    """ISO placed_at aligned with fixture datetime in America/Toronto."""
+    dt = datetime.strptime(hint, "%d/%m/%Y %H:%M").replace(tzinfo=TORONTO)
+    return dt.isoformat()
+
+
 def test_parse_settled_single_won_fixture() -> None:
     tickets = parse_bet_history_tickets(_load("settled_single_won.html"))
     assert len(tickets) == 1
     t = tickets[0]
-    assert t.booking_code == "W0UWYW"
+    assert t.booking_code == ""
+    assert t.ticket_id == "710001"
     assert t.status == "won"
     assert t.stake_ngn == 1000.0
+    assert t.total_odds == 1.70
     assert t.legs
+    assert t.legs[0].game_id == "88001"
+    assert t.legs[0].pick_side == "home"
     assert t.legs[0].selection.startswith("Baron")
     assert t.legs[0].result == "won"
     assert t.legs[0].score == "3-2"
@@ -63,8 +74,10 @@ def test_parse_settled_single_won_fixture() -> None:
 
 def test_parse_settled_single_lost_fixture() -> None:
     tickets = parse_bet_history_tickets(_load("settled_single_lost.html"))
-    assert tickets[0].booking_code == "GLN105"
+    assert tickets[0].ticket_id == "710105"
+    assert tickets[0].booking_code == ""
     assert tickets[0].status == "lost"
+    assert tickets[0].legs[0].game_id == "77055"
     assert tickets[0].legs[0].result == "lost"
 
 
@@ -72,45 +85,249 @@ def test_parse_acca_one_leg_lost_fixture() -> None:
     tickets = parse_bet_history_tickets(_load("settled_acca_one_leg_lost.html"))
     assert len(tickets) == 1
     t = tickets[0]
-    assert t.booking_code == "TPX2YX"
+    assert t.booking_code == ""
+    assert t.ticket_id == "746218"
     assert t.status == "lost"
-    assert t.ticket_id == "SB-998877"
-    results = {leg.selection.split(",")[0]: leg.result for leg in t.legs}
-    assert results.get("Schaniel") == "won"
-    assert results.get("Strejc") == "lost"
+    assert t.stake_ngn == 6600.0
+    assert t.total_odds == 2.56
+    assert t.bet_type == "multiple"
+    by_gid = {leg.game_id: leg for leg in t.legs}
+    assert set(by_gid) == {"29239", "43033"}
+    assert by_gid["29239"].pick_side == "away"
+    assert by_gid["29239"].result == "won"
+    assert by_gid["29239"].score == "0-3"
+    assert by_gid["43033"].pick_side == "home"
+    assert by_gid["43033"].result == "lost"
+    assert t.fixture_pick_set() == frozenset(
+        {("29239", "away"), ("43033", "home")}
+    )
 
 
 def test_parse_void_fixture() -> None:
     tickets = parse_bet_history_tickets(_load("settled_void.html"))
-    assert tickets[0].booking_code == "VOID01"
+    assert tickets[0].ticket_id == "700200"
+    assert tickets[0].booking_code == ""
     assert tickets[0].status == "void"
 
 
-def test_match_by_booking_code_leaves_unfound_open(
+def test_parse_list_page_fixture() -> None:
+    rows = parse_bet_history_list_rows(_load("settled_list_page.html"))
+    assert len(rows) >= 4
+    lost = next(r for r in rows if r.status == "lost")
+    assert lost.bet_type == "multiple"
+    assert lost.stake_ngn == 6600.0
+    assert lost.placed_hint.startswith("15/12/2026 12:05")
+    assert len(lost.fixtures) == 2
+    running = next(r for r in rows if r.status == "open")
+    assert running.payout_ngn is None
+
+
+def test_list_prematch_by_names_stake_type_time(
+    tmp_settings: Settings,
+) -> None:
+    rows = parse_bet_history_list_rows(_load("settled_list_page.html"))
+    open_ticket = {
+        "ticket_id": "local-tpx",
+        "booking_code": "TPX2YX",
+        "stake_ngn": 6600.0,
+        "bet_type": BET_TYPE_ACCA,
+        "placed_at": _placed_iso("15/12/2026 12:05"),
+        "legs": [
+            {
+                "game_id": "29239",
+                "player_a": "Glanowski, Jakub",
+                "player_b": "Schaniel, Tomasz",
+                "selection": "Schaniel, Tomasz",
+                "side_index": 1,
+            },
+            {
+                "game_id": "43033",
+                "player_a": "Strejc, Martin",
+                "player_b": "Orzechowski, Piotr",
+                "selection": "Strejc, Martin",
+                "side_index": 0,
+            },
+        ],
+    }
+    hits = find_open_tickets_for_list_row(
+        next(r for r in rows if r.status == "lost"),
+        [open_ticket],
+        settings=tmp_settings,
+    )
+    assert len(hits) == 1
+    # Unrelated running row must not match.
+    running = next(r for r in rows if r.status == "open")
+    assert find_open_tickets_for_list_row(
+        running, [open_ticket], settings=tmp_settings
+    ) == []
+
+
+def test_pagination_stops_when_rows_older_than_open(
+    tmp_settings: Settings,
+) -> None:
+    old_rows = parse_bet_history_list_rows(_load("settled_list_page_old.html"))
+    oldest_open = datetime(2026, 12, 15, 12, 0, tzinfo=TORONTO)
+    assert should_fetch_next_list_page(
+        page_number=1,
+        rows=old_rows,
+        oldest_open=oldest_open,
+        settings=tmp_settings,
+    ) is False
+    recent_rows = parse_bet_history_list_rows(_load("settled_list_page.html"))
+    assert should_fetch_next_list_page(
+        page_number=1,
+        rows=recent_rows,
+        oldest_open=oldest_open,
+        settings=tmp_settings,
+    ) is True
+    assert should_fetch_next_list_page(
+        page_number=3,
+        rows=recent_rows,
+        oldest_open=oldest_open,
+        settings=tmp_settings,
+    ) is False
+
+
+def test_match_by_fixture_id_set(
+    tmp_settings: Settings, ledger: Ledger
+) -> None:
+    history = parse_bet_history_tickets(_load("settled_acca_one_leg_lost.html"))
+    ledger.record_open_ticket(
+        "t-tpx",
+        booking_code="TPX2YX",
+        total_odds=2.56,
+        stake_ngn=6600,
+        legs=[
+            {
+                "match_id": "id:29239|a",
+                "game_id": "29239",
+                "player_a": "Glanowski, Jakub",
+                "player_b": "Schaniel, Tomasz",
+                "selection": "Schaniel, Tomasz",
+                "side_index": 1,
+                "odds": 1.54,
+                "start_time": _past(1, tmp_settings),
+            },
+            {
+                "match_id": "id:43033|a",
+                "game_id": "43033",
+                "player_a": "Strejc, Martin",
+                "player_b": "Orzechowski, Piotr",
+                "selection": "Strejc, Martin",
+                "side_index": 0,
+                "odds": 1.66,
+                "start_time": _past(1, tmp_settings),
+            },
+        ],
+        mode="live",
+        bet_type=BET_TYPE_ACCA,
+    )
+    with ledger._conn() as conn:
+        conn.execute(
+            "UPDATE tickets SET placed_at = ? WHERE ticket_id = ?",
+            (_placed_iso("15/12/2026 12:05"), "t-tpx"),
+        )
+    open_ticket = ledger.list_tickets()[0]
+    matched = match_history_ticket(
+        open_ticket, history, settings=tmp_settings
+    )
+    assert matched is not None
+    assert matched.ticket_id == "746218"
+    result = ledger.settle_tickets_from_sportybet(
+        history, settings=tmp_settings
+    )
+    assert result["tickets"] == 1
+    ticket = ledger.list_tickets()[0]
+    assert ticket["status"] == "settled"
+    assert ticket["result"] == "loss"
+    assert ticket["sportybet_ticket_id"] == "746218"
+
+
+def test_ambiguous_fixture_match_skipped(
+    tmp_settings: Settings, ledger: Ledger
+) -> None:
+    """Two identical History details → no unique match; leave open."""
+    detail = parse_bet_history_tickets(_load("settled_acca_one_leg_lost.html"))[0]
+    twin = HistoryTicket(
+        ticket_id="746219",
+        status=detail.status,
+        stake_ngn=detail.stake_ngn,
+        total_odds=detail.total_odds,
+        placed_hint=detail.placed_hint,
+        bet_type=detail.bet_type,
+        legs=list(detail.legs),
+    )
+    history = [detail, twin]
+    ledger.record_open_ticket(
+        "t-ambig",
+        booking_code="TPX2YX",
+        total_odds=2.56,
+        stake_ngn=6600,
+        legs=[
+            {
+                "game_id": "29239",
+                "player_a": "Glanowski, Jakub",
+                "player_b": "Schaniel, Tomasz",
+                "selection": "Schaniel, Tomasz",
+                "side_index": 1,
+                "odds": 1.54,
+                "start_time": _past(1, tmp_settings),
+            },
+            {
+                "game_id": "43033",
+                "player_a": "Strejc, Martin",
+                "player_b": "Orzechowski, Piotr",
+                "selection": "Strejc, Martin",
+                "side_index": 0,
+                "odds": 1.66,
+                "start_time": _past(1, tmp_settings),
+            },
+        ],
+        mode="live",
+        bet_type=BET_TYPE_ACCA,
+    )
+    with ledger._conn() as conn:
+        conn.execute(
+            "UPDATE tickets SET placed_at = ? WHERE ticket_id = ?",
+            (_placed_iso("15/12/2026 12:05"), "t-ambig"),
+        )
+    open_ticket = ledger.list_tickets()[0]
+    assert match_history_ticket(open_ticket, history, settings=tmp_settings) is None
+    result = ledger.settle_tickets_from_sportybet(
+        history, settings=tmp_settings
+    )
+    assert result["tickets"] == 0
+    assert ledger.list_tickets()[0]["status"] == "open"
+    assert not ledger.list_tickets()[0].get("sportybet_ticket_id")
+
+
+def test_sportybet_ticket_id_persisted_on_settle(
     tmp_settings: Settings, ledger: Ledger
 ) -> None:
     history = parse_bet_history_tickets(_load("settled_mixed_booking_codes.html"))
     ledger.record_open_ticket(
         "t-t8050n",
         booking_code="T8050N",
-        total_odds=2.6,
+        total_odds=2.62,
         stake_ngn=1200,
         legs=[
             {
-                "match_id": "id:1|a",
-                "game_id": "1",
-                "player_a": "A",
-                "player_b": "B",
+                "match_id": "id:10001|a",
+                "game_id": "10001",
+                "player_a": "Schaniel, Tomasz",
+                "player_b": "Glanowski, Jakub",
                 "selection": "Schaniel, Tomasz",
+                "side_index": 0,
                 "odds": 1.54,
                 "start_time": _past(1, tmp_settings),
             },
             {
-                "match_id": "id:2|a",
-                "game_id": "2",
-                "player_a": "C",
-                "player_b": "D",
+                "match_id": "id:10002|a",
+                "game_id": "10002",
+                "player_a": "Baron, Kamil",
+                "player_b": "Pelka, Mateusz",
                 "selection": "Baron, Kamil",
+                "side_index": 0,
                 "odds": 1.70,
                 "start_time": _past(1, tmp_settings),
             },
@@ -118,6 +335,12 @@ def test_match_by_booking_code_leaves_unfound_open(
         mode="live",
         bet_type=BET_TYPE_ACCA,
     )
+    with ledger._conn() as conn:
+        conn.execute(
+            "UPDATE tickets SET placed_at = ? WHERE ticket_id = ?",
+            (_placed_iso("15/12/2026 12:00"), "t-t8050n"),
+        )
+    # Unmatched open ticket stays open.
     ledger.record_open_ticket(
         "t-still-open",
         booking_code="MISSING",
@@ -126,9 +349,11 @@ def test_match_by_booking_code_leaves_unfound_open(
         legs=[
             {
                 "match_id": "id:9|a",
+                "game_id": "9",
                 "player_a": "X",
                 "player_b": "Y",
                 "selection": "X",
+                "side_index": 0,
                 "odds": 1.7,
                 "start_time": _future(2, tmp_settings),
             }
@@ -136,25 +361,49 @@ def test_match_by_booking_code_leaves_unfound_open(
         mode="live",
         bet_type=BET_TYPE_SINGLE,
     )
-    result = ledger.settle_tickets_from_sportybet(history, settings=tmp_settings)
+    result = ledger.settle_tickets_from_sportybet(
+        history, settings=tmp_settings
+    )
     assert result["tickets"] == 1
     by_id = {t["ticket_id"]: t for t in ledger.list_tickets()}
     assert by_id["t-t8050n"]["status"] == "settled"
     assert by_id["t-t8050n"]["result"] == "win"
+    assert by_id["t-t8050n"]["sportybet_ticket_id"] == "746100"
     assert by_id["t-still-open"]["status"] == "open"
 
 
-def test_sportybet_acca_one_lost_settles_loss(
+def test_record_open_ticket_accepts_sportybet_ticket_id(
+    tmp_settings: Settings, ledger: Ledger
+) -> None:
+    ledger.record_open_ticket(
+        "t-placed",
+        booking_code="TPX2YX",
+        total_odds=2.56,
+        stake_ngn=6600,
+        legs=[{"game_id": "29239", "selection": "A", "odds": 1.5}],
+        mode="live",
+        bet_type=BET_TYPE_SINGLE,
+        sportybet_ticket_id="746218",
+    )
+    ticket = ledger.list_tickets()[0]
+    assert ticket["sportybet_ticket_id"] == "746218"
+    assert ledger.set_sportybet_ticket_id("t-placed", "999999")
+    assert ledger.list_tickets()[0]["sportybet_ticket_id"] == "999999"
+
+
+def test_known_sportybet_ticket_id_matches_directly(
     tmp_settings: Settings, ledger: Ledger
 ) -> None:
     history = parse_bet_history_tickets(_load("settled_acca_one_leg_lost.html"))
     ledger.record_open_ticket(
-        "t-tpx",
+        "t-known",
         booking_code="TPX2YX",
-        total_odds=2.55,
-        stake_ngn=800,
+        total_odds=2.56,
+        stake_ngn=6600,
         legs=[
             {
+                "game_id": "29239",
+                "side_index": 1,
                 "selection": "Schaniel, Tomasz",
                 "player_a": "G",
                 "player_b": "S",
@@ -162,6 +411,8 @@ def test_sportybet_acca_one_lost_settles_loss(
                 "start_time": _past(1, tmp_settings),
             },
             {
+                "game_id": "43033",
+                "side_index": 0,
                 "selection": "Strejc, Martin",
                 "player_a": "S",
                 "player_b": "O",
@@ -171,12 +422,55 @@ def test_sportybet_acca_one_lost_settles_loss(
         ],
         mode="live",
         bet_type=BET_TYPE_ACCA,
+        sportybet_ticket_id="746218",
     )
-    result = ledger.settle_tickets_from_sportybet(history, settings=tmp_settings)
+    result = ledger.settle_tickets_from_sportybet(
+        history, settings=tmp_settings
+    )
+    assert result["tickets"] == 1
+    assert ledger.list_tickets()[0]["result"] == "loss"
+
+
+def test_sportybet_acca_one_lost_settles_loss(
+    tmp_settings: Settings, ledger: Ledger
+) -> None:
+    history = parse_bet_history_tickets(_load("settled_acca_one_leg_lost.html"))
+    ledger.record_open_ticket(
+        "t-tpx",
+        booking_code="TPX2YX",
+        total_odds=2.56,
+        stake_ngn=6600,
+        legs=[
+            {
+                "game_id": "29239",
+                "selection": "Schaniel, Tomasz",
+                "player_a": "Glanowski, Jakub",
+                "player_b": "Schaniel, Tomasz",
+                "side_index": 1,
+                "odds": 1.54,
+                "start_time": _past(1, tmp_settings),
+            },
+            {
+                "game_id": "43033",
+                "selection": "Strejc, Martin",
+                "player_a": "Strejc, Martin",
+                "player_b": "Orzechowski, Piotr",
+                "side_index": 0,
+                "odds": 1.66,
+                "start_time": _past(1, tmp_settings),
+            },
+        ],
+        mode="live",
+        bet_type=BET_TYPE_ACCA,
+    )
+    result = ledger.settle_tickets_from_sportybet(
+        history, settings=tmp_settings
+    )
     assert result["tickets"] == 1
     ticket = ledger.list_tickets()[0]
     assert ticket["status"] == "settled"
     assert ticket["result"] == "loss"
+    assert ticket["sportybet_ticket_id"] == "746218"
 
 
 def test_open_ticket_player_fetched_without_upcoming(
@@ -238,7 +532,6 @@ def test_open_ticket_player_fetched_without_upcoming(
     monkeypatch.setattr(h2h, "_resolve_pongdata_slug", _fake_resolve)
     monkeypatch.setattr(h2h, "_fetch_pongdata_player_matches", _fake_fetch)
 
-    # No upcoming candidates — only open-ticket players.
     n = h2h.apply_pongdata_session_sweeps(ledger, candidates=[])
     assert n >= 1
     assert any("Orphan" in f for f in fetched)
@@ -268,7 +561,7 @@ def test_acca_one_lost_leg_settles_loss_pongdata_fallback(
                 "player_b": "Dan",
                 "selection": "Cara",
                 "odds": 1.80,
-                "start_time": _future(2, tmp_settings),  # still pending
+                "start_time": _future(2, tmp_settings),
             },
         ],
         mode="live",
@@ -292,7 +585,6 @@ def test_acca_one_lost_leg_settles_loss_pongdata_fallback(
 
 def test_stale_rematch_not_chosen(tmp_settings: Settings, ledger: Ledger) -> None:
     future = _future(2, tmp_settings)
-    # Morning rematch first_seen early; evening leg still open.
     with ledger._conn() as conn:
         conn.execute(
             """
@@ -354,7 +646,6 @@ def test_rescrape_does_not_change_first_seen_at(
             ("pongdata:stable-1",),
         ).fetchone()
         first = row["first_seen_at"]
-    # Re-scrape overwrites settled_at / scores but not first_seen_at.
     import time
 
     time.sleep(0.01)
@@ -375,7 +666,6 @@ def test_rescrape_does_not_change_first_seen_at(
         ).fetchone()
         assert row["first_seen_at"] == first
         assert row["score_b"] == 1
-        assert row["settled_at"] != first or True  # settled_at may refresh
 
 
 def test_missing_result_retries(tmp_settings: Settings, ledger: Ledger) -> None:
@@ -420,7 +710,6 @@ def test_migration_resets_only_pre_kickoff_outcomes(
     session = "2026-12-15"
     future_kick = "23:50"
     past_kick = "08:00"
-    # Use ledger helper so column set matches schema.
     with ledger._conn() as conn:
         conn.execute(
             """
@@ -490,11 +779,7 @@ def test_pick_first_by_order_not_closeness_to_floor() -> None:
         "match_order": 1,
         "settled_at": "2026-12-15T18:01:00+00:00",
     }
-    # Closeness-to-floor would prefer `later` if settled_at were used with
-    # an 18:00 floor; first-by-order must keep the earlier match_order=0.
-    picked = _pick_scoreline_for_leg(
-        [later, early], not_before=floor
-    )
+    picked = _pick_scoreline_for_leg([later, early], not_before=floor)
     assert picked is not None
     assert int(picked["match_order"]) == 0
     assert picked["winner"] == "A"
@@ -506,6 +791,7 @@ class _SettleDriver:
         self.headed = headed
         self.history_html = history_html
         self.balance = 10_000.0
+        self.open_tickets_seen: Optional[list] = None
 
     def __enter__(self):
         return self
@@ -533,7 +819,15 @@ class _SettleDriver:
     def read_open_bet_legs(self, *, candidates=None, navigate: bool = True):
         return []
 
-    def read_bet_history_tickets(self, *, views=("Settled",), navigate=True, return_to_tournament=True):
+    def read_bet_history_tickets(
+        self,
+        *,
+        views=("Settled",),
+        navigate=True,
+        return_to_tournament=True,
+        open_tickets=None,
+    ):
+        self.open_tickets_seen = list(open_tickets or [])
         return parse_bet_history_tickets(self.history_html)
 
     def fetch_url_text(self, url: str, *, timeout_ms: float = 12_000):
@@ -555,20 +849,24 @@ def test_pipeline_settles_from_sportybet_history(
     service.ledger.record_open_ticket(
         "pipe-t8050n",
         booking_code="T8050N",
-        total_odds=2.6,
+        total_odds=2.62,
         stake_ngn=1200,
         legs=[
             {
+                "game_id": "10001",
                 "selection": "Schaniel, Tomasz",
-                "player_a": "G",
-                "player_b": "S",
+                "player_a": "Schaniel, Tomasz",
+                "player_b": "Glanowski, Jakub",
+                "side_index": 0,
                 "odds": 1.54,
                 "start_time": _past(1, tmp_settings),
             },
             {
+                "game_id": "10002",
                 "selection": "Baron, Kamil",
-                "player_a": "B",
-                "player_b": "P",
+                "player_a": "Baron, Kamil",
+                "player_b": "Pelka, Mateusz",
+                "side_index": 0,
                 "odds": 1.70,
                 "start_time": _past(1, tmp_settings),
             },
@@ -576,7 +874,6 @@ def test_pipeline_settles_from_sportybet_history(
         mode="live",
         bet_type=BET_TYPE_ACCA,
     )
-    # Stub H2H so PongData fallback is a no-op network-wise.
     monkeypatch.setattr(
         "tt_elite_bot.web.service.H2HClient.apply_pongdata_session_sweeps",
         lambda self, ledger, candidates, extra_players=None: 0,
@@ -588,3 +885,4 @@ def test_pipeline_settles_from_sportybet_history(
     }["pipe-t8050n"]
     assert ticket["status"] == "settled"
     assert ticket["result"] == "win"
+    assert ticket["sportybet_ticket_id"] == "746100"

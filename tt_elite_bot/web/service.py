@@ -926,6 +926,7 @@ class DashboardService:
                     "player_a": leg.match.player_a,
                     "player_b": leg.match.player_b,
                     "selection": leg.selection,
+                    "side_index": int(getattr(leg.match, "side_index", 0) or 0),
                     "odds": scan_odds,
                     "scan_odds": scan_odds,
                     "booking_odds": booking_odds,
@@ -1437,6 +1438,9 @@ class DashboardService:
             except (TypeError, ValueError):
                 booking_odds = float(ticket.total_odds)
             legs_payload = self._legs_payload_with_booking(ticket, slip_legs)
+            sb_tid = str(
+                getattr(place, "sportybet_ticket_id", None) or ""
+            ).strip() or None
             self.ledger.record_open_ticket(
                 ticket_id,
                 booking_code=code,
@@ -1447,6 +1451,7 @@ class DashboardService:
                 booking_odds=booking_odds,
                 mode="live",
                 bet_type=bet_type,
+                sportybet_ticket_id=sb_tid,
             )
             self.ledger.increment_daily_bet(plan.stake_ngn)
             self.ledger.reset_infra_failure_streak()
@@ -3246,11 +3251,27 @@ class DashboardService:
                     owned_driver = True
                 reader = getattr(active, "read_bet_history_tickets", None)
                 if callable(reader):
-                    hist = reader(
-                        views=("Settled", "Unsettled"),
-                        navigate=True,
-                        return_to_tournament=True,
-                    )
+                    open_locals = [
+                        t
+                        for t in self.ledger.list_tickets(limit=200)
+                        if str(t.get("status") or "").lower() == "open"
+                    ]
+                    # Open-local-first: only open Ticket Details for list rows
+                    # that soft-match an open local ticket (never Delete/Cashout).
+                    try:
+                        hist = reader(
+                            views=("Settled",),
+                            navigate=True,
+                            return_to_tournament=True,
+                            open_tickets=open_locals,
+                        )
+                    except TypeError:
+                        # Older driver stubs in tests may lack open_tickets=.
+                        hist = reader(
+                            views=("Settled",),
+                            navigate=True,
+                            return_to_tournament=True,
+                        )
                 if hist:
                     sporty = self.ledger.settle_tickets_from_sportybet(
                         hist, settings=settings

@@ -579,6 +579,8 @@ class Ledger:
             self._ensure_column(conn, "scan_legs", "tournament_name", "TEXT")
             self._ensure_column(conn, "tickets", "tournament_id", "TEXT")
             self._ensure_column(conn, "tickets", "tournament_name", "TEXT")
+            # SportyBet numeric Ticket Details ID (not the booking/share code).
+            self._ensure_column(conn, "tickets", "sportybet_ticket_id", "TEXT")
             # Stable scoreline identity: first_seen_at never overwritten on re-scrape.
             self._ensure_column(conn, "leg_scorelines", "first_seen_at", "TEXT")
             self._ensure_column(conn, "leg_scorelines", "match_order", "INTEGER")
@@ -695,6 +697,7 @@ class Ledger:
         bet_type: Optional[str] = None,
         tournament_id: Optional[str] = None,
         tournament_name: Optional[str] = None,
+        sportybet_ticket_id: Optional[str] = None,
     ) -> None:
         """
         Persist a booked / paper / live ticket.
@@ -702,6 +705,7 @@ class Ledger:
         ``scan_odds`` = strategy total at scan time; ``booking_odds`` = SportyBet
         slip total at Book a Bet. Drift = booking - scan when both present.
         ``bet_type`` is ``single`` or ``acca`` (defaults from leg count).
+        ``sportybet_ticket_id`` is the numeric Ticket Details ID when known.
         """
         from tt_elite_bot.tournaments import (
             TOURNAMENT_TT_ELITE,
@@ -723,6 +727,7 @@ class Ledger:
             )
         if not tname:
             tname = tournament_name_for(tid or TOURNAMENT_TT_ELITE)
+        sb_tid = str(sportybet_ticket_id or "").strip() or None
         with self._conn() as conn:
             conn.execute(
                 """
@@ -730,8 +735,8 @@ class Ledger:
                     ticket_id, booking_code, total_odds, stake_ngn, result,
                     status, placed_at, settled_at, legs_json, session_date,
                     scan_odds, booking_odds, odds_drift, mode, outcome, bet_type,
-                    tournament_id, tournament_name
-                ) VALUES (?, ?, ?, ?, NULL, 'open', ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+                    tournament_id, tournament_name, sportybet_ticket_id
+                ) VALUES (?, ?, ?, ?, NULL, 'open', ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
                 """,
                 (
                     ticket_id,
@@ -748,8 +753,28 @@ class Ledger:
                     kind,
                     tid or TOURNAMENT_TT_ELITE,
                     tname,
+                    sb_tid,
                 ),
             )
+
+    def set_sportybet_ticket_id(
+        self, ticket_id: str, sportybet_ticket_id: str
+    ) -> bool:
+        """Persist SportyBet numeric Ticket Details ID on a local ticket."""
+        tid = (ticket_id or "").strip()
+        sb = str(sportybet_ticket_id or "").strip()
+        if not tid or not sb:
+            return False
+        with self._conn() as conn:
+            cur = conn.execute(
+                """
+                UPDATE tickets
+                SET sportybet_ticket_id = ?
+                WHERE ticket_id = ?
+                """,
+                (sb, tid),
+            )
+            return int(cur.rowcount or 0) > 0
 
     def get_ticket_mode(self, ticket_id: str) -> Optional[str]:
         """Return the ticket ``mode`` (live / dry_run / paper / test_single)."""
@@ -2142,7 +2167,8 @@ class Ledger:
                 SELECT ticket_id, booking_code, total_odds, stake_ngn, result,
                        status, placed_at, settled_at, legs_json, session_date,
                        scan_odds, booking_odds, odds_drift, mode, outcome,
-                       bet_type, tournament_id, tournament_name
+                       bet_type, tournament_id, tournament_name,
+                       sportybet_ticket_id
                 FROM tickets
                 ORDER BY placed_at DESC
                 LIMIT ?
@@ -2177,6 +2203,9 @@ class Ledger:
                     )
                 if not tname:
                     tname = tournament_name_for(tid or TOURNAMENT_TT_ELITE)
+                sb_tid = None
+                if "sportybet_ticket_id" in keys:
+                    sb_tid = r["sportybet_ticket_id"]
                 out.append(
                     {
                         "ticket_id": r["ticket_id"],
@@ -2203,6 +2232,7 @@ class Ledger:
                         "outcome": r["outcome"] if "outcome" in keys else None,
                         "tournament_id": tid or TOURNAMENT_TT_ELITE,
                         "tournament_name": tname,
+                        "sportybet_ticket_id": sb_tid,
                     }
                 )
             return out
@@ -2528,9 +2558,10 @@ class Ledger:
         """
         Settle open tickets from SportyBet Bet History (authoritative).
 
-        Matches by booking code / ticket id (stake + placed time fallback).
-        Applies per-leg Won/Lost/Void onto matching unsettled scan_legs when
-        shown on the card. Does not touch tickets History did not match.
+        Matches by exact (game_id, pick_side) set, confirmed with stake/odds
+        and placement-time tie-break. Persists ``sportybet_ticket_id`` when
+        matched. Applies per-leg Won/Lost/Void onto unsettled scan_legs when
+        shown on the detail page. Ambiguous / unmatched tickets stay open.
         """
         from tt_elite_bot.bet_history import HistoryTicket, match_history_ticket
 
@@ -2538,11 +2569,12 @@ class Ledger:
         history = [h for h in history_tickets if isinstance(h, HistoryTicket)]
         settled_hist = [h for h in history if h.is_settled]
         if not settled_hist:
-            return {"scan_legs": 0, "tickets": 0, "unmatched": 0}
+            return {"scan_legs": 0, "tickets": 0, "unmatched": 0, "ambiguous": 0}
 
         updated_tickets = 0
         updated_legs = 0
         unmatched = 0
+        ambiguous = 0
         open_tickets = [
             t
             for t in self.list_tickets(limit=200)
@@ -2553,9 +2585,20 @@ class Ledger:
             )
         ]
         for ticket in open_tickets:
-            matched = match_history_ticket(ticket, settled_hist)
+            matched = match_history_ticket(
+                ticket, settled_hist, settings=settings
+            )
             if matched is None:
                 unmatched += 1
+                self.log_activity(
+                    (
+                        "SportyBet History: no unique match for "
+                        f"{ticket.get('booking_code') or ticket.get('ticket_id')} "
+                        "— left open for PongData/retry"
+                    ),
+                    level="info",
+                    category="settle",
+                )
                 continue
             status = matched.status
             if status == "won":
@@ -2574,39 +2617,78 @@ class Ledger:
             )
             if status == "cashout":
                 outcome_label = "CASHOUT"
+            sb_tid = (matched.ticket_id or "").strip() or None
             with self._conn() as conn:
-                conn.execute(
-                    """
-                    UPDATE tickets
-                    SET result = ?, status = 'settled', settled_at = ?,
-                        outcome = ?
-                    WHERE ticket_id = ? AND status = 'open'
-                    """,
-                    (result, _utc_now(), outcome_label, ticket["ticket_id"]),
-                )
+                if sb_tid:
+                    conn.execute(
+                        """
+                        UPDATE tickets
+                        SET result = ?, status = 'settled', settled_at = ?,
+                            outcome = ?, sportybet_ticket_id = COALESCE(
+                                sportybet_ticket_id, ?
+                            )
+                        WHERE ticket_id = ? AND status = 'open'
+                        """,
+                        (
+                            result,
+                            _utc_now(),
+                            outcome_label,
+                            sb_tid,
+                            ticket["ticket_id"],
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE tickets
+                        SET result = ?, status = 'settled', settled_at = ?,
+                            outcome = ?
+                        WHERE ticket_id = ? AND status = 'open'
+                        """,
+                        (
+                            result,
+                            _utc_now(),
+                            outcome_label,
+                            ticket["ticket_id"],
+                        ),
+                    )
             updated_tickets += 1
             # Propagate per-leg results onto unsettled scan_legs when present.
             for hleg in matched.legs:
                 sel = (hleg.selection or "").strip()
                 leg_result = (hleg.result or "").strip().lower()
-                if not sel or leg_result not in {"won", "lost", "void"}:
+                if leg_result not in {"won", "lost", "void"}:
                     continue
                 outcome = {"won": "WON", "lost": "LOST", "void": "VOID"}[
                     leg_result
                 ]
+                gid = (hleg.game_id or "").strip()
                 with self._conn() as conn:
                     rows = conn.execute(
                         """
-                        SELECT id, selection FROM scan_legs
+                        SELECT id, selection, match_id, game_id FROM scan_legs
                         WHERE session_date = ?
                           AND (outcome IS NULL OR outcome = '')
                         """,
                         (session_date,),
                     ).fetchall()
                     for row in rows:
-                        if not _player_keys_equal(
+                        row_gid = ""
+                        if "game_id" in row.keys() and row["game_id"]:
+                            row_gid = str(row["game_id"]).strip()
+                        if not row_gid:
+                            mid = str(row["match_id"] or "")
+                            m = re.match(r"^(?:id:)?(\d+)", mid, flags=re.I)
+                            if m:
+                                row_gid = m.group(1)
+                        matched_leg = False
+                        if gid and row_gid and gid == row_gid:
+                            matched_leg = True
+                        elif sel and _player_keys_equal(
                             str(row["selection"] or ""), sel
                         ):
+                            matched_leg = True
+                        if not matched_leg:
                             continue
                         conn.execute(
                             """
@@ -2627,6 +2709,7 @@ class Ledger:
             "scan_legs": updated_legs,
             "tickets": updated_tickets,
             "unmatched": unmatched,
+            "ambiguous": ambiguous,
         }
 
     def reset_pre_kickoff_scan_leg_outcomes(
