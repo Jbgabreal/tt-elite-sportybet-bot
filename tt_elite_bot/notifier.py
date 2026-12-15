@@ -648,15 +648,29 @@ class TelegramNotifier:
     def configured(self) -> bool:
         return bool(self.settings.telegram_bot_token and self.settings.telegram_chat_id)
 
-    def send(self, text: str, *, silent: bool = False) -> bool:
-        if not self.configured:
-            logger.warning("Telegram not configured; message skipped")
-            return False
-        url = (
-            f"https://api.telegram.org/bot{self.settings.telegram_bot_token}/sendMessage"
+    def forward_chat_ids(self) -> list[str]:
+        from tt_elite_bot.config import parse_telegram_forward_chat_ids
+
+        return parse_telegram_forward_chat_ids(
+            getattr(self.settings, "telegram_forward_chat_ids", None)
         )
+
+    def send_to_chat(
+        self, chat_id: str, text: str, *, silent: bool = False
+    ) -> bool:
+        """
+        Send ``text`` to one Telegram chat.
+
+        Never logs the bot token. Failures return False.
+        """
+        token = (self.settings.telegram_bot_token or "").strip()
+        target = str(chat_id or "").strip()
+        if not token or not target:
+            logger.warning("Telegram send_to_chat skipped (missing token or chat_id)")
+            return False
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
         payload = {
-            "chat_id": self.settings.telegram_chat_id,
+            "chat_id": target,
             "text": text,
             "disable_notification": silent,
             "parse_mode": "HTML",
@@ -666,8 +680,39 @@ class TelegramNotifier:
             resp.raise_for_status()
             return True
         except httpx.HTTPError as exc:
-            logger.error("Telegram send failed: %s", exc)
+            logger.error(
+                "Telegram send failed chat_id=%s: %s", target, exc
+            )
             return False
+
+    def send(self, text: str, *, silent: bool = False) -> bool:
+        if not self.configured:
+            logger.warning("Telegram not configured; message skipped")
+            return False
+        return self.send_to_chat(
+            str(self.settings.telegram_chat_id), text, silent=silent
+        )
+
+    def _forward_placement_message(self, text: str) -> None:
+        """
+        Best-effort copy of a successful live placement alert to forward chats.
+
+        Failures are logged per chat and never raised.
+        """
+        for chat_id in self.forward_chat_ids():
+            try:
+                ok = self.send_to_chat(chat_id, text)
+                if not ok:
+                    logger.error(
+                        "Telegram forward placement failed chat_id=%s", chat_id
+                    )
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.error(
+                    "Telegram forward placement error chat_id=%s: %s",
+                    chat_id,
+                    exc,
+                    exc_info=True,
+                )
 
     def alert_session_wall(self, kind: str, detail: str = "") -> bool:
         msg = (
@@ -762,7 +807,16 @@ class TelegramNotifier:
                 f"• {leg.selection} @ {leg.odds:.2f} "
                 f"({leg.match.player_a} vs {leg.match.player_b}){t_suffix}"
             )
-        return self.send("\n".join(lines))
+            lines.append(
+                f"  {format_kickoff_line(leg.match.start_time, settings=self.settings)}"
+            )
+        text = "\n".join(lines)
+        ok = self.send(text)
+        # Forward chats: successful live placements only (never dry-run / PASS /
+        # clean-leg / settlements). Failures must not affect the main alert.
+        if ok and not dry_run:
+            self._forward_placement_message(text)
+        return ok
 
     def maybe_alert_pass(self, result: StrategyResult) -> bool:
         if self.settings.silent_on_pass:

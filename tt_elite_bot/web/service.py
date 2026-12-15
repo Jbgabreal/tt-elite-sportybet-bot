@@ -158,6 +158,11 @@ class DashboardService:
         self._telegram_clean_leg_alerts = bool(
             self.base_settings.telegram_clean_leg_alerts
         )
+        # When True, dashboard DB value overrides env for forward chat ids.
+        self._telegram_forward_override_set = False
+        self._telegram_forward_chat_ids: list[str] = list(
+            getattr(self.base_settings, "telegram_forward_chat_ids", None) or []
+        )
         self._telegram_commands: Optional[TelegramCommandPoller] = None
 
         self._load_persisted_settings()
@@ -265,7 +270,15 @@ class DashboardService:
                 ),
                 "interval_minutes": self._auto_scan_interval,
                 "telegram_clean_leg_alerts": self._telegram_clean_leg_alerts,
+                "telegram_forward_chat_ids": self._resolved_forward_chat_ids(),
             }
+        )
+
+    def _resolved_forward_chat_ids(self) -> list[str]:
+        if self._telegram_forward_override_set:
+            return list(self._telegram_forward_chat_ids)
+        return list(
+            getattr(self.base_settings, "telegram_forward_chat_ids", None) or []
         )
 
     def effective_settings(self) -> Settings:
@@ -278,6 +291,7 @@ class DashboardService:
                     "mode": ExecutionMode.LIVE if mode == "live" else ExecutionMode.DRY_RUN,
                     "interval_minutes": self._auto_scan_interval,
                     "telegram_clean_leg_alerts": self._telegram_clean_leg_alerts,
+                    "telegram_forward_chat_ids": self._resolved_forward_chat_ids(),
                 }
             )
 
@@ -403,6 +417,19 @@ class DashboardService:
             self._telegram_clean_leg_alerts = bool(
                 self.base_settings.telegram_clean_leg_alerts
             )
+        if "telegram_forward_chat_ids" in raw:
+            from tt_elite_bot.config import parse_telegram_forward_chat_ids
+
+            self._telegram_forward_override_set = True
+            self._telegram_forward_chat_ids = parse_telegram_forward_chat_ids(
+                raw.get("telegram_forward_chat_ids", "")
+            )
+        else:
+            self._telegram_forward_override_set = False
+            self._telegram_forward_chat_ids = list(
+                getattr(self.base_settings, "telegram_forward_chat_ids", None)
+                or []
+            )
         if "strategy_json" in raw:
             try:
                 data = json.loads(raw["strategy_json"])
@@ -431,6 +458,9 @@ class DashboardService:
                 execution_mode=mode if mode in {"dry_run", "live"} else "dry_run",
                 live_confirmed=self._confirm_live and mode == "live",
                 telegram_clean_leg_alerts=self._telegram_clean_leg_alerts,
+                telegram_forward_chat_ids=",".join(
+                    self._resolved_forward_chat_ids()
+                ),
                 strategy=self._strategy_from_settings(self.base_settings),
             )
 
@@ -511,6 +541,22 @@ class DashboardService:
                 self.ledger.log_activity(
                     "Telegram clean-leg alerts "
                     + ("ON" if self._telegram_clean_leg_alerts else "OFF"),
+                    category="settings",
+                )
+
+            if patch.telegram_forward_chat_ids is not None:
+                from tt_elite_bot.config import parse_telegram_forward_chat_ids
+
+                ids = parse_telegram_forward_chat_ids(patch.telegram_forward_chat_ids)
+                self._telegram_forward_override_set = True
+                self._telegram_forward_chat_ids = ids
+                csv = ",".join(ids)
+                self.ledger.set_dashboard_setting(
+                    "telegram_forward_chat_ids", csv
+                )
+                self.ledger.log_activity(
+                    "Telegram forward chat ids updated "
+                    + (f"({len(ids)} chat(s))" if ids else "(cleared)"),
                     category="settings",
                 )
 

@@ -294,10 +294,25 @@ class TelegramCommandPoller:
             logger.error("Telegram command reply failed: %s", exc)
             return False
 
+    def _forward_chat_ids(self) -> set[str]:
+        from tt_elite_bot.config import parse_telegram_forward_chat_ids
+
+        return set(
+            parse_telegram_forward_chat_ids(
+                getattr(self._settings(), "telegram_forward_chat_ids", None)
+            )
+        )
+
     def _handle_message(self, message: dict[str, Any]) -> None:
         chat = message.get("chat") or {}
         chat_id = str(chat.get("id", "")).strip()
         expected = self._expected_chat_id()
+        # Forward chats never authorize commands (defense in depth vs main-only).
+        if chat_id and chat_id in self._forward_chat_ids():
+            logger.warning(
+                "Telegram command ignored from forward chat_id=%s", chat_id
+            )
+            return
         if not expected or chat_id != expected:
             logger.warning(
                 "Telegram command ignored from chat_id=%s (expected %s)",

@@ -95,6 +95,8 @@ class DashboardSettingsOut(BaseModel):
     execution_mode: str = "dry_run"  # dry_run | live
     live_confirmed: bool = False
     telegram_clean_leg_alerts: bool = True
+    # Comma-separated extra chats for live placement forwards (group ids negative).
+    telegram_forward_chat_ids: str = ""
     strategy: StrategySettingsOut = Field(default_factory=StrategySettingsOut)
 
 
@@ -106,6 +108,7 @@ class DashboardSettingsUpdate(BaseModel):
     live_confirm_phrase: Optional[str] = None
     live_confirm_checkbox: Optional[bool] = None
     telegram_clean_leg_alerts: Optional[bool] = None
+    telegram_forward_chat_ids: Optional[str] = None
     strategy: Optional[StrategySettingsOut] = None
     # Manual override for consecutive-loss streak (Settings sync).
     loss_streak_override: Optional[int] = Field(default=None, ge=0, le=50)

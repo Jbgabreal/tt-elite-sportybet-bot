@@ -30,6 +30,8 @@
     "live-phrase",
     "live-checkbox",
     "telegram-clean-legs",
+    "telegram-forward-chats",
+    "tournament-ids",
   ];
 
   function toast(msg) {
@@ -303,6 +305,9 @@
     $("chase-streaks").checked = !!settings.strategy.chase_same_day_streaks;
     if ($("telegram-clean-legs")) {
       $("telegram-clean-legs").checked = settings.telegram_clean_leg_alerts !== false;
+    }
+    if ($("telegram-forward-chats")) {
+      $("telegram-forward-chats").value = settings.telegram_forward_chat_ids || "";
     }
   }
 
@@ -715,6 +720,9 @@
       telegram_clean_leg_alerts: $("telegram-clean-legs")
         ? $("telegram-clean-legs").checked
         : true,
+      telegram_forward_chat_ids: $("telegram-forward-chats")
+        ? $("telegram-forward-chats").value.trim()
+        : "",
       sync_loss_streak: !!$("sync-loss-streak").checked,
       strategy: {
         stake_pct: Number($("stake-pct").value || 0.025),
