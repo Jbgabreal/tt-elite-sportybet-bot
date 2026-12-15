@@ -942,6 +942,37 @@ class Ledger:
                 ),
             )
 
+    def clear_leg_blocks(
+        self,
+        *,
+        source: Optional[str] = None,
+        bet_type: Optional[str] = None,
+        session_date: Optional[str] = None,
+    ) -> int:
+        """
+        Delete blocklist rows for a session (optionally filtered).
+
+        Used by open-bet sync to drop stale soft-matched ``open_bet`` rows
+        before rewriting from the current Bet History cards.
+        """
+        session_date = session_date or _today()
+        clauses = ["session_date = ?"]
+        params: list[Any] = [session_date]
+        if source:
+            clauses.append("source = ?")
+            params.append(str(source).strip())
+        kind = (bet_type or "").strip().lower() or None
+        if kind:
+            clauses.append("(bet_type = ? OR match_key LIKE ?)")
+            params.extend([kind, f"{kind}:%"])
+        where = " AND ".join(clauses)
+        with self._conn() as conn:
+            cur = conn.execute(
+                f"DELETE FROM leg_blocklist WHERE {where}",
+                tuple(params),
+            )
+            return int(cur.rowcount or 0)
+
     def get_leg_blocks(
         self,
         *,

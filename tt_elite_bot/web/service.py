@@ -32,6 +32,8 @@ from tt_elite_bot.placement import (
     REASON_PLACE_FAILED,
     REASON_PREFLIGHT,
     REASON_TOO_CLOSE,
+    REASON_TRANSIENT,
+    TRANSIENT_SOFT_FAIL_LIMIT,
     classify_place_failure,
     combo_signature,
     excluded_leg_summary,
@@ -39,6 +41,7 @@ from tt_elite_bot.placement import (
     infra_fingerprint,
     is_infrastructure_failure,
     is_row_not_found_failure,
+    is_transient_place_failure,
     rebuild_tickets,
     ticket_leg_labels,
 )
@@ -1526,8 +1529,6 @@ class DashboardService:
         keyed so an open/placed single does not block that leg in an acca.
         Rebuilds remaining accas after dropping conflicting acca legs.
         """
-        from tt_elite_bot.strategy import BET_TYPE_ACCA, BET_TYPE_SINGLE
-
         placed_out: list[AccaOut] = []
         pending: dict[str, AccaTicket] = {}
         stakes: dict[str, float] = {}
@@ -1615,13 +1616,26 @@ class DashboardService:
                 self.ledger.remember_failed_combo(sig, reason=reason_code)
                 next_action = "block conflicting legs and continue"
             elif is_infrastructure_failure(reason_code):
+                # Infra (stuck slip / missing button / leg count): pause streak
+                # only — do NOT day-lock the combo so Balcar/Strejc-style
+                # browser-close failures can retry next scan.
                 fp = infra_fingerprint(reason_code, detail)
                 count, newly_paused = self.ledger.note_infra_failure(fp)
-                next_action = (
-                    f"infra failure {count}/2 — "
-                    + ("pause auto-place" if newly_paused else "continue")
-                )
-                self.ledger.remember_failed_combo(sig, reason=reason_code)
+                soft = self.ledger.note_combo_soft_fail(sig, reason=detail)
+                if soft < TRANSIENT_SOFT_FAIL_LIMIT:
+                    next_action = (
+                        f"infra failure {count}/2 — retry next scan "
+                        f"(soft {soft}/{TRANSIENT_SOFT_FAIL_LIMIT}, "
+                        "combo not day-blocked)"
+                    )
+                else:
+                    self.ledger.remember_failed_combo(
+                        sig, reason=reason_code or detail
+                    )
+                    next_action = (
+                        f"infra failure {count}/2 — day-block after "
+                        f"{TRANSIENT_SOFT_FAIL_LIMIT} soft retries"
+                    )
                 if newly_paused:
                     self._alert_placement(
                         reason_code=REASON_PAUSED,
@@ -1632,27 +1646,30 @@ class DashboardService:
                         next_action="manual clear / resume next session",
                     )
                     return True
-            elif (
-                reason_code in {"", REASON_PLACE_FAILED}
-                and is_row_not_found_failure(detail)
-                and self._ticket_still_before_kickoff_buffer(ticket)
+            elif is_transient_place_failure(reason_code, detail) and (
+                reason_code == REASON_TRANSIENT
+                or is_row_not_found_failure(detail)
+                or self._ticket_still_before_kickoff_buffer(ticket)
             ):
-                # Wrong/empty listing can cause a transient row miss — allow
-                # one more attempt on the next scan before day-blocking.
+                # Browser closed / cancelled scan / timeout / stake miss /
+                # row-not-found: soft-retry next scan; day-lock only after cap.
                 soft = self.ledger.note_combo_soft_fail(sig, reason=detail)
-                if soft <= 1:
+                if soft < TRANSIENT_SOFT_FAIL_LIMIT:
                     next_action = (
-                        "row not found — allow one retry next scan "
-                        "(combo not day-blocked yet)"
+                        f"transient [{reason_code or REASON_TRANSIENT}] — "
+                        f"retry next scan "
+                        f"(soft {soft}/{TRANSIENT_SOFT_FAIL_LIMIT}, "
+                        "combo not day-blocked)"
                     )
                 else:
                     self.ledger.remember_failed_combo(
                         sig, reason=reason_code or detail
                     )
                     next_action = (
-                        "remember failed combo after row-not-found retry"
+                        "remember failed combo after transient retry cap"
                     )
             else:
+                # Genuine rejections (odds drift, unknown hard PLACE_FAILED).
                 self.ledger.remember_failed_combo(sig, reason=reason_code or detail)
                 next_action = "remember failed combo and continue"
 
@@ -1915,6 +1932,14 @@ class DashboardService:
                     open_legs = driver.read_open_bet_legs(
                         candidates=candidates, navigate=True
                     )
+                    # Drop prior open_bet rows (incl. stale soft-matched singles
+                    # like Glanowski→Schaniel) then rewrite from this sync.
+                    cleared = self.ledger.clear_leg_blocks(source="open_bet")
+                    if cleared:
+                        self.ledger.log_activity(
+                            f"Cleared {cleared} stale open-bet block(s) before sync",
+                            category="scan",
+                        )
                     for ob in open_legs:
                         key = ob.match_key
                         if not key and ob.selection:
@@ -2045,8 +2070,6 @@ class DashboardService:
                     self._set_scan(phase="book", message=phase_msg)
                     # Dry-run: rebuild with bet-type-scoped open-bet exclusions
                     # so an open single still joins an acca.
-                    from tt_elite_bot.strategy import BET_TYPE_ACCA, BET_TYPE_SINGLE
-
                     skip_open = bool(
                         getattr(settings, "skip_legs_in_open_bets", True)
                     )

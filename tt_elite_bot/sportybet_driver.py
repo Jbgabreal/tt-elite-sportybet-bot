@@ -2933,7 +2933,26 @@ class SportyBetDriver:
 
         Dismisses any leftover Booking Code modal first — it overlays the
         betslip and blocks the stake field after Book Bet.
+
+        If the field rejects the value, retries **once** in the same placement;
+        a second miss raises a transient error (not a day-long combo lock).
         """
+        try:
+            return self._set_stake_once(stake_ngn)
+        except RuntimeError as exc:
+            msg = str(exc)
+            if "did not accept value" not in msg.lower():
+                raise
+            logger.warning("Stake input reject; retrying once in-place: %s", msg)
+            time.sleep(0.35)
+            try:
+                return self._set_stake_once(stake_ngn)
+            except RuntimeError as exc2:
+                # Preserve wording so classify_place_failure → TRANSIENT.
+                raise RuntimeError(str(exc2)) from exc2
+
+    def _set_stake_once(self, stake_ngn: float) -> Optional[float]:
+        """Single attempt to fill/verify the stake input."""
         self.wait_for_betslip_loading(timeout_s=8.0)
         self._close_booking_modal(wait_for_stake=True, timeout_s=8.0)
         sloc = self._locate_stake_input()
