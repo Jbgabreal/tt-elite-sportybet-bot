@@ -29,6 +29,7 @@ from tt_elite_bot.placement import (
     REASON_LEG_LOCKED,
     REASON_PASS_EXCLUDED,
     REASON_PAUSED,
+    REASON_PLACE_FAILED,
     REASON_PREFLIGHT,
     REASON_TOO_CLOSE,
     classify_place_failure,
@@ -37,6 +38,7 @@ from tt_elite_bot.placement import (
     format_locked_leg_alert,
     infra_fingerprint,
     is_infrastructure_failure,
+    is_row_not_found_failure,
     rebuild_tickets,
     ticket_leg_labels,
 )
@@ -1021,6 +1023,22 @@ class DashboardService:
         except Exception as exc:
             logger.warning("Best-effort clear_betslip after %s failed: %s", context, exc)
 
+    def _ticket_still_before_kickoff_buffer(self, ticket: AccaTicket) -> bool:
+        """True when every leg is still outside the placement kickoff buffer."""
+        settings = self.effective_settings()
+        buffer = float(
+            getattr(settings, "min_minutes_to_start_for_placement", 2) or 0
+        )
+        for leg in ticket.legs:
+            start = getattr(getattr(leg, "match", None), "start_time", None)
+            if match_too_close_to_start(
+                start,
+                min_minutes=buffer,
+                settings=settings,
+            ):
+                return False
+        return bool(ticket.legs)
+
     def _alert_placement(
         self,
         *,
@@ -1561,6 +1579,26 @@ class DashboardService:
                         next_action="manual clear / resume next session",
                     )
                     return True
+            elif (
+                reason_code in {"", REASON_PLACE_FAILED}
+                and is_row_not_found_failure(detail)
+                and self._ticket_still_before_kickoff_buffer(ticket)
+            ):
+                # Wrong/empty listing can cause a transient row miss — allow
+                # one more attempt on the next scan before day-blocking.
+                soft = self.ledger.note_combo_soft_fail(sig, reason=detail)
+                if soft <= 1:
+                    next_action = (
+                        "row not found — allow one retry next scan "
+                        "(combo not day-blocked yet)"
+                    )
+                else:
+                    self.ledger.remember_failed_combo(
+                        sig, reason=reason_code or detail
+                    )
+                    next_action = (
+                        "remember failed combo after row-not-found retry"
+                    )
             else:
                 self.ledger.remember_failed_combo(sig, reason=reason_code or detail)
                 next_action = "remember failed combo and continue"

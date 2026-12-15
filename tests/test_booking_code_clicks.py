@@ -190,11 +190,15 @@ def _driver_on_page(
     tmp_settings: Settings, page, context
 ) -> SportyBetDriver:
     tmp_settings.sportybet_url = "https://www.sportybet.com" + TT_ELITE_PATH
+    # Pin to Elite-only so missing-row cases do not navigate to Cup/combined.
+    tmp_settings.tournament_ids = ["36377"]
     driver = SportyBetDriver(tmp_settings, headed=False)
     driver._page = page
     driver._context = context
     driver.assert_session_ok = lambda: None  # type: ignore[method-assign]
     driver.screenshot = lambda label: tmp_settings.artifacts_dir / f"{label}.png"  # type: ignore[method-assign]
+    # Local HTML fixture URLs lack sr:tournament:… — treat as already on-page.
+    driver._is_on_tournament_page = lambda *a, **k: True  # type: ignore[method-assign]
     tmp_settings.artifacts_dir.mkdir(parents=True, exist_ok=True)
     return driver
 
