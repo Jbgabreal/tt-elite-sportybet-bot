@@ -46,12 +46,18 @@ def test_booking_alert_puts_code_and_stake_first(tmp_settings: Settings) -> None
     text = captured["payload"]["text"]
     lines = text.splitlines()
     # Header may be ACCA/SINGLE (or TEST SINGLE); booking code + stake follow.
-    assert any("XY9K2Q" in line for line in lines[:4])
+    assert any(
+        "Booking code: <code>XY9K2Q</code>" in line for line in lines[:4]
+    )
+    assert captured["payload"].get("parse_mode") == "HTML"
+    assert "STAKE:" in text
     assert any(
         "5,000.00" in line or "5000" in line.replace(",", "")
-        for line in lines[:6]
+        for line in lines[:8]
     )
+    assert "POTENTIAL RETURN:" in text
     assert "Bet type:" in text or "ACCA" in text
+    assert "played @" in text
     notifier.close()
 
 

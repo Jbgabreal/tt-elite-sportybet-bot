@@ -95,13 +95,14 @@ def test_live_placement_forwards_to_extra_chats(tmp_settings) -> None:
     )
     chat_ids = [p["chat_id"] for p in captured]
     assert chat_ids == ["123", "-5527750734", "777"]
-    text = captured[0]["text"]
-    assert "XY9K2Q" in text
-    assert "5,000.00" in text or "5000" in text.replace(",", "")
-    assert "Tournament" in text or "TT Elite" in text or "legs" in text.lower()
-    assert "Start:" in text
-    # Same body forwarded.
-    assert captured[1]["text"] == text
+    main = captured[0]["text"]
+    fwd = captured[1]["text"]
+    assert "Booking code: <code>XY9K2Q</code>" in main
+    assert "Booking code: <code>XY9K2Q</code>" in fwd
+    assert "STAKE:" in main and "₦" in main
+    assert "STAKE:" not in fwd and "₦" not in fwd
+    assert "Start:" in main and "Start:" in fwd
+    assert captured[0].get("parse_mode") == "HTML"
     assert "TOKEN" not in json.dumps(captured)
     notifier.close()
 
@@ -170,7 +171,8 @@ def test_forward_send_failure_is_isolated(tmp_settings) -> None:
         mode="live",
         dry_run=False,
     )
-    assert captured == ["123", "-5527750734", "777"]
+    # Failing forward chat retries once as plain text after HTML failure.
+    assert captured == ["123", "-5527750734", "-5527750734", "777"]
     notifier.close()
 
 

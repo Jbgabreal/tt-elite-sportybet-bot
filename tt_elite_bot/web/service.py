@@ -1193,6 +1193,8 @@ class DashboardService:
                         ticket=ticket,
                         mode="dry_run",
                         dry_run=True,
+                        played_legs=book_legs,
+                        played_total_odds=booking_odds,
                     )
                 except Exception as exc:
                     logger.warning("Telegram dry-run booking alert failed: %s", exc)
@@ -1211,9 +1213,6 @@ class DashboardService:
                 )
 
             # LIVE: no Book Bet — Place → Confirm → success-modal code.
-            legs_payload = self._legs_payload_with_booking(ticket, [])
-            booking_odds = float(ticket.total_odds)
-
             # Acquire duplicate lock only immediately before Place Bet.
             assert ticket_id is not None
             lock = guards.check_and_lock_ticket(ticket, ticket_id=ticket_id)
@@ -1295,6 +1294,14 @@ class DashboardService:
             code_display = code or "unknown"
             if code:
                 booking_codes.append(code)
+            slip_legs = list(getattr(place, "slip_legs", None) or [])
+            try:
+                booking_odds = float(
+                    getattr(place, "slip_total_odds", None) or ticket.total_odds
+                )
+            except (TypeError, ValueError):
+                booking_odds = float(ticket.total_odds)
+            legs_payload = self._legs_payload_with_booking(ticket, slip_legs)
             self.ledger.record_open_ticket(
                 ticket_id,
                 booking_code=code,
@@ -1312,7 +1319,7 @@ class DashboardService:
             reason_code = "OK"
             place_message = (
                 f"LIVE {bet_type} placed — code {code_display} "
-                f"odds={ticket.total_odds:.2f} stake=₦{plan.stake_ngn:.0f}"
+                f"odds={booking_odds:.2f} stake=₦{plan.stake_ngn:.0f}"
             )
             try:
                 TelegramNotifier(self.effective_settings()).alert_booking(
@@ -1321,12 +1328,14 @@ class DashboardService:
                     ticket=ticket,
                     mode="live",
                     dry_run=False,
+                    played_legs=slip_legs,
+                    played_total_odds=booking_odds,
                 )
             except Exception as exc:
                 logger.warning("Telegram live alert failed: %s", exc)
             self.ledger.log_activity(
                 f"LIVE auto-placed {bet_type} {code_display} "
-                f"stake=₦{plan.stake_ngn:.2f} odds={ticket.total_odds:.2f} "
+                f"stake=₦{plan.stake_ngn:.2f} odds={booking_odds:.2f} "
                 f"for {ticket.label}",
                 level="warning",
                 category="place",
@@ -2499,13 +2508,21 @@ class DashboardService:
                     getattr(place, "booking_code", None)
                 )
                 code_display = code or "unknown"
+                slip_legs = list(getattr(place, "slip_legs", None) or [])
+                try:
+                    booking_odds = float(
+                        getattr(place, "slip_total_odds", None) or ticket.total_odds
+                    )
+                except (TypeError, ValueError):
+                    booking_odds = float(ticket.total_odds)
+                legs_payload = self._legs_payload_with_booking(ticket, slip_legs)
 
                 # Record as test_single — visible in /api/history, settles for
                 # P&L, but does NOT increment daily bets or feed 5R / daily loss.
                 self.ledger.record_open_ticket(
                     ticket_id,
                     booking_code=code,
-                    total_odds=ticket.total_odds,
+                    total_odds=float(booking_odds or ticket.total_odds),
                     stake_ngn=stake,
                     legs=legs_payload,
                     scan_odds=ticket.total_odds,
@@ -2520,6 +2537,8 @@ class DashboardService:
                     mode=TEST_SINGLE_KIND,
                     dry_run=False,
                     kind=TEST_SINGLE_KIND,
+                    played_legs=slip_legs,
+                    played_total_odds=booking_odds,
                 )
                 self.ledger.log_activity(
                     (
@@ -2684,6 +2703,8 @@ class DashboardService:
                         ticket=ticket,
                         mode="dry_run",
                         dry_run=True,
+                        played_legs=list(book.legs or []),
+                        played_total_odds=booking_odds,
                     )
                     self.ledger.log_activity(
                         f"Dry-run booked {code} stake=₦{stake:.2f}",
@@ -2701,9 +2722,6 @@ class DashboardService:
                     )
 
                 # LIVE: no Book Bet — Place → Confirm → success-modal code.
-                legs_payload = self._legs_payload_with_booking(ticket, [])
-                booking_odds = float(ticket.total_odds)
-
                 lock = guards.check_and_lock_ticket(ticket, ticket_id=ticket_id)
                 if not lock.allowed:
                     self._best_effort_clear_slip(driver, context="manual place lock")
@@ -2754,10 +2772,18 @@ class DashboardService:
                     getattr(place, "booking_code", None)
                 )
                 code_display = code or "unknown"
+                slip_legs = list(getattr(place, "slip_legs", None) or [])
+                try:
+                    booking_odds = float(
+                        getattr(place, "slip_total_odds", None) or ticket.total_odds
+                    )
+                except (TypeError, ValueError):
+                    booking_odds = float(ticket.total_odds)
+                legs_payload = self._legs_payload_with_booking(ticket, slip_legs)
                 self.ledger.record_open_ticket(
                     ticket_id,
                     booking_code=code,
-                    total_odds=ticket.total_odds,
+                    total_odds=float(booking_odds or ticket.total_odds),
                     stake_ngn=stake,
                     legs=legs_payload,
                     scan_odds=ticket.total_odds,
@@ -2772,6 +2798,8 @@ class DashboardService:
                     ticket=ticket,
                     mode="live",
                     dry_run=False,
+                    played_legs=slip_legs,
+                    played_total_odds=booking_odds,
                 )
                 self.ledger.log_activity(
                     f"LIVE placed {code_display} stake=₦{stake:.2f}",

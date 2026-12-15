@@ -11,6 +11,7 @@ from typing import Any, Callable, Optional, Protocol
 import httpx
 
 from tt_elite_bot.ledger import Ledger
+from tt_elite_bot.notifier import escape_html, format_booking_code_line, html_to_plain
 
 logger = logging.getLogger(__name__)
 
@@ -54,9 +55,9 @@ def format_scan_result_summary(result: Any) -> str:
     """Phone-friendly summary after a remote /scan finishes."""
     status = str(getattr(result, "status", "") or "UNKNOWN")
     reason = str(getattr(result, "reason", "") or "").strip()
-    lines = [f"<b>Scan result: {status}</b>"]
+    lines = [f"<b>Scan result: {escape_html(status)}</b>"]
     if reason:
-        lines.append(reason)
+        lines.append(escape_html(reason))
 
     clean_legs = list(getattr(result, "clean_legs", None) or [])
     if clean_legs:
@@ -64,8 +65,8 @@ def format_scan_result_summary(result: Any) -> str:
         lines.append("<b>Clean legs</b>:")
         for leg in clean_legs:
             lines.append(
-                f"• {leg.player_a} v {leg.player_b}: "
-                f"{leg.selection} @ {float(leg.odds):.2f}"
+                f"• {escape_html(leg.player_a)} v {escape_html(leg.player_b)}: "
+                f"{escape_html(leg.selection)} @ {float(leg.odds):.2f}"
             )
     else:
         lines.append("")
@@ -77,14 +78,14 @@ def format_scan_result_summary(result: Any) -> str:
         lines.append("")
         lines.append("<b>Tickets</b>:")
         for acca in accas:
-            code = getattr(acca, "booking_code", None) or ""
+            code = str(getattr(acca, "booking_code", None) or "").strip()
             stake = float(getattr(acca, "stake_ngn", 0) or 0)
             total = float(getattr(acca, "total_odds", 0) or 0)
             label = getattr(acca, "label", "") or "acca"
             placed = bool(getattr(acca, "placed", False))
-            bit = f"{label} @ {total:.2f}"
+            bit = f"{escape_html(label)} @ {total:.2f}"
             if code:
-                bit += f" · code {code}"
+                bit += f" · <code>{escape_html(code)}</code>"
             if stake:
                 bit += f" · stake ₦{stake:,.2f}"
             if placed:
@@ -92,10 +93,14 @@ def format_scan_result_summary(result: Any) -> str:
             lines.append(f"• {bit}")
     elif booking_codes:
         lines.append("")
-        lines.append("Booking: " + ", ".join(str(c) for c in booking_codes))
+        for code in booking_codes:
+            if str(code).strip():
+                lines.append(format_booking_code_line(code))
     elif status.upper() == "PASS":
         lines.append("")
-        lines.append(f"PASS — {reason}" if reason else "PASS")
+        lines.append(
+            f"PASS — {escape_html(reason)}" if reason else "PASS"
+        )
 
     return "\n".join(lines)
 
@@ -273,26 +278,47 @@ class TelegramCommandPoller:
         return (getattr(self._settings(), "telegram_bot_token", "") or "").strip()
 
     def reply(self, text: str) -> bool:
-        """Send a plain Telegram message to the configured chat."""
+        """Send a Telegram message (HTML, with plain-text fallback)."""
         token = self._bot_token()
         chat_id = self._expected_chat_id()
         if not token or not chat_id:
             logger.warning("Telegram commands: not configured; reply skipped")
             return False
         url = f"https://api.telegram.org/bot{token}/sendMessage"
-        payload = {
-            "chat_id": chat_id,
-            "text": text,
-            "parse_mode": "HTML",
-            "disable_notification": False,
-        }
-        try:
-            resp = self.client.post(url, json=payload, timeout=20.0)
-            resp.raise_for_status()
-            return True
-        except httpx.HTTPError as exc:
-            logger.error("Telegram command reply failed: %s", exc)
-            return False
+        attempts: list[tuple[Optional[str], str]] = [
+            ("HTML", text),
+            (None, html_to_plain(text)),
+        ]
+        last_exc: Optional[BaseException] = None
+        for mode, body in attempts:
+            payload: dict[str, Any] = {
+                "chat_id": chat_id,
+                "text": body,
+                "disable_notification": False,
+            }
+            if mode:
+                payload["parse_mode"] = mode
+            try:
+                resp = self.client.post(url, json=payload, timeout=20.0)
+                resp.raise_for_status()
+                try:
+                    data = resp.json()
+                except Exception:
+                    data = {"ok": True}
+                if isinstance(data, dict) and data.get("ok") is False:
+                    raise httpx.HTTPError(
+                        f"Telegram API ok=false: {data.get('description') or data}"
+                    )
+                if mode is None:
+                    logger.warning(
+                        "Telegram command reply HTML failed; plain-text fallback ok"
+                    )
+                return True
+            except httpx.HTTPError as exc:
+                last_exc = exc
+                continue
+        logger.error("Telegram command reply failed: %s", last_exc)
+        return False
 
     def _forward_chat_ids(self) -> set[str]:
         from tt_elite_bot.config import parse_telegram_forward_chat_ids
