@@ -487,6 +487,12 @@ class Ledger:
             )
             # Bet-type-aware blocklist (single vs acca). Legacy rows have NULL.
             self._ensure_column(conn, "leg_blocklist", "bet_type", "TEXT")
+            # Multi-tournament tagging (TT Elite + International TT Cup).
+            self._ensure_column(conn, "scan_legs", "tournament_id", "TEXT")
+            self._ensure_column(conn, "scan_legs", "tournament_name", "TEXT")
+            self._ensure_column(conn, "tickets", "tournament_id", "TEXT")
+            self._ensure_column(conn, "tickets", "tournament_name", "TEXT")
+            self._backfill_tournament_tags(conn)
 
     @staticmethod
     def _ensure_column(
@@ -498,6 +504,33 @@ class Ledger:
         }
         if column not in cols:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+
+    @staticmethod
+    def _backfill_tournament_tags(conn: sqlite3.Connection) -> None:
+        """Tag legacy rows as TT Elite Series (pre-multi-tournament era)."""
+        from tt_elite_bot.tournaments import (
+            TOURNAMENT_TT_ELITE,
+            tournament_name_for,
+        )
+
+        elite_id = TOURNAMENT_TT_ELITE
+        elite_name = tournament_name_for(elite_id)
+        conn.execute(
+            """
+            UPDATE scan_legs
+            SET tournament_id = ?, tournament_name = ?
+            WHERE tournament_id IS NULL OR TRIM(tournament_id) = ''
+            """,
+            (elite_id, elite_name),
+        )
+        conn.execute(
+            """
+            UPDATE tickets
+            SET tournament_id = ?, tournament_name = ?
+            WHERE tournament_id IS NULL OR TRIM(tournament_id) = ''
+            """,
+            (elite_id, elite_name),
+        )
 
     # --- meta / kill switch / consecutive losses ---
 
@@ -551,6 +584,8 @@ class Ledger:
         booking_odds: Optional[float] = None,
         mode: str = "dry_run",
         bet_type: Optional[str] = None,
+        tournament_id: Optional[str] = None,
+        tournament_name: Optional[str] = None,
     ) -> None:
         """
         Persist a booked / paper / live ticket.
@@ -559,20 +594,35 @@ class Ledger:
         slip total at Book a Bet. Drift = booking - scan when both present.
         ``bet_type`` is ``single`` or ``acca`` (defaults from leg count).
         """
+        from tt_elite_bot.tournaments import (
+            TOURNAMENT_TT_ELITE,
+            tag_from_tournament_ids,
+            tournament_name_for,
+        )
+
         book = float(booking_odds) if booking_odds is not None else float(total_odds)
         scan = float(scan_odds) if scan_odds is not None else float(total_odds)
         drift = round(book - scan, 4)
         kind = (bet_type or "").strip().lower()
         if not kind:
             kind = "single" if len(legs) == 1 else "acca"
+        tid = (tournament_id or "").strip()
+        tname = (tournament_name or "").strip()
+        if not tid:
+            tid, tname = tag_from_tournament_ids(
+                [leg.get("tournament_id") for leg in legs]
+            )
+        if not tname:
+            tname = tournament_name_for(tid or TOURNAMENT_TT_ELITE)
         with self._conn() as conn:
             conn.execute(
                 """
                 INSERT INTO tickets(
                     ticket_id, booking_code, total_odds, stake_ngn, result,
                     status, placed_at, settled_at, legs_json, session_date,
-                    scan_odds, booking_odds, odds_drift, mode, outcome, bet_type
-                ) VALUES (?, ?, ?, ?, NULL, 'open', ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?)
+                    scan_odds, booking_odds, odds_drift, mode, outcome, bet_type,
+                    tournament_id, tournament_name
+                ) VALUES (?, ?, ?, ?, NULL, 'open', ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
                 """,
                 (
                     ticket_id,
@@ -587,6 +637,8 @@ class Ledger:
                     drift,
                     mode,
                     kind,
+                    tid or TOURNAMENT_TT_ELITE,
+                    tname,
                 ),
             )
 
@@ -1729,6 +1781,16 @@ class Ledger:
                 fade_cold_opp = 1 if int(fade_raw or 0) else 0
             except (TypeError, ValueError):
                 fade_cold_opp = 1 if fade_raw else 0
+            from tt_elite_bot.tournaments import (
+                TOURNAMENT_TT_ELITE,
+                tournament_name_for,
+            )
+
+            tid = str(leg.get("tournament_id") or "").strip() or TOURNAMENT_TT_ELITE
+            tname = (
+                str(leg.get("tournament_name") or "").strip()
+                or tournament_name_for(tid)
+            )
             try:
                 conn.execute(
                     """
@@ -1739,8 +1801,9 @@ class Ledger:
                         h2h_win_rate, h2h_meetings, same_day_wins,
                         same_day_losses, same_day_net, same_day_status,
                         opp_same_day_wins, opp_same_day_losses, opp_same_day_net,
-                        opp_same_day_status, fade_cold_opp
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        opp_same_day_status, fade_cold_opp,
+                        tournament_id, tournament_name
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         scan_id,
@@ -1768,6 +1831,8 @@ class Ledger:
                         leg.get("opp_same_day_net"),
                         leg.get("opp_same_day_status"),
                         fade_cold_opp,
+                        tid,
+                        tname,
                     ),
                 )
                 inserted += 1
@@ -1819,6 +1884,7 @@ class Ledger:
                        same_day_losses, same_day_net, same_day_status,
                        opp_same_day_wins, opp_same_day_losses, opp_same_day_net,
                        opp_same_day_status, fade_cold_opp,
+                       tournament_id, tournament_name,
                        outcome, final_score, settled_at
                 FROM scan_legs
                 WHERE {where}
@@ -1874,13 +1940,19 @@ class Ledger:
                 SELECT ticket_id, booking_code, total_odds, stake_ngn, result,
                        status, placed_at, settled_at, legs_json, session_date,
                        scan_odds, booking_odds, odds_drift, mode, outcome,
-                       bet_type
+                       bet_type, tournament_id, tournament_name
                 FROM tickets
                 ORDER BY placed_at DESC
                 LIMIT ?
                 """,
                 (limit,),
             ).fetchall()
+            from tt_elite_bot.tournaments import (
+                TOURNAMENT_TT_ELITE,
+                tag_from_tournament_ids,
+                tournament_name_for,
+            )
+
             out: list[dict[str, Any]] = []
             for r in rows:
                 keys = r.keys()
@@ -1891,6 +1963,18 @@ class Ledger:
                     bet_type = r["bet_type"]
                 if not bet_type:
                     bet_type = "single" if len(legs) == 1 else "acca"
+                tid = ""
+                tname = ""
+                if "tournament_id" in keys:
+                    tid = str(r["tournament_id"] or "").strip()
+                if "tournament_name" in keys:
+                    tname = str(r["tournament_name"] or "").strip()
+                if not tid:
+                    tid, tname = tag_from_tournament_ids(
+                        [leg.get("tournament_id") for leg in legs]
+                    )
+                if not tname:
+                    tname = tournament_name_for(tid or TOURNAMENT_TT_ELITE)
                 out.append(
                     {
                         "ticket_id": r["ticket_id"],
@@ -1915,6 +1999,8 @@ class Ledger:
                         "kind": mode,
                         "bet_type": bet_type,
                         "outcome": r["outcome"] if "outcome" in keys else None,
+                        "tournament_id": tid or TOURNAMENT_TT_ELITE,
+                        "tournament_name": tname,
                     }
                 )
             return out
@@ -1933,12 +2019,46 @@ class Ledger:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    @staticmethod
+    def _empty_ticket_pnl_bucket() -> dict[str, Any]:
+        return {
+            "open_tickets": 0,
+            "wins": 0,
+            "losses": 0,
+            "voids": 0,
+            "staked_ngn": 0.0,
+            "pnl_ngn": 0.0,
+            "bets": 0,
+            "avg_odds": None,
+            "roi": None,
+            "singles": {
+                "bets": 0,
+                "wins": 0,
+                "losses": 0,
+                "staked_ngn": 0.0,
+                "pnl_ngn": 0.0,
+            },
+            "accas": {
+                "bets": 0,
+                "wins": 0,
+                "losses": 0,
+                "staked_ngn": 0.0,
+                "pnl_ngn": 0.0,
+            },
+        }
+
     def pnl_summary(self) -> dict[str, Any]:
         """Aggregate P&L from settled tickets (wins credit stake*(odds-1))."""
+        from tt_elite_bot.tournaments import (
+            TOURNAMENT_TT_ELITE,
+            tournament_name_for,
+        )
+
         with self._conn() as conn:
             rows = conn.execute(
                 """
-                SELECT result, stake_ngn, total_odds, status, mode
+                SELECT result, stake_ngn, total_odds, status, mode, bet_type,
+                       tournament_id, tournament_name, legs_json
                 FROM tickets
                 """
             ).fetchall()
@@ -1953,35 +2073,104 @@ class Ledger:
         test_losses = 0
         test_staked = 0.0
         test_pnl = 0.0
+        by_tournament: dict[str, dict[str, Any]] = {}
+        odds_sums: dict[str, list[float]] = defaultdict(list)
+
+        def _bucket(tid: str, tname: str) -> dict[str, Any]:
+            if tid not in by_tournament:
+                bucket = self._empty_ticket_pnl_bucket()
+                bucket["tournament_id"] = tid
+                bucket["tournament_name"] = tname
+                by_tournament[tid] = bucket
+            return by_tournament[tid]
+
         for r in rows:
             keys = r.keys()
             mode = (r["mode"] if "mode" in keys else None) or ""
             is_test = mode == "test_single"
             stake = float(r["stake_ngn"])
             odds = float(r["total_odds"])
+            tid = ""
+            tname = ""
+            if "tournament_id" in keys:
+                tid = str(r["tournament_id"] or "").strip()
+            if "tournament_name" in keys:
+                tname = str(r["tournament_name"] or "").strip()
+            if not tid:
+                tid = TOURNAMENT_TT_ELITE
+            if not tname:
+                tname = tournament_name_for(tid)
+            bet_type = ""
+            if "bet_type" in keys:
+                bet_type = str(r["bet_type"] or "").strip().lower()
+            if not bet_type:
+                try:
+                    legs = json.loads(r["legs_json"] or "[]") if "legs_json" in keys else []
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    legs = []
+                bet_type = "single" if len(legs) == 1 else "acca"
+            bucket = _bucket(tid, tname)
+            kind_key = "singles" if bet_type == "single" else "accas"
             if r["status"] == "open" or r["result"] is None:
                 open_count += 1
+                bucket["open_tickets"] += 1
                 if is_test:
                     test_open += 1
                 continue
             staked += stake
+            bucket["staked_ngn"] += stake
+            bucket["bets"] += 1
+            bucket[kind_key]["bets"] += 1
+            bucket[kind_key]["staked_ngn"] += stake
+            odds_sums[tid].append(odds)
             if is_test:
                 test_staked += stake
             if r["result"] == "win":
                 wins += 1
                 credit = stake * (odds - 1.0)
                 pnl += credit
+                bucket["wins"] += 1
+                bucket["pnl_ngn"] += credit
+                bucket[kind_key]["wins"] += 1
+                bucket[kind_key]["pnl_ngn"] += credit
                 if is_test:
                     test_wins += 1
                     test_pnl += credit
             elif r["result"] == "loss":
                 losses += 1
                 pnl -= stake
+                bucket["losses"] += 1
+                bucket["pnl_ngn"] -= stake
+                bucket[kind_key]["losses"] += 1
+                bucket[kind_key]["pnl_ngn"] -= stake
                 if is_test:
                     test_losses += 1
                     test_pnl -= stake
             else:
                 voids += 1
+                bucket["voids"] += 1
+
+        for tid, bucket in by_tournament.items():
+            samples = odds_sums.get(tid) or []
+            bucket["staked_ngn"] = round(bucket["staked_ngn"], 2)
+            bucket["pnl_ngn"] = round(bucket["pnl_ngn"], 2)
+            bucket["avg_odds"] = (
+                round(sum(samples) / len(samples), 4) if samples else None
+            )
+            settled = bucket["wins"] + bucket["losses"]
+            bucket["roi"] = (
+                round(bucket["pnl_ngn"] / bucket["staked_ngn"], 4)
+                if bucket["staked_ngn"]
+                else None
+            )
+            for kind_key in ("singles", "accas"):
+                sub = bucket[kind_key]
+                sub["staked_ngn"] = round(sub["staked_ngn"], 2)
+                sub["pnl_ngn"] = round(sub["pnl_ngn"], 2)
+            bucket["win_rate"] = (
+                round(bucket["wins"] / settled, 4) if settled else None
+            )
+
         return {
             "open_tickets": open_count,
             "wins": wins,
@@ -1996,6 +2185,7 @@ class Ledger:
                 "staked_ngn": round(test_staked, 2),
                 "pnl_ngn": round(test_pnl, 2),
             },
+            "by_tournament": by_tournament,
         }
 
     def settle_scan_leg_outcome(
@@ -2188,11 +2378,14 @@ class Ledger:
         settled_n = wins + losses
         win_rate = (wins / settled_n) if settled_n else None
         pnl_u = 0.0
+        odds_vals: list[float] = []
         for r in settled:
             try:
                 odds = float(r["scan_odds"] or 0.0)
             except (TypeError, ValueError):
                 continue
+            if odds > 1.0:
+                odds_vals.append(odds)
             if (r["outcome"] or "").upper() == "WON":
                 pnl_u += odds - 1.0
             elif (r["outcome"] or "").upper() == "LOST":
@@ -2204,6 +2397,10 @@ class Ledger:
             "wins": wins,
             "losses": losses,
             "win_rate": round(win_rate, 4) if win_rate is not None else None,
+            "avg_odds": (
+                round(sum(odds_vals) / len(odds_vals), 4) if odds_vals else None
+            ),
+            "pnl_u": round(pnl_u, 4),
             "roi": round(roi, 4) if roi is not None else None,
         }
 
@@ -2223,11 +2420,17 @@ class Ledger:
             clauses.append("session_date = ?")
             params.append(session_date)
         where = " AND ".join(clauses)
+        from tt_elite_bot.tournaments import (
+            TOURNAMENT_TT_ELITE,
+            tournament_name_for,
+        )
+
         with self._conn() as conn:
             rows = conn.execute(
                 f"""
                 SELECT scan_odds, status, outcome, fade_cold_opp,
-                       same_day_net, opp_same_day_net
+                       same_day_net, opp_same_day_net,
+                       tournament_id, tournament_name
                 FROM scan_legs
                 WHERE {where}
                 """,
@@ -2283,6 +2486,32 @@ class Ledger:
             and int(r["same_day_net"]) >= 2
         ]
 
+        by_tournament: dict[str, Any] = {}
+        grouped: dict[str, list[Any]] = defaultdict(list)
+        names: dict[str, str] = {}
+        for r in rows:
+            keys = r.keys()
+            tid = TOURNAMENT_TT_ELITE
+            tname = tournament_name_for(tid)
+            if "tournament_id" in keys and r["tournament_id"]:
+                tid = str(r["tournament_id"]).strip() or tid
+            if "tournament_name" in keys and r["tournament_name"]:
+                tname = str(r["tournament_name"]).strip() or tournament_name_for(tid)
+            else:
+                tname = tournament_name_for(tid)
+            grouped[tid].append(r)
+            names[tid] = tname
+        for tid, group in grouped.items():
+            clean_rows = [
+                r for r in group if r["status"] in {"clean", "qualified"}
+            ]
+            by_tournament[tid] = {
+                "tournament_id": tid,
+                "tournament_name": names.get(tid) or tournament_name_for(tid),
+                "all": self._slice_leg_stats(group),
+                "clean": self._slice_leg_stats(clean_rows),
+            }
+
         return {
             "logged_legs": total,
             "qualified_legs": qualified,
@@ -2302,4 +2531,5 @@ class Ledger:
                 "false": self._slice_leg_stats(fade_false),
             },
             "double_signal": self._slice_leg_stats(double_signal),
+            "by_tournament": by_tournament,
         }

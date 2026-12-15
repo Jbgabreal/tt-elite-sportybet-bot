@@ -1,10 +1,13 @@
 # TT Elite SportyBet Bot
 
-Standalone **Python 3.11+ / Playwright** desktop automation for SportyBet Nigeria table tennis (TT Elite). It builds **accumulators only** (no flat singles), prefers booking-code dry-runs, and never automates login or stores SportyBet passwords/OTPs.
+Standalone **Python 3.11+ / Playwright** desktop automation for SportyBet Nigeria table tennis. It builds **clean singles + accumulators**, prefers booking-code dry-runs, and never automates login or stores SportyBet passwords/OTPs.
 
-Tournament URL (default):
+Default tournaments (configurable via `TOURNAMENT_IDS`):
 
-`https://www.sportybet.com/ng/sport/tableTennis/sr:category:88/sr:tournament:36377/`
+- **36377** — TT Elite Series
+- **32129** — International TT Cup
+
+Each tournament listing is scraped separately so legs/tickets are tagged with `tournament_id` / `tournament_name` (mixed accas tagged `mixed`).
 
 ---
 

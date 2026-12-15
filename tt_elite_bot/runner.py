@@ -308,6 +308,10 @@ class Runner:
                         "opp_same_day_losses": leg.opp_same_day_losses,
                         "opp_same_day_net": leg.opp_same_day_net,
                         "fade_cold_opp": bool(leg.fade_cold_opp),
+                        "tournament_id": getattr(leg.match, "tournament_id", "")
+                        or "",
+                        "tournament_name": getattr(leg.match, "tournament_name", "")
+                        or "",
                     }
                 )
             return payload

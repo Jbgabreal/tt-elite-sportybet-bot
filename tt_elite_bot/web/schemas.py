@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class SessionStatusOut(BaseModel):
@@ -69,6 +69,15 @@ class StrategySettingsOut(BaseModel):
     skip_legs_in_open_bets: bool = True
     # Skip book/place when kickoff is within this many minutes of now.
     min_minutes_to_start_for_placement: int = 2
+    # Comma-separated SportyBet tournament ids (default TT Elite + TT Cup).
+    tournament_ids: list[str] = Field(default_factory=lambda: ["36377", "32129"])
+
+    @field_validator("tournament_ids", mode="before")
+    @classmethod
+    def _parse_tournament_ids(cls, value: object) -> list[str]:
+        from tt_elite_bot.tournaments import parse_tournament_ids
+
+        return parse_tournament_ids(value)
 
 
 class LegBlockOut(BaseModel):
@@ -127,6 +136,8 @@ class LegOut(BaseModel):
     opp_same_day_losses: Optional[int] = None
     opp_same_day_net: Optional[int] = None
     fade_cold_opp: bool = False
+    tournament_id: str = ""
+    tournament_name: str = ""
 
 
 class AccaOut(BaseModel):
@@ -138,6 +149,8 @@ class AccaOut(BaseModel):
     stake_share: float
     legs: list[LegOut]
     bet_type: str = "acca"  # single | acca
+    tournament_id: str = ""
+    tournament_name: str = ""
     # Populated when Live Auto-Place submits during a scan.
     placed: bool = False
     ticket_id: Optional[str] = None
@@ -278,6 +291,7 @@ class LegStatsOut(BaseModel):
     progress_pct: float = 0.0
     by_fade_cold_opp: dict[str, Any] = Field(default_factory=dict)
     double_signal: dict[str, Any] = Field(default_factory=dict)
+    by_tournament: dict[str, Any] = Field(default_factory=dict)
 
 
 class ActivityOut(BaseModel):

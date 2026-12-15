@@ -200,9 +200,14 @@ class DashboardService:
             min_minutes_to_start_for_placement=int(
                 getattr(s, "min_minutes_to_start_for_placement", 2) or 2
             ),
+            tournament_ids=list(
+                getattr(s, "tournament_ids", None) or ["36377", "32129"]
+            ),
         )
 
     def _strategy_update_dict(self, strat: StrategySettingsOut) -> dict:
+        from tt_elite_bot.tournaments import parse_tournament_ids
+
         return {
             "stake_pct": strat.stake_pct,
             "banned_short_odds": strat.banned_short_odds,
@@ -238,6 +243,9 @@ class DashboardService:
             "skip_legs_in_open_bets": strat.skip_legs_in_open_bets,
             "min_minutes_to_start_for_placement": int(
                 getattr(strat, "min_minutes_to_start_for_placement", 2) or 2
+            ),
+            "tournament_ids": parse_tournament_ids(
+                getattr(strat, "tournament_ids", None)
             ),
         }
 
@@ -352,10 +360,18 @@ class DashboardService:
             "skip_legs_in_open_bets": True,
             "min_minutes_to_start_for_placement": 2,
             "min_acca_odds": 2.00,
+            "tournament_ids": ["36377", "32129"],
         }
         for key, value in defaults.items():
             if key not in out:
                 out[key] = value
+                changed = True
+        if "tournament_ids" in out:
+            from tt_elite_bot.tournaments import parse_tournament_ids
+
+            parsed = parse_tournament_ids(out.get("tournament_ids"))
+            if list(out.get("tournament_ids") or []) != parsed:
+                out["tournament_ids"] = parsed
                 changed = True
         # Migrate old default acca floor 3.00 → 2.00 when still exactly 3.00.
         try:
@@ -827,6 +843,8 @@ class DashboardService:
             opp_same_day_losses=leg.opp_same_day_losses,
             opp_same_day_net=leg.opp_same_day_net,
             fade_cold_opp=bool(leg.fade_cold_opp),
+            tournament_id=getattr(leg.match, "tournament_id", "") or "",
+            tournament_name=getattr(leg.match, "tournament_name", "") or "",
         )
 
     @staticmethod
@@ -862,6 +880,8 @@ class DashboardService:
                     "opp_same_day_losses": leg.opp_same_day_losses,
                     "opp_same_day_net": leg.opp_same_day_net,
                     "fade_cold_opp": bool(leg.fade_cold_opp),
+                    "tournament_id": getattr(leg.match, "tournament_id", "") or "",
+                    "tournament_name": getattr(leg.match, "tournament_name", "") or "",
                 }
             )
         return payload
@@ -881,6 +901,7 @@ class DashboardService:
         bet_type = getattr(ticket, "bet_type", None) or (
             "single" if len(ticket.legs) == 1 else "acca"
         )
+        tid, tname = ticket.ensure_tournament_tag()
         return AccaOut(
             id=acca_id,
             label=ticket.label,
@@ -890,6 +911,8 @@ class DashboardService:
             stake_share=ticket.stake_share,
             legs=[self._serialize_leg(leg) for leg in ticket.legs],
             bet_type=bet_type,
+            tournament_id=tid,
+            tournament_name=tname,
             placed=placed,
             ticket_id=ticket_id,
             place_mode=place_mode,
@@ -1721,7 +1744,10 @@ class DashboardService:
                     self.ledger.log_activity(msg, level="error", category="scan")
                     return ScanResultOut(status="HALT", reason=msg)
 
-                self._set_scan(phase="scrape", message="Scraping TT Elite matches…")
+                self._set_scan(
+                    phase="scrape",
+                    message="Scraping configured TT tournaments…",
+                )
                 candidates = driver.scrape_upcoming_matches()
                 with self._lock:
                     self._last_candidates = list(candidates)

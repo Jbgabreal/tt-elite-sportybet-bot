@@ -287,6 +287,12 @@
     if ($("min-acca-odds")) {
       $("min-acca-odds").value = settings.strategy.min_acca_odds ?? 2.0;
     }
+    if ($("tournament-ids")) {
+      const tids = settings.strategy.tournament_ids;
+      $("tournament-ids").value = Array.isArray(tids) && tids.length
+        ? tids.join(",")
+        : "36377,32129";
+    }
     if ($("place-clean-singles")) {
       $("place-clean-singles").checked = settings.strategy.place_clean_singles !== false;
     }
@@ -448,6 +454,22 @@
       `;
     }
     const testPnl = pnl.test_single || {};
+    const tourneyBadges = Object.values(pnl.by_tournament || {}).map((t) => {
+      const name = escapeHtml(t.tournament_name || t.tournament_id || "?");
+      const wr = t.win_rate == null ? "—" : `${(Number(t.win_rate) * 100).toFixed(0)}%`;
+      const roi = t.roi == null ? "—" : `${(Number(t.roi) * 100).toFixed(0)}%`;
+      return `<span class="badge muted" title="Tournament ticket P&L">${name}: ${t.bets ?? 0} bets · WR ${wr} · ROI ${roi} · ${naira(t.pnl_ngn)}</span>`;
+    }).join("");
+    const legTourneys = Object.values(legs.by_tournament || {}).map((t) => {
+      const name = escapeHtml(t.tournament_name || t.tournament_id || "?");
+      const clean = t.clean || {};
+      const wr = clean.win_rate == null ? "—" : `${(Number(clean.win_rate) * 100).toFixed(0)}%`;
+      const roi = clean.roi == null ? "—" : `${(Number(clean.roi) * 100).toFixed(0)}%`;
+      return `<span class="badge muted" title="Clean logged legs">${name} clean ${clean.count ?? 0} · WR ${wr} · ROI ${roi}</span>`;
+    }).join("");
+    if (legStatsRow && legTourneys) {
+      legStatsRow.innerHTML += legTourneys;
+    }
     $("pnl-row").innerHTML = `
       <span class="badge muted">Open ${pnl.open_tickets ?? 0}</span>
       <span class="badge ok">W ${pnl.wins ?? 0}</span>
@@ -456,6 +478,7 @@
       <span class="badge muted">Staked ${naira(pnl.staked_ngn)}</span>
       <span class="badge ${(pnl.pnl_ngn || 0) >= 0 ? "ok" : "danger"}">P&amp;L ${naira(pnl.pnl_ngn)}</span>
       <span class="badge muted">Test singles ${testPnl.open_tickets ?? 0} open · P&amp;L ${naira(testPnl.pnl_ngn)}</span>
+      ${tourneyBadges}
     `;
     const root = $("ticket-list");
     if (!hist.tickets || !hist.tickets.length) {
@@ -471,6 +494,9 @@
             : betType === "acca"
               ? `<span class="badge muted">ACCA</span> `
               : "";
+        const tourneyBadge = t.tournament_name
+          ? `<span class="badge muted">${escapeHtml(t.tournament_name)}</span> `
+          : "";
         const legs = (t.legs || []).map((leg) => {
           const score = hist.scorelines.find((s) => s.match_id === leg.match_id);
           let scoreNote = "";
@@ -485,7 +511,7 @@
           <div class="ticket-card">
             <div class="acca-head">
               <div>
-                <div class="code">${kindBadge}${escapeHtml(t.booking_code || "————")}</div>
+                <div class="code">${kindBadge}${tourneyBadge}${escapeHtml(t.booking_code || "————")}</div>
                 <div class="meta">${escapeHtml(t.status)} · ${escapeHtml(t.result || "open")} · ${naira(t.stake_ngn)} @ ${Number(t.total_odds).toFixed(2)}${t.placed_at_display || t.placed_at ? ` · ${escapeHtml(t.placed_at_display || formatSiteClock(t.placed_at))}` : ""}</div>
               </div>
               ${t.status === "open" ? `
@@ -704,6 +730,10 @@
         same_day_form_fail_closed: true,
         min_acca_odds: Number($("min-acca-odds") ? $("min-acca-odds").value : 2.0) || 2.0,
         preferred_acca_odds: 4.0,
+        tournament_ids: ($("tournament-ids") ? $("tournament-ids").value : "36377,32129")
+          .split(/[,;\s]+/)
+          .map((s) => s.trim())
+          .filter(Boolean),
         place_clean_singles: $("place-clean-singles")
           ? $("place-clean-singles").checked
           : true,

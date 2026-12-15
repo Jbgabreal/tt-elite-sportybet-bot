@@ -69,6 +69,8 @@ def make_match(
     mid: str | None = None,
     game_id: str | None = None,
     side_index: int | None = None,
+    tournament_id: str = "36377",
+    tournament_name: str = "TT Elite Series",
 ) -> MatchCandidate:
     match_id = mid or f"{a}|{b}|{selection}|{odds}".lower()
     if side_index is None:
@@ -82,4 +84,6 @@ def make_match(
         start_time=_default_test_kickoff() if start is None else start,
         game_id=game_id,
         side_index=side_index,
+        tournament_id=tournament_id,
+        tournament_name=tournament_name,
     )

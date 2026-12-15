@@ -5,8 +5,14 @@ from __future__ import annotations
 from enum import Enum
 from pathlib import Path
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from tt_elite_bot.tournaments import (
+    DEFAULT_TOURNAMENT_IDS,
+    parse_tournament_ids,
+    tournament_listing_url,
+)
 
 
 class ExecutionMode(str, Enum):
@@ -31,9 +37,12 @@ class Settings(BaseSettings):
 
     mode: ExecutionMode = ExecutionMode.DRY_RUN
 
-    sportybet_url: str = (
-        "https://www.sportybet.com/ng/sport/tableTennis/"
-        "sr:category:88/sr:tournament:36377/"
+    # Comma-separated via TOURNAMENT_IDS env (default: TT Elite + International TT Cup).
+    tournament_ids: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_TOURNAMENT_IDS)
+    )
+    sportybet_url: str = Field(
+        default_factory=lambda: tournament_listing_url(DEFAULT_TOURNAMENT_IDS[0])
     )
 
     min_leg_odds: float = 1.45
@@ -192,6 +201,14 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return value.strip().lower()
         return value
+
+    @field_validator("tournament_ids", mode="before")
+    @classmethod
+    def _normalize_tournament_ids(cls, value: object) -> list[str]:
+        return parse_tournament_ids(value)
+
+    def tournament_ids_csv(self) -> str:
+        return ",".join(self.tournament_ids or list(DEFAULT_TOURNAMENT_IDS))
 
     def ensure_dirs(self) -> None:
         self.user_data_dir.mkdir(parents=True, exist_ok=True)
