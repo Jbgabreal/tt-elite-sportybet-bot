@@ -396,6 +396,8 @@ class TestNoRepeatedMatches:
         assert result.status == "QUALIFY"
         seen: set[str] = set()
         for ticket in result.tickets:
+            if ticket.is_single:
+                continue  # singles may share fixtures with accas
             keys = [leg.match_key for leg in ticket.legs]
             assert len(keys) == len(set(keys)), "duplicate match inside one acca"
             for key in keys:
@@ -694,7 +696,10 @@ class TestSide2EvaluationBugA:
             "Fira" in w.match.selection or "Sikon" in w.match.selection
             for w in result.watch_list
         )
-        assert result.tickets == []
+        # Only Mucha is clean → one single ticket, no acca (need ≥2 clean for acca).
+        assert len(result.clean_legs) == 1
+        assert all(t.is_single for t in result.tickets)
+        assert len(result.tickets) == 1
         # Side 2 still visible in rejected when skipped after H2H on other fixture
         # or Pyrek remains listed — never silently drop Side 2 of game 100 from rejected
         pyrek_rej = [

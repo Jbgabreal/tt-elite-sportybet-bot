@@ -43,10 +43,11 @@ class StrategySettingsOut(BaseModel):
     excluded_odds_min: float = 0.0
     excluded_odds_max: float = -1.0
     max_negative_drift: float = 0.08
-    min_acca_odds: float = 3.00
+    min_acca_odds: float = 2.00
     preferred_acca_odds: float = 4.00
     prefer_two_folds: bool = True
     max_acca_legs: int = 3
+    place_clean_singles: bool = True
     h2h_min_meetings: int = 4
     h2h_strong_win_rate: float = 0.65
     h2h_recent_window: int = 10
@@ -136,6 +137,7 @@ class AccaOut(BaseModel):
     stake_ngn: float
     stake_share: float
     legs: list[LegOut]
+    bet_type: str = "acca"  # single | acca
     # Populated when Live Auto-Place submits during a scan.
     placed: bool = False
     ticket_id: Optional[str] = None

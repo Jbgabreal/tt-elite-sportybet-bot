@@ -47,14 +47,17 @@ class Settings(BaseSettings):
     # Sharp-money warning: reject if current odds drifted upward by this
     # much vs the earliest pre-match price observed for (game_id, side).
     max_negative_drift: float = 0.08
-    min_acca_odds: float = 3.00
+    # Acca floor: combined odds must clear this (default 2.00 replaces 3.00+).
+    min_acca_odds: float = 2.00
     preferred_acca_odds: float = 4.00
 
-    # Prefer clean 2-folds (3.00+) over stretching to a 3rd coin-flip leg
-    # just to chase 4.00–5.00+. When True, 3-folds are only used if no
-    # 2-leg combo clears min_acca_odds.
+    # Prefer clean 2-folds (≥ min_acca_odds) over stretching to a 3rd coin-flip
+    # leg just to chase preferred_acca_odds. When True, 3-folds are only used
+    # if no 2-leg combo clears min_acca_odds.
     prefer_two_folds: bool = True
     max_acca_legs: int = 3
+    # Place every clean leg as its own single (in addition to accas).
+    place_clean_singles: bool = True
 
     # Real recent H2H separation required for clean_legs / accas:
     # ≥65% win rate across at least 4 meetings. Below that → watch_list only.

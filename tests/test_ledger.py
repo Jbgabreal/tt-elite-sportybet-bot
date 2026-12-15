@@ -59,16 +59,18 @@ class TestSweepLearning:
             score_a=0,
             score_b=3,
         )
-        # Without Weak, remaining two legs under 3.00 → PASS
+        # Without Weak, remaining two legs under min_acca 3.00 → singles only.
         cands = [
             make_match("Weak", "Opp", "Weak", 1.90, mid="a"),
             make_match("A2", "B2", "A2", 1.50, mid="b"),
             make_match("A3", "B3", "A3", 1.50, mid="c"),
         ]
         result = evaluate_window(cands, tmp_settings, ledger=ledger, h2h_client=None)
-        # Weak rejected → 1.5*1.5=2.25 < 3 → PASS
-        assert result.status == "PASS"
+        # Weak rejected → 1.5*1.5=2.25 < 3 → QUALIFY via singles, no acca.
+        assert result.status == "QUALIFY"
         assert any(c.selection == "Weak" for c, _ in result.rejected)
+        assert all(t.is_single for t in result.tickets)
+        assert len(result.tickets) == 2
 
     def test_3_1_does_not_flag_sweep(self, ledger: Ledger) -> None:
         ledger.record_leg_scoreline(

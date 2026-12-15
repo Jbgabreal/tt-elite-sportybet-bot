@@ -138,9 +138,10 @@ def test_settings_persistence_strategy_knobs(web_env) -> None:
                 "excluded_odds_max": -1.0,
                 "max_negative_drift": 0.08,
                 "same_day_net_veto_max": -2,
-                "min_acca_odds": 3.0,
+                "min_acca_odds": 2.0,
                 "preferred_acca_odds": 4.0,
                 "prefer_two_folds": True,
+                "place_clean_singles": True,
                 "max_acca_legs": 3,
                 "h2h_min_meetings": 5,
                 "h2h_strong_win_rate": 0.65,
@@ -160,6 +161,8 @@ def test_settings_persistence_strategy_knobs(web_env) -> None:
     assert data["auto_scan_interval_minutes"] == 45
     assert data["telegram_clean_leg_alerts"] is False
     assert data["strategy"]["stake_pct"] == 0.12
+    assert data["strategy"]["min_acca_odds"] == 2.0
+    assert data["strategy"]["place_clean_singles"] is True
     assert data["strategy"]["h2h_min_meetings"] == 5
     assert data["strategy"]["all_time_h2h_min_meetings"] == 25
     assert data["strategy"]["min_all_time_h2h_win_rate"] == 0.53

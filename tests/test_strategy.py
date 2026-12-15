@@ -46,7 +46,7 @@ class TestOddsFilters:
 
 class TestAccaBuilder:
     def test_prefer_4plus_when_available(self, tmp_settings: Settings) -> None:
-        # 1.55 * 1.60 * 1.65 ≈ 4.092
+        # 1.55 * 1.60 * 1.65 ≈ 4.092 — plus one single per clean leg.
         legs_src = [
             make_match("A1", "B1", "A1", 1.55, mid="m1"),
             make_match("A2", "B2", "A2", 1.60, mid="m2"),
@@ -54,8 +54,11 @@ class TestAccaBuilder:
         ]
         result = evaluate_window(legs_src, tmp_settings, ledger=None, h2h_client=None)
         assert result.status == "QUALIFY"
-        assert len(result.tickets) == 1
-        assert result.tickets[0].total_odds >= 4.00
+        singles = [t for t in result.tickets if t.is_single]
+        accas = [t for t in result.tickets if not t.is_single]
+        assert len(singles) == 3
+        assert len(accas) == 1
+        assert accas[0].total_odds >= 4.00
 
     def test_accept_3_to_399_when_cannot_reach_4(self, tmp_settings: Settings) -> None:
         # 1.50 * 1.55 * 1.50 = 3.4875
@@ -66,27 +69,33 @@ class TestAccaBuilder:
         ]
         result = evaluate_window(legs_src, tmp_settings, ledger=None, h2h_client=None)
         assert result.status == "QUALIFY"
-        total = result.tickets[0].total_odds
+        accas = [t for t in result.tickets if not t.is_single]
+        assert accas
+        total = accas[0].total_odds
         assert 3.00 <= total < 4.00
 
-    def test_pass_when_combined_under_3(self, tmp_settings: Settings) -> None:
+    def test_singles_still_qualify_when_acca_under_min(
+        self, tmp_settings: Settings
+    ) -> None:
         legs_src = [
             make_match("A1", "B1", "A1", 1.45, mid="m1"),
             make_match("A2", "B2", "A2", 1.45, mid="m2"),
         ]
-        # 1.45*1.45 = 2.1025 < 3.00
+        # 1.45*1.45 = 2.1025 < min_acca 3.00 in tmp_settings — singles still QUALIFY.
         result = evaluate_window(legs_src, tmp_settings, ledger=None, h2h_client=None)
-        assert result.status == "PASS"
-        assert "3.00" in result.reason or "<" in result.reason
+        assert result.status == "QUALIFY"
+        assert all(t.is_single for t in result.tickets)
+        assert len(result.tickets) == 2
 
-    def test_pass_with_fewer_than_two_clean_legs(self, tmp_settings: Settings) -> None:
+    def test_one_clean_leg_qualifies_as_single(self, tmp_settings: Settings) -> None:
         legs_src = [make_match("A1", "B1", "A1", 1.80, mid="m1")]
         result = evaluate_window(legs_src, tmp_settings, ledger=None, h2h_client=None)
-        assert result.status == "PASS"
-        assert "Fewer than 2" in result.reason
+        assert result.status == "QUALIFY"
+        assert len(result.tickets) == 1
+        assert result.tickets[0].is_single
 
     def test_zero_repeated_legs_across_multiple_accas(self, tmp_settings: Settings) -> None:
-        # 6 legs that can form two independent ~4.0+ accas
+        # 6 legs that can form two independent ~4.0+ accas (+ 6 singles).
         legs_src = [
             make_match("A1", "B1", "A1", 1.60, mid="m1"),
             make_match("A2", "B2", "A2", 1.65, mid="m2"),
@@ -97,25 +106,40 @@ class TestAccaBuilder:
         ]
         result = evaluate_window(legs_src, tmp_settings, ledger=None, h2h_client=None)
         assert result.status == "QUALIFY"
-        assert len(result.tickets) >= 2
+        accas = [t for t in result.tickets if not t.is_single]
+        assert len(accas) >= 2
         seen: set[str] = set()
-        for ticket in result.tickets:
+        for ticket in accas:
             for mid in ticket.match_ids:
-                assert mid not in seen, "Repeated leg across tickets"
+                assert mid not in seen, "Repeated leg across accas"
                 seen.add(mid)
-            assert abs(ticket.stake_share - (1.0 / len(result.tickets))) < 1e-6
+            assert abs(ticket.stake_share - 1.0) < 1e-6
             assert ticket.total_odds >= 3.00
+        # Singles may reuse the same fixtures as accas.
+        singles = [t for t in result.tickets if t.is_single]
+        assert len(singles) == 6
+        assert all(abs(t.stake_share - 1.0) < 1e-6 for t in singles)
 
     def test_product_odds_helper(self) -> None:
         assert product_odds([2.0, 2.0]) == 4.0
         assert product_odds([1.5, 1.5, 1.5]) == 3.375
 
-    def test_no_singles_ever(self, tmp_settings: Settings) -> None:
-        # Even with one price inside the upper band, singles are forbidden
+    def test_singles_enabled_by_default(self, tmp_settings: Settings) -> None:
         legs_src = [make_match("A1", "B1", "A1", 1.90, mid="m1")]
         result = evaluate_window(legs_src, tmp_settings)
+        assert result.status == "QUALIFY"
+        assert len(result.tickets) == 1
+        assert result.tickets[0].is_single
+
+    def test_place_clean_singles_off_still_requires_acca(
+        self, tmp_settings: Settings
+    ) -> None:
+        settings = tmp_settings.model_copy(update={"place_clean_singles": False})
+        legs_src = [make_match("A1", "B1", "A1", 1.90, mid="m1")]
+        result = evaluate_window(legs_src, settings)
         assert result.status == "PASS"
         assert result.tickets == []
+        assert "Fewer than 2" in result.reason
 
 
 class TestH2HFailClosedIntegration:

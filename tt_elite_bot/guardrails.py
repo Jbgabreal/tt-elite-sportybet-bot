@@ -190,6 +190,15 @@ class Guardrails:
     def _ticket_lock_keys(
         self, ticket: AccaTicket
     ) -> tuple[list[str], list[str], Optional[str]]:
+        """
+        Exact-duplicate locks keyed by bet type.
+
+        A placed single must not block that fixture inside an acca (and vice
+        versa). Only the identical single or identical acca leg-set collides.
+        """
+        bet_type = getattr(ticket, "bet_type", None) or (
+            "single" if len(ticket.legs) == 1 else "acca"
+        )
         match_ids = ticket.match_ids
         pairs = [
             (leg.match.player_a, leg.match.player_b) for leg in ticket.legs
@@ -197,8 +206,10 @@ class Guardrails:
         start_times = [leg.match.start_time or "" for leg in ticket.legs]
         start_key = "|".join(start_times) if any(start_times) else None
         keys = [
-            self.ledger.make_lock_key(match_ids, start_key),
-            self.ledger.make_lock_key(pairs, start_key),
+            self.ledger.make_lock_key(
+                match_ids, start_key, bet_type=bet_type
+            ),
+            self.ledger.make_lock_key(pairs, start_key, bet_type=bet_type),
         ]
         return keys, match_ids, start_key
 
@@ -261,7 +272,7 @@ class Guardrails:
           or hit a configured mid-band exclusion / banned short / ≥2.00
         - any leg drifted ≥ max_negative_drift vs the scanned qualified price
         - any leg odds <= banned_short_odds (1.35)
-        - total odds < min_total_odds (default min_acca_odds 3.00)
+        - total odds < min_total_odds (default min_acca_odds, usually 2.00)
         - stake mismatches planned stake
         - unexpected legs present / missing expected legs
 

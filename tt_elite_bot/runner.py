@@ -322,6 +322,9 @@ class Runner:
                 if code:
                     codes.append(code)
                 booking_odds = float(book.total_odds or ticket.total_odds)
+                bet_type = getattr(ticket, "bet_type", None) or (
+                    "single" if len(ticket.legs) == 1 else "acca"
+                )
                 self.ledger.record_open_ticket(
                     ticket_id,
                     booking_code=code,
@@ -331,6 +334,7 @@ class Runner:
                     scan_odds=ticket.total_odds,
                     booking_odds=booking_odds,
                     mode="dry_run",
+                    bet_type=bet_type,
                 )
                 self.ledger.increment_daily_bet(stake)
                 self.notifier.alert_booking(
@@ -389,6 +393,9 @@ class Runner:
                 if code:
                     codes.append(code)
                 booking_odds = float(ticket.total_odds)
+                bet_type = getattr(ticket, "bet_type", None) or (
+                    "single" if len(ticket.legs) == 1 else "acca"
+                )
                 self.ledger.record_open_ticket(
                     ticket_id,
                     booking_code=code,
@@ -398,6 +405,7 @@ class Runner:
                     scan_odds=ticket.total_odds,
                     booking_odds=booking_odds,
                     mode="live",
+                    bet_type=bet_type,
                 )
                 placed_ok = True
                 self.ledger.increment_daily_bet(stake)

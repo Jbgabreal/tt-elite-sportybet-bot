@@ -21,8 +21,9 @@ from tests.conftest import make_match
 
 
 def _leg(a: str, b: str, sel: str, odds: float, *, mid: str, gid: str) -> CleanLeg:
+    # Default kickoff stays inside the site-tz ±12h window (see conftest).
     return CleanLeg(
-        match=make_match(a, b, sel, odds, mid=mid, game_id=gid, start="18:00"),
+        match=make_match(a, b, sel, odds, mid=mid, game_id=gid),
         reason="ok",
         h2h_strong=True,
     )
@@ -89,7 +90,7 @@ class TestRebuildExclusionAndThreeFoldFallback:
         ]
         exclude = {legs[0].match_key, legs[1].match_key}
         tickets, available, _ = rebuild_tickets(
-            legs, tmp_settings, exclude_keys=exclude
+            legs, tmp_settings, exclude_keys=exclude, bet_type="acca"
         )
         assert all(leg.match_key not in exclude for leg in available)
         assert tickets  # Mucha 1.80 × Dytko 1.90 = 3.42
@@ -126,13 +127,16 @@ class TestRebuildExclusionAndThreeFoldFallback:
             _leg("E", "F", "E", 1.70, mid="m3", gid="303"),
             _leg("G", "H", "G", 1.85, mid="m4", gid="304"),
         ]
-        first = rebuild_tickets(legs, tmp_settings, exclude_keys=set())[0][0]
+        first = rebuild_tickets(
+            legs, tmp_settings, exclude_keys=set(), bet_type="acca"
+        )[0][0]
         sig = combo_signature(first)
         tickets, _, _ = rebuild_tickets(
             legs,
             tmp_settings,
             exclude_keys=set(),
             failed_combo_sigs={sig},
+            bet_type="acca",
         )
         assert all(combo_signature(t) != sig for t in tickets)
 

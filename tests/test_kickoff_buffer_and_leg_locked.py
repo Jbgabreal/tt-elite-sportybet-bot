@@ -339,14 +339,18 @@ class TestRebuildAfterLegLocked:
         settings = tmp_settings.model_copy(
             update={"min_minutes_to_start_for_placement": 0}
         )
+        # Kickoffs ~3h ahead so site-tz rollover never marks them started.
+        from tests.conftest import _default_test_kickoff
+
+        start = _default_test_kickoff()
         legs = [
-            _leg("Slawinski, K", "X", "Slawinski, K", 1.65, mid="m1", gid="15294", start="18:00"),
-            _leg("Piecowski, A", "Y", "Piecowski, A", 1.80, mid="m2", gid="2", start="18:00"),
-            _leg("Przewlocki, B", "Z", "Przewlocki, B", 1.90, mid="m3", gid="3", start="18:00"),
+            _leg("Slawinski, K", "X", "Slawinski, K", 1.65, mid="m1", gid="15294", start=start),
+            _leg("Piecowski, A", "Y", "Piecowski, A", 1.80, mid="m2", gid="2", start=start),
+            _leg("Przewlocki, B", "Z", "Przewlocki, B", 1.90, mid="m3", gid="3", start=start),
         ]
         exclude = {legs[0].match_key}
         tickets, available, _ = rebuild_tickets(
-            legs, settings, exclude_keys=exclude
+            legs, settings, exclude_keys=exclude, bet_type="acca"
         )
         assert all(leg.match.game_id != "15294" for leg in available)
         assert tickets

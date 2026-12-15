@@ -357,8 +357,8 @@ def format_scan_ticket_note(
         joined = ", ".join(codes)
         return f"Ticket this scan: booked/placed — {joined}"
     if status_u == "QUALIFY" and tickets:
-        base = f"Ticket this scan: formed ({tickets} acca"
-        base += "s)" if tickets != 1 else ")"
+        base = f"Ticket this scan: formed ({tickets} single/acca"
+        base += " tickets)" if tickets != 1 else " ticket)"
         return f"{base}" + (f" — {why}" if why else "")
     if status_u == "QUALIFY":
         return f"Ticket this scan: QUALIFY" + (f" — {why}" if why else "")
@@ -582,9 +582,17 @@ class TelegramNotifier:
     ) -> bool:
         """Booking Code + exact NGN stake at the top of qualifying alerts."""
         is_test = (kind or mode or "").strip().lower() == "test_single"
+        bet_type = getattr(ticket, "bet_type", None) or (
+            "single" if len(ticket.legs) == 1 else "acca"
+        )
         lines: list[str] = []
         if is_test:
             lines.append("<b>TEST SINGLE</b>")
+            lines.append("")
+        else:
+            lines.append(
+                f"<b>{'SINGLE' if bet_type == 'single' else 'ACCA'}</b>"
+            )
             lines.append("")
         lines.extend(
             [
@@ -594,7 +602,7 @@ class TelegramNotifier:
                     if is_test
                     else (
                         f"<b>STAKE: ₦{stake_ngn:,.2f}</b> "
-                        f"(risk share={ticket.stake_share:.0%})"
+                        f"(stake_pct of balance, floored ₦100)"
                     )
                 ),
                 "",
@@ -606,6 +614,7 @@ class TelegramNotifier:
                         f"{' (DRY-RUN — zero money placed)' if dry_run else ''}"
                     )
                 ),
+                f"Bet type: <code>{bet_type}</code>",
                 f"Total odds: <b>{ticket.total_odds:.2f}</b>",
                 f"Ticket: {ticket.label}",
                 "",

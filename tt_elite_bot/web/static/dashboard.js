@@ -18,6 +18,8 @@
     "auto-interval",
     "execution-mode",
     "stake-pct",
+    "min-acca-odds",
+    "place-clean-singles",
     "prefer-two-folds",
     "skip-open-bets",
     "chase-streaks",
@@ -64,11 +66,12 @@
   function renderAccas(accas) {
     const root = $("acca-list");
     if (!accas || !accas.length) {
-      root.innerHTML = `<div class="empty">No qualifying accas yet. Run Scan Now.</div>`;
+      root.innerHTML = `<div class="empty">No qualifying singles/accas yet. Run Scan Now.</div>`;
       return;
     }
     root.innerHTML = accas.map((a) => {
       const code = a.booking_code || "————";
+      const betType = (a.bet_type || (a.legs && a.legs.length === 1 ? "single" : "acca")).toUpperCase();
       const legs = a.legs.map((leg) => `
         <li>
           <div>
@@ -83,7 +86,7 @@
         <article class="acca-card" data-id="${escapeHtml(a.id)}">
           <div class="acca-head">
             <div>
-              <div class="code">${escapeHtml(code)}</div>
+              <div class="code"><span class="badge muted">${escapeHtml(betType)}</span> ${escapeHtml(code)}</div>
               <div class="meta">${escapeHtml(a.label)} · odds ${Number(a.total_odds).toFixed(2)} · stake ${naira(a.stake_ngn)}</div>
             </div>
             <div class="actions">
@@ -279,6 +282,12 @@
     $("execution-mode").value = settings.execution_mode;
     $("live-confirm-box").classList.toggle("on", settings.execution_mode === "live" && !settings.live_confirmed);
     $("stake-pct").value = settings.strategy.stake_pct;
+    if ($("min-acca-odds")) {
+      $("min-acca-odds").value = settings.strategy.min_acca_odds ?? 2.0;
+    }
+    if ($("place-clean-singles")) {
+      $("place-clean-singles").checked = settings.strategy.place_clean_singles !== false;
+    }
     $("prefer-two-folds").checked = !!settings.strategy.prefer_two_folds;
     if ($("skip-open-bets")) {
       $("skip-open-bets").checked = settings.strategy.skip_legs_in_open_bets !== false;
@@ -446,9 +455,14 @@
     } else {
       root.innerHTML = hist.tickets.slice(0, 12).map((t) => {
         const kind = t.kind || t.mode || "";
+        const betType = (t.bet_type || "").toLowerCase();
         const kindBadge = kind === "test_single"
           ? `<span class="badge muted">TEST SINGLE</span> `
-          : "";
+          : betType === "single"
+            ? `<span class="badge muted">SINGLE</span> `
+            : betType === "acca"
+              ? `<span class="badge muted">ACCA</span> `
+              : "";
         const legs = (t.legs || []).map((leg) => {
           const score = hist.scorelines.find((s) => s.match_id === leg.match_id);
           let scoreNote = "";
@@ -669,8 +683,11 @@
         same_day_hot_net_min: 2,
         fade_cold_opp_net_max: -2,
         same_day_form_fail_closed: true,
-        min_acca_odds: 3.0,
+        min_acca_odds: Number($("min-acca-odds") ? $("min-acca-odds").value : 2.0) || 2.0,
         preferred_acca_odds: 4.0,
+        place_clean_singles: $("place-clean-singles")
+          ? $("place-clean-singles").checked
+          : true,
         prefer_two_folds: $("prefer-two-folds").checked,
         skip_legs_in_open_bets: $("skip-open-bets") ? $("skip-open-bets").checked : true,
         max_acca_legs: 3,

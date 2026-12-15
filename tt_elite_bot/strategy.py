@@ -119,16 +119,25 @@ class CleanLeg:
         return match_key_for(self.match)
 
 
+BET_TYPE_SINGLE = "single"
+BET_TYPE_ACCA = "acca"
+
+
 @dataclass
 class AccaTicket:
     legs: list[CleanLeg]
     total_odds: float
-    stake_share: float  # fraction of the stake_pct risk budget, e.g. 0.5 / 0.5
+    stake_share: float  # fraction of the stake_pct risk budget (1.0 = full % stake)
     label: str = ""
+    bet_type: str = BET_TYPE_ACCA  # single | acca
 
     @property
     def match_ids(self) -> list[str]:
         return [leg.match_id for leg in self.legs]
+
+    @property
+    def is_single(self) -> bool:
+        return (self.bet_type or BET_TYPE_ACCA) == BET_TYPE_SINGLE
 
 
 @dataclass
@@ -1774,7 +1783,7 @@ def build_independent_accas(
 
     Tracks ``used_match_keys`` (game_id or sorted player pair) so two accas can
     never share a fixture — even if side ``match_id`` suffixes differ.
-    Split the stake_pct risk evenly across tickets when multiple are built.
+    Each acca is sized independently (stake_share=1.0) from current balance.
     """
     remaining = sorted(clean_legs, key=lambda leg: leg.odds)
     tickets: list[AccaTicket] = []
@@ -1830,11 +1839,48 @@ def build_independent_accas(
     if not tickets:
         return []
 
-    share = round(1.0 / len(tickets), 4)
+    # Each acca is sized independently from current balance (share=1.0).
     for i, ticket in enumerate(tickets):
-        ticket.stake_share = share
+        ticket.stake_share = 1.0
+        ticket.bet_type = BET_TYPE_ACCA
         ticket.label = f"acca-{i + 1}-of-{len(tickets)}"
     return tickets
+
+
+def build_clean_singles(
+    clean_legs: Sequence[CleanLeg],
+    settings: Settings,
+) -> list[AccaTicket]:
+    """One single ticket per clean placeable leg (full stake_pct each)."""
+    if not bool(getattr(settings, "place_clean_singles", True)):
+        return []
+    tickets: list[AccaTicket] = []
+    for i, leg in enumerate(clean_legs):
+        tickets.append(
+            AccaTicket(
+                legs=[leg],
+                total_odds=float(leg.odds),
+                stake_share=1.0,
+                label=f"single-{i + 1}-{leg.selection}",
+                bet_type=BET_TYPE_SINGLE,
+            )
+        )
+    return tickets
+
+
+def build_session_tickets(
+    clean_legs: Sequence[CleanLeg],
+    settings: Settings,
+) -> list[AccaTicket]:
+    """
+    Singles first (every clean leg), then independent accas (product ≥ min_acca_odds).
+
+    A leg may appear in both a single and an acca. Accas never share fixtures
+    with each other.
+    """
+    singles = build_clean_singles(clean_legs, settings)
+    accas = build_independent_accas(clean_legs, settings)
+    return list(singles) + list(accas)
 
 
 def _unique_match_legs(
@@ -2051,7 +2097,16 @@ def evaluate_window(
         h2h_client=h2h_client,
     )
 
-    if len(clean) < 2:
+    place_singles = bool(getattr(settings, "place_clean_singles", True))
+    if not clean:
+        return StrategyResult(
+            status="PASS",
+            clean_legs=clean,
+            rejected=rejected,
+            watch_list=watch_list,
+            reason="No clean legs qualify",
+        )
+    if not place_singles and len(clean) < 2:
         return StrategyResult(
             status="PASS",
             clean_legs=clean,
@@ -2065,7 +2120,20 @@ def evaluate_window(
     from tt_elite_bot.placement import filter_legs_ready_for_placement
 
     placeable = filter_legs_ready_for_placement(clean, settings)
-    if len(placeable) < 2:
+    if not placeable:
+        return StrategyResult(
+            status="PASS",
+            clean_legs=clean,
+            rejected=rejected,
+            watch_list=watch_list,
+            reason=(
+                f"No clean legs outside the "
+                f"{int(getattr(settings, 'min_minutes_to_start_for_placement', 2) or 2)}"
+                f"-minute kickoff buffer "
+                f"(0 placeable of {len(clean)} clean)"
+            ),
+        )
+    if not place_singles and len(placeable) < 2:
         return StrategyResult(
             status="PASS",
             clean_legs=clean,
@@ -2079,25 +2147,29 @@ def evaluate_window(
             ),
         )
 
-    tickets = build_independent_accas(placeable, settings)
+    tickets = build_session_tickets(placeable, settings)
     if not tickets:
-        combined = product_odds([leg.odds for leg in placeable])
+        combined = product_odds([leg.odds for leg in placeable]) if placeable else 0.0
         return StrategyResult(
             status="PASS",
             clean_legs=clean,
             rejected=rejected,
             watch_list=watch_list,
             reason=(
-                f"Clean legs combine to {combined:.2f} (< {settings.min_acca_odds:.2f}) "
-                "or no valid acca subset"
+                f"No singles/accas from {len(placeable)} placeable clean legs "
+                f"(combined={combined:.2f}, min_acca={settings.min_acca_odds:.2f})"
             ),
         )
 
+    n_singles = sum(1 for t in tickets if t.is_single)
+    n_accas = len(tickets) - n_singles
     return StrategyResult(
         status="QUALIFY",
         tickets=tickets,
         clean_legs=clean,
         rejected=rejected,
         watch_list=watch_list,
-        reason=f"{len(tickets)} independent acca(s) built from {len(clean)} clean legs",
+        reason=(
+            f"{n_singles} single(s) + {n_accas} acca(s) from {len(clean)} clean legs"
+        ),
     )
