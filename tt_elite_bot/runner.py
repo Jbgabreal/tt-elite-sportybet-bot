@@ -245,7 +245,18 @@ class Runner:
                 evaluated_legs=serialize_evaluated_legs(result),
                 source="cli",
             )
-            self.ledger.settle_outcomes_from_scorelines()
+            reopened = self.ledger.reopen_prematurely_settled_tickets(
+                settings=self.settings
+            )
+            for item in reopened:
+                logger.warning(
+                    "Reopened premature settlement: %s was %s at %s before kickoff %s",
+                    item.get("booking_code") or item.get("ticket_id"),
+                    item.get("result"),
+                    item.get("settled_at"),
+                    item.get("earliest_kickoff"),
+                )
+            self.ledger.settle_outcomes_from_scorelines(settings=self.settings)
         except Exception as exc:
             logger.warning("scan audit persistence failed: %s", exc)
 

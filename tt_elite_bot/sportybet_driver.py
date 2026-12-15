@@ -3442,40 +3442,89 @@ class SportyBetDriver:
     def _norm_name(value: str) -> str:
         return re.sub(r"[^a-z0-9]+", "", (value or "").lower())
 
+    @staticmethod
+    def _kickoff_hhmm(value: Optional[str]) -> str:
+        return (value or "").strip()[:5]
+
+    def _candidate_matches_open_leg(
+        self, leg: OpenBetLeg, cand: MatchCandidate
+    ) -> bool:
+        """
+        True when ``cand`` is the same fixture as open ``leg``.
+
+        Requires selection (or player) name match. When both sides have a
+        kickoff time and they differ, never match — that was the Glanowski
+        11:05 vs Schaniel 12:20 false block.
+        """
+        sel_n = self._norm_name(leg.selection)
+        if not sel_n:
+            return False
+        names = {
+            self._norm_name(cand.player_a),
+            self._norm_name(cand.player_b),
+            self._norm_name(cand.selection),
+        }
+        if sel_n not in names:
+            return False
+        # Player-pair agreement when the open card carried both names.
+        if leg.player_a and leg.player_b:
+            pair = {
+                self._norm_name(leg.player_a),
+                self._norm_name(leg.player_b),
+            }
+            cand_pair = {
+                self._norm_name(cand.player_a),
+                self._norm_name(cand.player_b),
+            }
+            if pair != cand_pair:
+                return False
+        leg_t = self._kickoff_hhmm(leg.start_time)
+        cand_t = self._kickoff_hhmm(
+            str(getattr(cand, "start_time", "") or "")
+        )
+        if leg_t and cand_t and leg_t != cand_t:
+            return False
+        return True
+
     def _match_open_legs_to_candidates(
         self,
         open_legs: list[OpenBetLeg],
         candidates: list[MatchCandidate],
     ) -> None:
-        """Stamp match_key onto open legs that match scan candidates."""
+        """
+        Stamp match_key onto open legs that match scan candidates.
+
+        Prefer game_id / exact kickoff. Never soft-match a same-name rematch
+        at a different kickoff — leave unmatched so the caller can use a
+        pair-key fallback without stamping an unrelated fixture id.
+        """
         for leg in open_legs:
-            sel_n = self._norm_name(leg.selection)
-            if not sel_n:
-                continue
-            best: Optional[MatchCandidate] = None
+            exact: list[MatchCandidate] = []
+            unknown_time: list[MatchCandidate] = []
             for cand in candidates:
-                names = {
-                    self._norm_name(cand.player_a),
-                    self._norm_name(cand.player_b),
-                    self._norm_name(cand.selection),
-                }
-                if sel_n not in names:
+                if not self._candidate_matches_open_leg(leg, cand):
                     continue
-                # Prefer kickoff-time agreement when both sides have a time.
-                if leg.start_time and cand.start_time:
-                    if leg.start_time.strip()[:5] != str(cand.start_time).strip()[:5]:
-                        # Soft mismatch — keep as candidate but prefer exact later.
-                        if best is None:
-                            best = cand
-                        continue
-                best = cand
-                break
-            if best is not None:
-                leg.match_key = match_key_for(best)
-                if not leg.player_a:
-                    leg.player_a = best.player_a
-                if not leg.player_b:
-                    leg.player_b = best.player_b
+                leg_t = self._kickoff_hhmm(leg.start_time)
+                cand_t = self._kickoff_hhmm(
+                    str(getattr(cand, "start_time", "") or "")
+                )
+                if leg_t and cand_t and leg_t == cand_t:
+                    exact.append(cand)
+                elif not leg_t or not cand_t:
+                    unknown_time.append(cand)
+            pool = exact or unknown_time
+            if not pool:
+                continue
+            # Prefer a candidate that already carries a SportyBet game_id.
+            best = next(
+                (c for c in pool if getattr(c, "game_id", None)),
+                pool[0],
+            )
+            leg.match_key = match_key_for(best)
+            if not leg.player_a:
+                leg.player_a = best.player_a
+            if not leg.player_b:
+                leg.player_b = best.player_b
 
     def _read_booking_code(self) -> str:
         """

@@ -13,7 +13,7 @@ from typing import Any, Callable, Optional
 from tt_elite_bot.config import ExecutionMode, Settings, load_settings
 from tt_elite_bot.guardrails import Guardrails
 from tt_elite_bot.h2h import H2HClient
-from tt_elite_bot.ledger import Ledger
+from tt_elite_bot.ledger import Ledger, acca_block_expires_at
 from tt_elite_bot.notifier import (
     TelegramNotifier,
     format_site_iso,
@@ -51,6 +51,8 @@ from tt_elite_bot.sportybet_driver import (
     humanize_playwright_error,
 )
 from tt_elite_bot.strategy import (
+    BET_TYPE_ACCA,
+    BET_TYPE_SINGLE,
     AccaTicket,
     CleanLeg,
     MatchCandidate,
@@ -1039,6 +1041,57 @@ class DashboardService:
                 return False
         return bool(ticket.legs)
 
+    def _block_acca_legs(
+        self,
+        ticket: AccaTicket,
+        *,
+        booking_code: str = "",
+        source: str = "placed_acca",
+        conflict_bucket: Optional[set[str]] = None,
+    ) -> None:
+        """
+        Persist per-leg acca blocks so a fixture in an open/unsettled acca
+        cannot enter another acca on a later scan (singles stay eligible).
+        """
+        settings = self.effective_settings()
+        code = (booking_code or "").strip() or "unknown"
+        for leg in ticket.legs:
+            if conflict_bucket is not None:
+                conflict_bucket.add(leg.match_key)
+            expires = acca_block_expires_at(
+                getattr(leg.match, "start_time", None),
+                settings=settings,
+            )
+            self.ledger.add_leg_block(
+                leg.match_key,
+                reason=f"Open acca {code}: {leg.selection}",
+                source=source,
+                expires_at=expires,
+                bet_type=BET_TYPE_ACCA,
+            )
+            self.ledger.log_activity(
+                f"Acca excluded: {leg.selection} (open acca {code})",
+                level="info",
+                category="place",
+            )
+
+    def _log_acca_block_exclusions(self, exclude_keys: set[str]) -> None:
+        """Log typed acca blocks that will keep legs out of this rebuild."""
+        if not exclude_keys:
+            return
+        for row in self.ledger.get_leg_blocks():
+            if (row.get("bet_type") or "").strip().lower() != BET_TYPE_ACCA:
+                continue
+            mk = str(row.get("match_key") or "")
+            if mk not in exclude_keys:
+                continue
+            reason = str(row.get("reason") or "open acca")
+            self.ledger.log_activity(
+                f"Acca excluded: {mk} ({reason})",
+                level="info",
+                category="place",
+            )
+
     def _alert_placement(
         self,
         *,
@@ -1686,6 +1739,7 @@ class DashboardService:
             )
             exclude |= acca_conflicts
             # Open singles must NOT exclude legs from accas.
+            self._log_acca_block_exclusions(exclude)
             failed_sigs = self.ledger.get_failed_combo_signatures()
             tickets, available, _ = rebuild_tickets(
                 clean_legs,
@@ -1725,9 +1779,14 @@ class DashboardService:
             placed_out.append(acca_out)
             if acca_out.placed:
                 placed_any = True
-                # Accas never reuse a fixture in the same scan.
-                for leg in ticket.legs:
-                    acca_conflicts.add(leg.match_key)
+                # Persist acca leg blocks so later scans cannot reuse these
+                # fixtures in another acca (singles remain eligible).
+                self._block_acca_legs(
+                    ticket,
+                    booking_code=acca_out.booking_code or "",
+                    source="placed_acca",
+                    conflict_bucket=acca_conflicts,
+                )
                 continue
             if _handle_failure(ticket, acca_out, meta, bet_type=BET_TYPE_ACCA):
                 last_reason = (
@@ -1889,8 +1948,36 @@ class DashboardService:
                                     bet_type="single",
                                 )
                             else:
-                                # Acca open bets: remember exact combo only via
-                                # fingerprint; do not exclude legs from singles.
+                                # Acca open bets: block each leg for further
+                                # accas (not singles), and remember the combo
+                                # fingerprint for exact-ticket dedupe.
+                                code = (
+                                    getattr(ob, "ticket_fingerprint", "") or ""
+                                ).strip() or "open"
+                                expires_acca = (
+                                    acca_block_expires_at(
+                                        ob.start_time,
+                                        settings=settings,
+                                    )
+                                    or expires
+                                )
+                                self.ledger.add_leg_block(
+                                    key,
+                                    reason=(
+                                        f"Open acca {code}: {ob.selection}"
+                                    ),
+                                    source="open_bet",
+                                    expires_at=expires_acca,
+                                    bet_type=BET_TYPE_ACCA,
+                                )
+                                self.ledger.log_activity(
+                                    (
+                                        f"Acca excluded: {ob.selection} "
+                                        f"(open acca {code})"
+                                    ),
+                                    level="info",
+                                    category="scan",
+                                )
                                 fp = getattr(ob, "ticket_fingerprint", "") or ""
                                 if fp:
                                     self.ledger.remember_failed_combo(
@@ -1976,6 +2063,7 @@ class DashboardService:
                             bet_type=BET_TYPE_ACCA
                         )
                     )
+                    self._log_acca_block_exclusions(acca_exclude)
                     failed_sigs = self.ledger.get_failed_combo_signatures()
                     dry_tickets: list[AccaTicket] = []
                     if bool(getattr(settings, "place_clean_singles", True)):
@@ -1997,6 +2085,17 @@ class DashboardService:
                     dry_tickets.extend(acca_tickets)
                     balance_now = float(bal.available_ngn)
                     for ticket in dry_tickets:
+                        bet_type_peek = getattr(ticket, "bet_type", None) or (
+                            "single" if len(ticket.legs) == 1 else "acca"
+                        )
+                        if bet_type_peek == BET_TYPE_ACCA and any(
+                            leg.match_key in acca_exclude for leg in ticket.legs
+                        ):
+                            continue
+                        if bet_type_peek == BET_TYPE_SINGLE and any(
+                            leg.match_key in single_exclude for leg in ticket.legs
+                        ):
+                            continue
                         try:
                             snap = driver.read_balance_and_bets(navigate=False)
                             balance_now = float(
@@ -2030,8 +2129,12 @@ class DashboardService:
                                     bet_type=BET_TYPE_SINGLE,
                                 )
                         elif bet_type == BET_TYPE_ACCA and acca_out.booking_code:
-                            for leg in ticket.legs:
-                                acca_exclude.add(leg.match_key)
+                            self._block_acca_legs(
+                                ticket,
+                                booking_code=acca_out.booking_code or "",
+                                source="placed_acca",
+                                conflict_bucket=acca_exclude,
+                            )
 
                     if accas:
                         status = "QUALIFY"
@@ -2079,7 +2182,25 @@ class DashboardService:
                 )
                 # Best-effort outcome backfill from today's PongData scorelines.
                 try:
-                    settled = self.ledger.settle_outcomes_from_scorelines()
+                    # One-time correction for tickets settled from earlier
+                    # same-pair rematches before their own kickoff.
+                    reopened = self.ledger.reopen_prematurely_settled_tickets(
+                        settings=settings
+                    )
+                    for item in reopened:
+                        self.ledger.log_activity(
+                            (
+                                "Reopened premature settlement: "
+                                f"{item.get('booking_code') or item.get('ticket_id')} "
+                                f"was {item.get('result')} at {item.get('settled_at')} "
+                                f"before kickoff {item.get('earliest_kickoff')}"
+                            ),
+                            level="warning",
+                            category="settle",
+                        )
+                    settled = self.ledger.settle_outcomes_from_scorelines(
+                        settings=settings
+                    )
                     if settled.get("scan_legs") or settled.get("tickets"):
                         self.ledger.log_activity(
                             (
@@ -2965,11 +3086,28 @@ class DashboardService:
 
     def settle_outcomes(self) -> MessageOut:
         """Run PongData/scoreline outcome backfill for today's legs/tickets."""
-        result = self.ledger.settle_outcomes_from_scorelines()
+        settings = self.effective_settings()
+        reopened = self.ledger.reopen_prematurely_settled_tickets(
+            settings=settings
+        )
+        for item in reopened:
+            self.ledger.log_activity(
+                (
+                    "Reopened premature settlement: "
+                    f"{item.get('booking_code') or item.get('ticket_id')} "
+                    f"was {item.get('result')} at {item.get('settled_at')} "
+                    f"before kickoff {item.get('earliest_kickoff')}"
+                ),
+                level="warning",
+                category="settle",
+            )
+        result = self.ledger.settle_outcomes_from_scorelines(settings=settings)
         msg = (
             f"Settled scan_legs={result.get('scan_legs', 0)} "
             f"tickets={result.get('tickets', 0)}"
         )
+        if reopened:
+            msg += f"; reopened_premature={len(reopened)}"
         self.ledger.log_activity(msg, category="settle")
         return MessageOut(ok=True, message=msg)
 
