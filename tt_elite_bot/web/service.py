@@ -3251,6 +3251,8 @@ class DashboardService:
                     owned_driver = True
                 reader = getattr(active, "read_bet_history_tickets", None)
                 if callable(reader):
+                    from tt_elite_bot.bet_history import ticket_display_label
+
                     open_locals = [
                         t
                         for t in self.ledger.list_tickets(limit=200)
@@ -3260,8 +3262,8 @@ class DashboardService:
                         (
                             "SportyBet Bet History pass starting: "
                             f"open_locals={len(open_locals)} "
-                            f"codes="
-                            f"{[t.get('booking_code') or t.get('ticket_id') for t in open_locals[:12]]}"
+                            f"labels="
+                            f"{[ticket_display_label(t) for t in open_locals[:12]]}"
                         ),
                         category="settle",
                     )

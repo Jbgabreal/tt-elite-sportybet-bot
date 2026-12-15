@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
 import unicodedata
@@ -12,6 +13,8 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional, Sequence
+
+logger = logging.getLogger(__name__)
 
 # Scoreline may arrive slightly before wall-clock kickoff; still require it not
 # come from an earlier same-day rematch.
@@ -587,6 +590,7 @@ class Ledger:
             self._ensure_column(conn, "leg_scorelines", "match_time", "TEXT")
             self._backfill_tournament_tags(conn)
             self._backfill_scoreline_first_seen(conn)
+            self._clear_sportybet_ticket_ids_matching_leg_game_ids(conn)
 
     @staticmethod
     def _ensure_column(
@@ -642,6 +646,62 @@ class Ledger:
             WHERE first_seen_at IS NULL OR TRIM(first_seen_at) = ''
             """
         )
+
+    @staticmethod
+    def _clear_sportybet_ticket_ids_matching_leg_game_ids(
+        conn: sqlite3.Connection,
+    ) -> None:
+        """
+        One-time cleanup: NULL ``sportybet_ticket_id`` when it equals a leg
+        fixture/game id (bad post-place capture from listing ``ID: NNNN``).
+        """
+        cols = {
+            str(row[1])
+            for row in conn.execute("PRAGMA table_info(tickets)").fetchall()
+        }
+        if "sportybet_ticket_id" not in cols:
+            return
+        from tt_elite_bot.bet_history import game_id_from_leg_payload
+
+        rows = conn.execute(
+            """
+            SELECT ticket_id, sportybet_ticket_id, legs_json
+            FROM tickets
+            WHERE sportybet_ticket_id IS NOT NULL
+              AND TRIM(sportybet_ticket_id) != ''
+            """
+        ).fetchall()
+        cleared = 0
+        for row in rows:
+            sb = str(row["sportybet_ticket_id"] or "").strip()
+            if not sb:
+                continue
+            try:
+                legs = json.loads(row["legs_json"] or "[]")
+            except Exception:
+                legs = []
+            game_ids: set[str] = set()
+            for leg in legs if isinstance(legs, list) else []:
+                if not isinstance(leg, dict):
+                    continue
+                gid = game_id_from_leg_payload(leg)
+                if gid:
+                    game_ids.add(gid)
+            if sb in game_ids:
+                conn.execute(
+                    """
+                    UPDATE tickets
+                    SET sportybet_ticket_id = NULL
+                    WHERE ticket_id = ?
+                    """,
+                    (row["ticket_id"],),
+                )
+                cleared += 1
+        if cleared:
+            logger.info(
+                "Cleared %d sportybet_ticket_id values that matched leg game ids",
+                cleared,
+            )
 
     # --- meta / kill switch / consecutive losses ---
 
