@@ -108,7 +108,7 @@ class TestMatchRowParsing:
 
         driver._page = FakePage()
         driver.assert_session_ok = lambda: None  # type: ignore[method-assign]
-        driver.goto_tournament = lambda: None  # type: ignore[method-assign]
+        driver.goto_tournament = lambda *a, **k: None  # type: ignore[method-assign]
         driver.screenshot = lambda label: tmp_settings.artifacts_dir / "x.png"  # type: ignore[method-assign]
 
         cands = driver.scrape_upcoming_matches()
@@ -435,7 +435,7 @@ class TestBookingCodeNoStake:
         stake_calls: list[float] = []
 
         driver.assert_session_ok = lambda: None  # type: ignore[method-assign]
-        driver.goto_tournament = lambda: None  # type: ignore[method-assign]
+        driver.goto_tournament = lambda *a, **k: None  # type: ignore[method-assign]
         driver.ensure_on_tt_elite_page = lambda *, force=False: None  # type: ignore[method-assign]
         driver.clear_betslip = lambda *a, **k: 0  # type: ignore[method-assign]
         driver._close_booking_modal = lambda *a, **k: True  # type: ignore[method-assign]

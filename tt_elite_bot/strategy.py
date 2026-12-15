@@ -62,6 +62,8 @@ class MatchCandidate:
     market: str = "match_winner"
     game_id: Optional[str] = None
     side_index: int = 0  # 0 = Home (Winner button 1), 1 = Away (Winner button 2)
+    tournament_id: str = ""
+    tournament_name: str = ""
 
 
 def match_key_for(match: MatchCandidate) -> str:
@@ -130,6 +132,8 @@ class AccaTicket:
     stake_share: float  # fraction of the stake_pct risk budget (1.0 = full % stake)
     label: str = ""
     bet_type: str = BET_TYPE_ACCA  # single | acca
+    tournament_id: str = ""
+    tournament_name: str = ""
 
     @property
     def match_ids(self) -> list[str]:
@@ -138,6 +142,19 @@ class AccaTicket:
     @property
     def is_single(self) -> bool:
         return (self.bet_type or BET_TYPE_ACCA) == BET_TYPE_SINGLE
+
+    def ensure_tournament_tag(self) -> tuple[str, str]:
+        """Derive mixed / single-tournament tag from legs; cache on the ticket."""
+        if self.tournament_id and self.tournament_name:
+            return self.tournament_id, self.tournament_name
+        from tt_elite_bot.tournaments import tag_from_tournament_ids
+
+        tid, tname = tag_from_tournament_ids(
+            [getattr(leg.match, "tournament_id", "") for leg in self.legs]
+        )
+        self.tournament_id = tid
+        self.tournament_name = tname
+        return tid, tname
 
 
 @dataclass
@@ -1844,6 +1861,7 @@ def build_independent_accas(
         ticket.stake_share = 1.0
         ticket.bet_type = BET_TYPE_ACCA
         ticket.label = f"acca-{i + 1}-of-{len(tickets)}"
+        ticket.ensure_tournament_tag()
     return tickets
 
 
@@ -1856,15 +1874,15 @@ def build_clean_singles(
         return []
     tickets: list[AccaTicket] = []
     for i, leg in enumerate(clean_legs):
-        tickets.append(
-            AccaTicket(
-                legs=[leg],
-                total_odds=float(leg.odds),
-                stake_share=1.0,
-                label=f"single-{i + 1}-{leg.selection}",
-                bet_type=BET_TYPE_SINGLE,
-            )
+        ticket = AccaTicket(
+            legs=[leg],
+            total_odds=float(leg.odds),
+            stake_share=1.0,
+            label=f"single-{i + 1}-{leg.selection}",
+            bet_type=BET_TYPE_SINGLE,
         )
+        ticket.ensure_tournament_tag()
+        tickets.append(ticket)
     return tickets
 
 
@@ -1970,6 +1988,8 @@ def serialize_evaluated_legs(result: StrategyResult) -> list[dict]:
                 "form_note": form_note,
                 "non_odds_reason": non_odds_reason,
                 "clean_outside_sweet_spot": 1 if clean_outside_sweet_spot else 0,
+                "tournament_id": getattr(match, "tournament_id", "") or "",
+                "tournament_name": getattr(match, "tournament_name", "") or "",
             }
         )
 

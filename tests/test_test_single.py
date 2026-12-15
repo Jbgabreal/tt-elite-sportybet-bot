@@ -24,11 +24,16 @@ def test_single_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("USER_DATA_DIR", str(tmp_path / "profile"))
     monkeypatch.setenv("ARTIFACTS_DIR", str(tmp_path / "artifacts"))
     monkeypatch.setenv("MODE", "live")
+    # Pin odds band so env MAX_LEG_ODDS=2.15 cannot widen the sweet spot.
+    monkeypatch.delenv("MAX_LEG_ODDS", raising=False)
+    monkeypatch.delenv("MIN_LEG_ODDS", raising=False)
     settings = load_settings(
         sqlite_path=tmp_path / "api.db",
         user_data_dir=tmp_path / "profile",
         artifacts_dir=tmp_path / "artifacts",
         mode="live",
+        min_leg_odds=1.45,
+        max_leg_odds=1.99,
         telegram_bot_token="",
         telegram_chat_id="",
         site_timezone="America/Toronto",

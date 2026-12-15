@@ -53,12 +53,16 @@ def test_default_mode_is_dry_run(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("MODE", raising=False)
     # Isolate from Bukola's runtime .env (STAKE_PCT=0.05 etc.).
     monkeypatch.delenv("STAKE_PCT", raising=False)
+    monkeypatch.delenv("MAX_LEG_ODDS", raising=False)
+    monkeypatch.delenv("MIN_LEG_ODDS", raising=False)
     monkeypatch.setenv("SQLITE_PATH", str(tmp_path / "x.db"))
     monkeypatch.setenv("USER_DATA_DIR", str(tmp_path / "p"))
     monkeypatch.setenv("ARTIFACTS_DIR", str(tmp_path / "a"))
     s = load_settings(
         stake_pct=0.025,
         mode="dry_run",
+        max_leg_odds=1.99,
+        min_leg_odds=1.45,
         sqlite_path=tmp_path / "x.db",
         user_data_dir=tmp_path / "p",
         artifacts_dir=tmp_path / "a",
@@ -68,6 +72,7 @@ def test_default_mode_is_dry_run(tmp_path: Path, monkeypatch) -> None:
     assert s.max_consecutive_losses == 5
     assert s.min_leg_odds == 1.45
     assert s.max_leg_odds == 1.99
+    assert s.tournament_ids == ["36377", "32129"]
     assert s.excluded_odds_min == 0.0
     assert s.excluded_odds_max == -1.0
     assert s.max_negative_drift == 0.08

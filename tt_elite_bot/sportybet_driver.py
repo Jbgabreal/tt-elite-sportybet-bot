@@ -33,6 +33,13 @@ from tt_elite_bot.strategy import (
     live_odds_rejection_reason,
     match_key_for,
 )
+from tt_elite_bot.tournaments import (
+    DEFAULT_TOURNAMENT_IDS,
+    normalize_tournament_id,
+    tournament_listing_url,
+    tournament_name_for,
+    tournament_refs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -417,8 +424,15 @@ class SportyBetDriver:
 
     @property
     def tt_elite_url(self) -> str:
-        """Canonical SportyBet TT Elite Series URL from settings."""
+        """Primary SportyBet tournament listing URL (first configured id)."""
+        ids = list(getattr(self.settings, "tournament_ids", None) or [])
+        if ids:
+            return tournament_listing_url(ids[0])
         return self.settings.sportybet_url
+
+    def _configured_tournament_ids(self) -> list[str]:
+        ids = list(getattr(self.settings, "tournament_ids", None) or [])
+        return ids or list(DEFAULT_TOURNAMENT_IDS)
 
     def _page_url(self) -> str:
         try:
@@ -427,19 +441,20 @@ class SportyBetDriver:
             return ""
 
     def _is_on_tt_elite_page(self, url: Optional[str] = None) -> bool:
-        """True when the browser is on the SportyBet TT Elite tournament page."""
+        """True when the browser is on any configured TT tournament listing."""
         current = (url if url is not None else self._page_url()).lower()
         if "sportybet.com" not in current:
             return False
-        # Accept the configured tournament path, or the TT Elite category/tournament
-        # fragments SportyBet uses for this series.
         target = (self.tt_elite_url or "").lower()
         if target and target.rstrip("/") in current.rstrip("/"):
             return True
-        return (
-            "tabletennis" in current.replace("_", "").replace("-", "")
-            and ("36377" in current or "sr:tournament:36377" in current)
-        )
+        flattened = current.replace("_", "").replace("-", "")
+        if "tabletennis" not in flattened:
+            return False
+        for tid in self._configured_tournament_ids():
+            if tid and tid in current:
+                return True
+        return False
 
     def _wait_for_match_rows(self, *, timeout_ms: float = 12_000) -> int:
         """Wait until at least one match row is present; return the row count."""
@@ -455,9 +470,10 @@ class SportyBetDriver:
             time.sleep(0.25)
         return last_count
 
-    def goto_tournament(self) -> None:
-        """Navigate to the configured TT Elite Series URL and wait for match rows."""
-        self.page.goto(self.tt_elite_url, wait_until="domcontentloaded")
+    def goto_tournament(self, url: Optional[str] = None) -> None:
+        """Navigate to a tournament listing URL and wait for match rows."""
+        target = (url or self.tt_elite_url).strip()
+        self.page.goto(target, wait_until="domcontentloaded")
         time.sleep(1.0)
         rows = self._wait_for_match_rows(timeout_ms=12_000)
         if rows <= 0:
@@ -467,14 +483,14 @@ class SportyBetDriver:
 
     def ensure_on_tt_elite_page(self, *, force: bool = False) -> None:
         """
-        Guarantee the main Playwright page is on the TT Elite Series listing.
+        Guarantee the main Playwright page is on a configured TT listing.
 
         H2H rendered fetches and Bet History checks can leave the shared page on
         another URL. Call this at the start of booking / place flows.
         """
         if force or not self._is_on_tt_elite_page():
             logger.info(
-                "Navigating back to TT Elite page (was %s)",
+                "Navigating back to TT tournament page (was %s)",
                 self._page_url() or "<unknown>",
             )
             self.goto_tournament()
@@ -482,7 +498,7 @@ class SportyBetDriver:
         # Already on the right host/path — still wait for rows if the SPA is empty.
         if self.page.locator(self.selectors.match_row).count() <= 0:
             logger.info(
-                "TT Elite URL loaded but match rows missing; reloading (%s)",
+                "Tournament URL loaded but match rows missing; reloading (%s)",
                 self._page_url(),
             )
             self.goto_tournament()
@@ -1009,9 +1025,49 @@ class SportyBetDriver:
         return None, None
 
     def scrape_upcoming_matches(self) -> list[MatchCandidate]:
-        self.goto_tournament()
+        """
+        Scrape each configured tournament URL separately and merge candidates.
+
+        Per-tournament navigation keeps ``tournament_id`` / ``tournament_name``
+        reliable (combined SportyBet URLs do not expose which series a row is).
+        """
+        self.assert_session_ok()
+        refs = tournament_refs(self._configured_tournament_ids())
+        merged: list[MatchCandidate] = []
+        seen: set[tuple[str, int]] = set()
+        for ref in refs:
+            logger.info(
+                "Scraping %s (%s)", ref.tournament_name, ref.tournament_id
+            )
+            batch = self._scrape_tournament_listing(
+                url=ref.url,
+                tournament_id=ref.tournament_id,
+                tournament_name=ref.tournament_name,
+            )
+            for cand in batch:
+                key = (
+                    str(cand.game_id or cand.match_id).strip().lower(),
+                    int(cand.side_index),
+                )
+                if key in seen:
+                    continue
+                seen.add(key)
+                merged.append(cand)
+        self.screenshot("scrape_upcoming")
+        return merged
+
+    def _scrape_tournament_listing(
+        self,
+        *,
+        url: str,
+        tournament_id: str,
+        tournament_name: str,
+    ) -> list[MatchCandidate]:
+        self.goto_tournament(url)
         self.assert_session_ok()
 
+        tid = normalize_tournament_id(tournament_id) or tournament_id
+        tname = tournament_name or tournament_name_for(tid)
         candidates: list[MatchCandidate] = []
         rows = self.page.locator(self.selectors.match_row)
         count = min(rows.count(), 80)
@@ -1089,6 +1145,8 @@ class SportyBetDriver:
                         start_time=start_time,
                         game_id=game_id,
                         side_index=0,
+                        tournament_id=tid,
+                        tournament_name=tname,
                     )
                 )
                 candidates.append(
@@ -1101,13 +1159,14 @@ class SportyBetDriver:
                         start_time=start_time,
                         game_id=game_id,
                         side_index=1,
+                        tournament_id=tid,
+                        tournament_name=tname,
                     )
                 )
             except Exception as exc:
                 logger.debug("Skipping row %s: %s", i, exc)
                 continue
 
-        self.screenshot("scrape_upcoming")
         return candidates
 
     # --- betslip hygiene ---

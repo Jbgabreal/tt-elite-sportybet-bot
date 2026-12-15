@@ -440,13 +440,20 @@ def format_clean_leg_block(
     tz: Optional[tzinfo] = None,
     now: Optional[datetime] = None,
 ) -> str:
+    tname = (getattr(leg.match, "tournament_name", "") or "").strip()
     lines = [
         f"• {leg.match.player_a} v {leg.match.player_b}",
         f"  {leg.selection} @ {leg.odds:.2f}",
-        f"  {format_kickoff_line(leg.match.start_time, settings=settings, tz=tz, now=now)}",
-        f"  {format_h2h_summary(leg)}",
-        f"  {format_same_day_net(leg)}",
     ]
+    if tname:
+        lines.append(f"  {tname}")
+    lines.extend(
+        [
+            f"  {format_kickoff_line(leg.match.start_time, settings=settings, tz=tz, now=now)}",
+            f"  {format_h2h_summary(leg)}",
+            f"  {format_same_day_net(leg)}",
+        ]
+    )
     if leg.fade_cold_opp:
         lines.append("  FADE COLD OPP")
     return "\n".join(lines)
@@ -727,6 +734,13 @@ class TelegramNotifier:
                 f"Bet type: <code>{bet_type}</code>",
                 f"Total odds: <b>{ticket.total_odds:.2f}</b>",
                 f"Ticket: {ticket.label}",
+            ]
+        )
+        tid, tname = ticket.ensure_tournament_tag()
+        if tname:
+            lines.append(f"Tournament: <b>{tname}</b> (<code>{tid}</code>)")
+        lines.extend(
+            [
                 (
                     "Time: "
                     + format_site_timestamp(
@@ -740,9 +754,13 @@ class TelegramNotifier:
             ]
         )
         for leg in ticket.legs:
+            t_suffix = ""
+            leg_tname = (getattr(leg.match, "tournament_name", "") or "").strip()
+            if leg_tname and (tid == "mixed" or len(ticket.legs) > 1):
+                t_suffix = f" · {leg_tname}"
             lines.append(
                 f"• {leg.selection} @ {leg.odds:.2f} "
-                f"({leg.match.player_a} vs {leg.match.player_b})"
+                f"({leg.match.player_a} vs {leg.match.player_b}){t_suffix}"
             )
         return self.send("\n".join(lines))
 
