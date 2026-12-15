@@ -35,6 +35,10 @@ REASON_PASS_EXCLUDED = "PASS_EXCLUDED"
 REASON_PAUSED = "PAUSED"
 REASON_PLACE_FAILED = "PLACE_FAILED"
 REASON_ROW_NOT_FOUND = "ROW_NOT_FOUND"
+REASON_TRANSIENT = "TRANSIENT"
+
+# Soft-fail cap: first failure + one next-scan retry, then day-block.
+TRANSIENT_SOFT_FAIL_LIMIT = 2
 
 # Drop + rebuild without counting toward infra backoff.
 _REBUILD_LEG_CODES = frozenset({REASON_LEG_LOCKED, REASON_TOO_CLOSE, REASON_LEG_CONFLICT})
@@ -55,6 +59,20 @@ _INFRA_PATTERNS: tuple[tuple[str, str], ...] = (
     (REASON_INFRA_STUCK_SLIP, r"clear SportyBet betslip|betslip.*remaining|stuck slip"),
     (REASON_INFRA_BUTTON, r"Place/Confirm button not found|button not found"),
     (REASON_INFRA_LEG_COUNT, r"leg count mismatch|click count"),
+)
+
+# Browser/scan/network interruptions — retry next scan; never day-lock on first hit.
+_TRANSIENT_PATTERNS: tuple[str, ...] = (
+    r"target (page|context|browser).{0,40}closed",
+    r"(page|context|browser).{0,20}has been closed",
+    r"browser window was closed",
+    r"scan (was )?(cancelled|canceled|stopped)",
+    r"(cancelled|canceled|stopped) scan",
+    r"execution context was destroyed",
+    r"timeout|timed out|TimeoutError",
+    r"navigation (failed|error)|net::ERR_|Page\.goto|goto.*failed",
+    r"Stake input did not accept",
+    r"Stake input not found",
 )
 
 
@@ -99,6 +117,8 @@ def classify_place_failure(reason: str) -> str:
         return REASON_ODDS_DRIFT
     if "duplicate" in lower and "lock" in lower:
         return REASON_DUPLICATE_LOCK
+    if is_transient_failure_text(text):
+        return REASON_TRANSIENT
     for code, pattern in _INFRA_PATTERNS:
         if re.search(pattern, text, flags=re.I):
             return code
@@ -118,8 +138,31 @@ def is_row_not_found_failure(reason: str) -> bool:
     return "row_found=false" in (reason or "").lower()
 
 
+def is_transient_failure_text(reason: str) -> bool:
+    """True when free-text looks like a browser/scan/network interruption."""
+    text = (reason or "").strip()
+    if not text:
+        return False
+    return any(re.search(p, text, flags=re.I) for p in _TRANSIENT_PATTERNS)
+
+
 def is_infrastructure_failure(reason_code: str) -> bool:
     return reason_code.startswith("INFRA_")
+
+
+def is_transient_place_failure(reason_code: str, detail: str = "") -> bool:
+    """
+    True when the failure should not day-lock the combo on first hit.
+
+    Covers explicit TRANSIENT codes, infrastructure errors, and free-text
+    matches (browser closed, cancelled scan, timeouts, stake accept miss).
+    """
+    code = (reason_code or "").strip().upper()
+    if code == REASON_TRANSIENT or is_infrastructure_failure(code):
+        return True
+    if is_row_not_found_failure(detail):
+        return True
+    return is_transient_failure_text(detail or "")
 
 
 def is_rebuildable_leg_failure(reason_code: str) -> bool:
