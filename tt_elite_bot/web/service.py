@@ -65,6 +65,7 @@ from tt_elite_bot.strategy import (
     evaluate_window,
     live_odds_rejection_reason,
     match_key_for,
+    match_key_from_leg_payload,
     serialize_evaluated_legs,
     serialize_rejected_dict,
 )
@@ -1078,6 +1079,61 @@ class DashboardService:
                 category="place",
             )
 
+    def _seed_open_acca_blocks_from_tickets(self) -> int:
+        """
+        Seed ``open_bet`` acca blocks from our own open tickets.
+
+        Covers tickets placed before a deploy (e.g. T8050N) when Bet History
+        scrape misses or mis-pairs legs. Each leg is keyed by its own
+        ``game_id`` / fixture id — never by cross-card name pairs.
+        """
+        settings = self.effective_settings()
+        seeded = 0
+        for ticket in self.ledger.list_tickets(limit=200):
+            if str(ticket.get("status") or "").strip().lower() != "open":
+                continue
+            legs = list(ticket.get("legs") or [])
+            kind = str(ticket.get("bet_type") or "").strip().lower()
+            if not kind:
+                kind = "single" if len(legs) <= 1 else BET_TYPE_ACCA
+            if kind != BET_TYPE_ACCA or len(legs) < 2:
+                continue
+            code = (
+                str(ticket.get("booking_code") or "").strip()
+                or str(ticket.get("ticket_id") or "").strip()
+                or "ticket"
+            )
+            for leg in legs:
+                if not isinstance(leg, dict):
+                    continue
+                key = match_key_from_leg_payload(leg)
+                if not key:
+                    continue
+                selection = str(leg.get("selection") or "").strip() or key
+                expires = acca_block_expires_at(
+                    leg.get("start_time"),
+                    settings=settings,
+                )
+                self.ledger.add_leg_block(
+                    key,
+                    reason=f"Open acca {code}: {selection}",
+                    source="open_bet",
+                    expires_at=expires,
+                    bet_type=BET_TYPE_ACCA,
+                )
+                self.ledger.log_activity(
+                    f"Acca excluded: {selection} (open ticket {code})",
+                    level="info",
+                    category="scan",
+                )
+                seeded += 1
+        if seeded:
+            self.ledger.log_activity(
+                f"Seeded {seeded} open-acca block(s) from tickets table",
+                category="scan",
+            )
+        return seeded
+
     def _log_acca_block_exclusions(self, exclude_keys: set[str]) -> None:
         """Log typed acca blocks that will keep legs out of this rebuild."""
         if not exclude_keys:
@@ -1929,9 +1985,24 @@ class DashboardService:
                     self._set_scan(
                         phase="open_bets", message="Reading open/unsettled bets…"
                     )
-                    open_legs = driver.read_open_bet_legs(
-                        candidates=candidates, navigate=True
-                    )
+                    open_legs: list[Any] = []
+                    try:
+                        open_legs = driver.read_open_bet_legs(
+                            candidates=candidates, navigate=True
+                        )
+                    except Exception as scrape_exc:
+                        # Still clear + seed from tickets so pre-deploy open
+                        # accas (T8050N) stay blocked when History scrape dies.
+                        logger.warning(
+                            "read_open_bet_legs failed; continuing with "
+                            "ticket-seeded blocks: %s",
+                            scrape_exc,
+                        )
+                        self.ledger.log_activity(
+                            f"Open-bet leg read failed (scan continues): {scrape_exc}",
+                            level="warning",
+                            category="scan",
+                        )
                     # Drop prior open_bet rows (incl. stale soft-matched singles
                     # like Glanowski→Schaniel) then rewrite from this sync.
                     cleared = self.ledger.clear_leg_blocks(source="open_bet")
@@ -1940,11 +2011,23 @@ class DashboardService:
                             f"Cleared {cleared} stale open-bet block(s) before sync",
                             category="scan",
                         )
+                    # Tickets table is source-of-truth for our open accas
+                    # (covers pre-deploy tickets Bet History may miss).
+                    self._seed_open_acca_blocks_from_tickets()
                     for ob in open_legs:
+                        ob_type = (
+                            getattr(ob, "bet_type", None) or "single"
+                        ).strip().lower()
                         key = ob.match_key
                         if not key and ob.selection:
-                            # Fallback pair key when unmatched to a scan candidate.
-                            if ob.player_a and ob.player_b:
+                            # Pair-key fallback only for real single cards that
+                            # carried both players — never invent cross-pairs
+                            # from multi-leg acca name lists.
+                            if (
+                                ob_type == "single"
+                                and ob.player_a
+                                and ob.player_b
+                            ):
                                 key = match_key_for(
                                     MatchCandidate(
                                         match_id=f"open:{ob.selection}",
@@ -1956,9 +2039,6 @@ class DashboardService:
                                     )
                                 )
                         if key:
-                            ob_type = (
-                                getattr(ob, "bet_type", None) or "single"
-                            ).strip().lower()
                             expires = None
                             if ob.start_time:
                                 expires = f"{datetime.now().date().isoformat()}T{ob.start_time}:00"
