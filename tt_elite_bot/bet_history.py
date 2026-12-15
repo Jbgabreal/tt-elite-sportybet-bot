@@ -41,13 +41,14 @@ _STATUS_RE = re.compile(
     re.I,
 )
 _TIME_RE = re.compile(r"\b(\d{1,2}:\d{2})(?:\s*[AP]M)?\b", re.I)
-_NAME_RE = re.compile(
-    r"\b([A-Z][A-Za-z'’\-]+,\s*[A-Z][A-Za-z'’\-]+)\b"
+# SportyBet list/detail names: "Surname, First" OR "Surname First" (no comma).
+_PERSON_NAME = (
+    r"[A-Z][A-Za-z'’\-]+"
+    r"(?:\s*,\s*[A-Z][A-Za-z'’\-]+|\s+[A-Z][A-Za-z'’\-]+)?"
 )
+_NAME_RE = re.compile(rf"\b({_PERSON_NAME})\b")
 _VS_FIXTURE_RE = re.compile(
-    r"([A-Z][A-Za-z'’\-]+,\s*[A-Z][A-Za-z'’\-]+)\s+"
-    r"(?:v|vs\.?|[-–])\s+"
-    r"([A-Z][A-Za-z'’\-]+,\s*[A-Z][A-Za-z'’\-]+)",
+    rf"({_PERSON_NAME})\s+(?:v|vs\.?|[-–])\s+({_PERSON_NAME})",
     re.I,
 )
 _PLACED_DT_RE = re.compile(
@@ -179,6 +180,25 @@ def _canonical_player_key(name: str) -> tuple[str, ...]:
     return tuple(sorted(_canonical_player_tokens(name)))
 
 
+def _surname_key(name: str) -> str:
+    """
+    SportyBet-oriented surname token.
+
+    ``Surname, First`` → surname. ``Surname First`` (no comma, common on the
+    Bet History list) → first token. Full canonical tokens alone are too
+    brittle when the given name is missing or reformatted.
+    """
+    raw = _clean_name(name)
+    if not raw:
+        return ""
+    if "," in raw:
+        left = raw.split(",", 1)[0]
+        toks = _canonical_player_tokens(left)
+        return toks[0] if toks else ""
+    toks = _canonical_player_tokens(raw)
+    return toks[0] if toks else ""
+
+
 def player_name_key_set(names: Sequence[str]) -> frozenset[tuple[str, ...]]:
     """Order-independent set of canonical player identity keys."""
     keys: set[tuple[str, ...]] = set()
@@ -187,6 +207,11 @@ def player_name_key_set(names: Sequence[str]) -> frozenset[tuple[str, ...]]:
         if key:
             keys.add(key)
     return frozenset(keys)
+
+
+def player_surname_set(names: Sequence[str]) -> frozenset[str]:
+    """Order-independent set of surname tokens for list pre-matching."""
+    return frozenset(s for n in names if (s := _surname_key(str(n or ""))))
 
 
 def game_id_from_leg_payload(leg: dict[str, Any]) -> str:
@@ -292,14 +317,20 @@ class HistoryListRow:
     raw_text: str = ""
     row_index: int = -1
 
-    def player_name_set(self) -> frozenset[tuple[str, ...]]:
+    def player_names(self) -> list[str]:
         names: list[str] = []
         for home, away in self.fixtures:
             if home:
                 names.append(home)
             if away:
                 names.append(away)
-        return player_name_key_set(names)
+        return names
+
+    def player_name_set(self) -> frozenset[tuple[str, ...]]:
+        return player_name_key_set(self.player_names())
+
+    def surname_set(self) -> frozenset[str]:
+        return player_surname_set(self.player_names())
 
     @property
     def is_settled(self) -> bool:
@@ -320,9 +351,7 @@ def local_ticket_fixture_pick_set(
     return frozenset(keys)
 
 
-def local_ticket_player_name_set(
-    open_ticket: dict[str, Any],
-) -> frozenset[tuple[str, ...]]:
+def local_ticket_player_names(open_ticket: dict[str, Any]) -> list[str]:
     names: list[str] = []
     for leg in open_ticket.get("legs") or []:
         if not isinstance(leg, dict):
@@ -331,7 +360,19 @@ def local_ticket_player_name_set(
             val = str(leg.get(key) or "").strip()
             if val:
                 names.append(val)
-    return player_name_key_set(names)
+    return names
+
+
+def local_ticket_player_name_set(
+    open_ticket: dict[str, Any],
+) -> frozenset[tuple[str, ...]]:
+    return player_name_key_set(local_ticket_player_names(open_ticket))
+
+
+def local_ticket_player_surname_set(
+    open_ticket: dict[str, Any],
+) -> frozenset[str]:
+    return player_surname_set(local_ticket_player_names(open_ticket))
 
 
 def local_ticket_bet_type(open_ticket: dict[str, Any]) -> str:
@@ -403,6 +444,21 @@ def _split_history_cards(text: str) -> list[str]:
     ]
 
 
+def _looks_like_list_row(chunk: str) -> bool:
+    """True when a chunk has placed time + stake/type — not page chrome."""
+    plain = re.sub(r"<[^>]+>", " ", chunk or "")
+    plain = re.sub(r"\s+", " ", plain).strip()
+    if not plain:
+        return False
+    if not _STATUS_RE.search(plain):
+        return False
+    has_placed = bool(_PLACED_DT_RE.search(plain))
+    has_stake = bool(_STAKE_RE.search(plain))
+    has_type = bool(re.search(r"\b(?:Multiple|Singles?)\b", plain, flags=re.I))
+    # Real list rows always show a placed datetime and stake or type banner.
+    return has_placed and (has_stake or has_type)
+
+
 def _split_list_rows(text: str) -> list[str]:
     """Split Bet History list HTML/text into per-row chunks."""
     body = (text or "").strip()
@@ -414,15 +470,7 @@ def _split_list_rows(text: str) -> list[str]:
         r'(?=<li[^>]+class=["\'][^"\']*(?:bet-item|bet-row))',
     ):
         parts = re.split(marker, body, flags=re.I)
-        rows = [
-            p.strip()
-            for p in parts
-            if re.search(
-                r"total\s*stake|multiple|singles?|\bwon\b|\blost\b|\brunning\b",
-                p,
-                flags=re.I,
-            )
-        ]
+        rows = [p.strip() for p in parts if _looks_like_list_row(p)]
         if len(rows) >= 1:
             return rows
     # Fallback: split on placed datetime stamps.
@@ -433,11 +481,12 @@ def _split_list_rows(text: str) -> list[str]:
             start = m.start()
             end = matches[i + 1].start() if i + 1 < len(matches) else len(body)
             chunk = body[start:end].strip()
-            if chunk:
+            if _looks_like_list_row(chunk):
                 rows.append(chunk)
         return rows
     if matches:
-        return [body[matches[0].start() :].strip()]
+        chunk = body[matches[0].start() :].strip()
+        return [chunk] if _looks_like_list_row(chunk) else []
     return []
 
 
@@ -646,6 +695,41 @@ def parse_bet_history_list_rows(text: str) -> list[HistoryListRow]:
         fixtures: list[tuple[str, str]] = []
         for vm in _VS_FIXTURE_RE.finditer(plain):
             fixtures.append((_clean_name(vm.group(1)), _clean_name(vm.group(2))))
+        # Fallback only when a real " v " / " vs " separator is present but the
+        # strict pair regex missed a comma-less side.
+        if not fixtures and re.search(r"\s(?:v|vs\.?)\s", plain, flags=re.I):
+            _skip = {
+                "total",
+                "stake",
+                "return",
+                "multiple",
+                "singles",
+                "single",
+                "won",
+                "lost",
+                "void",
+                "running",
+                "ticket",
+                "details",
+                "market",
+                "winner",
+                "result",
+                "pick",
+                "game",
+                "bonus",
+                "odds",
+            }
+            loose = [
+                _clean_name(n)
+                for n in _NAME_RE.findall(plain)
+                if _surname_key(n) and _surname_key(n) not in _skip
+            ]
+            if len(loose) >= 2:
+                for i in range(0, len(loose) - 1, 2):
+                    fixtures.append((loose[i], loose[i + 1]))
+        # Require a parseable stake for settlement prematch.
+        if stake is None and not fixtures:
+            continue
         rows.append(
             HistoryListRow(
                 placed_hint=placed_hint,
@@ -811,6 +895,104 @@ def should_fetch_next_list_page(
     )
 
 
+def explain_prematch_list_row(
+    row: HistoryListRow,
+    open_ticket: dict[str, Any],
+    *,
+    settings: Any = None,
+) -> dict[str, Any]:
+    """
+    Diagnose list-page pre-match for one open local vs one History row.
+
+    Returns a dict with ``matched`` and per-field reasons (time/type/names/stake)
+    suitable for activity logs.
+    """
+    reasons: list[str] = []
+    matched = True
+    if not row.is_settled:
+        matched = False
+        reasons.append(f"status={row.status or '?'} (need settled)")
+
+    local_type = local_ticket_bet_type(open_ticket)
+    if local_type and row.bet_type and local_type != row.bet_type:
+        matched = False
+        reasons.append(f"type local={local_type} row={row.bet_type}")
+    elif local_type or row.bet_type:
+        reasons.append(f"type ok ({local_type or row.bet_type})")
+
+    try:
+        stake = float(open_ticket.get("stake_ngn") or 0)
+    except (TypeError, ValueError):
+        stake = 0.0
+    if stake and row.stake_ngn is not None:
+        diff = abs(float(row.stake_ngn) - stake)
+        if diff > _STAKE_TOLERANCE:
+            matched = False
+            reasons.append(
+                f"stake local={stake:.2f} row={float(row.stake_ngn):.2f} "
+                f"delta={diff:.2f}"
+            )
+        else:
+            reasons.append(f"stake ok ({stake:.2f})")
+    elif stake and row.stake_ngn is None:
+        matched = False
+        reasons.append(f"stake row missing (local={stake:.2f})")
+
+    local_surnames = local_ticket_player_surname_set(open_ticket)
+    remote_surnames = row.surname_set()
+    if not local_surnames:
+        matched = False
+        reasons.append("names local empty")
+    elif not remote_surnames:
+        matched = False
+        reasons.append("names row empty (fixture parse miss)")
+    elif local_surnames != remote_surnames:
+        matched = False
+        reasons.append(
+            f"names local={sorted(local_surnames)} row={sorted(remote_surnames)}"
+        )
+    else:
+        reasons.append(f"names ok ({sorted(local_surnames)})")
+
+    local_placed = _placed_at_dt(open_ticket, settings=settings)
+    remote_placed = _parse_placed_hint(row.placed_hint, settings=settings)
+    if local_placed is not None and remote_placed is not None:
+        delta = _dt_delta_abs(local_placed, remote_placed)
+        if delta is None:
+            matched = False
+            reasons.append("time compare failed")
+        elif delta > _PLACED_WITHIN:
+            matched = False
+            reasons.append(
+                f"time delta={delta.total_seconds():.0f}s "
+                f"(limit={_PLACED_WITHIN.total_seconds():.0f}s) "
+                f"local={local_placed.isoformat()} "
+                f"row={remote_placed.isoformat()}"
+            )
+        else:
+            reasons.append(f"time ok (delta={delta.total_seconds():.0f}s)")
+    elif local_placed is None and remote_placed is None:
+        reasons.append("time both missing (skipped)")
+    elif local_placed is None:
+        reasons.append("time local placed_at missing (skipped)")
+    else:
+        reasons.append("time row placed hint missing (skipped)")
+
+    code = open_ticket.get("booking_code") or open_ticket.get("ticket_id")
+    return {
+        "matched": matched,
+        "booking_code": code,
+        "local_ticket_id": open_ticket.get("ticket_id"),
+        "row_placed": row.placed_hint,
+        "row_status": row.status,
+        "row_stake": row.stake_ngn,
+        "reasons": reasons,
+        "summary": (
+            f"{code}: {'MATCH' if matched else 'no'} — " + "; ".join(reasons)
+        ),
+    }
+
+
 def prematch_list_row(
     row: HistoryListRow,
     open_ticket: dict[str, Any],
@@ -819,31 +1001,13 @@ def prematch_list_row(
 ) -> bool:
     """
     Soft list-page pre-match: placed time (±10 min, site tz), bet type,
-    player-name set, and stake (±0.01). Does not open the detail page.
+    surname set, and stake (±0.01). Does not open the detail page.
     """
-    if not row.is_settled:
-        return False
-    local_type = local_ticket_bet_type(open_ticket)
-    if local_type and row.bet_type and local_type != row.bet_type:
-        return False
-    try:
-        stake = float(open_ticket.get("stake_ngn") or 0)
-    except (TypeError, ValueError):
-        stake = 0.0
-    if stake and row.stake_ngn is not None:
-        if abs(float(row.stake_ngn) - stake) > _STAKE_TOLERANCE:
-            return False
-    local_names = local_ticket_player_name_set(open_ticket)
-    remote_names = row.player_name_set()
-    if not local_names or not remote_names or local_names != remote_names:
-        return False
-    local_placed = _placed_at_dt(open_ticket, settings=settings)
-    remote_placed = _parse_placed_hint(row.placed_hint, settings=settings)
-    if local_placed is not None and remote_placed is not None:
-        delta = _dt_delta_abs(local_placed, remote_placed)
-        if delta is None or delta > _PLACED_WITHIN:
-            return False
-    return True
+    return bool(
+        explain_prematch_list_row(
+            row, open_ticket, settings=settings
+        ).get("matched")
+    )
 
 
 def find_open_tickets_for_list_row(
@@ -858,6 +1022,28 @@ def find_open_tickets_for_list_row(
         for t in open_tickets
         if prematch_list_row(row, t, settings=settings)
     ]
+
+
+def best_prematch_for_ticket(
+    open_ticket: dict[str, Any],
+    rows: Sequence[HistoryListRow],
+    *,
+    settings: Any = None,
+) -> Optional[dict[str, Any]]:
+    """Best (closest) list-row diagnosis for one open local ticket."""
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for row in rows:
+        info = explain_prematch_list_row(
+            row, open_ticket, settings=settings
+        )
+        score = sum(1 for r in info["reasons"] if r.startswith(("type ok", "stake ok", "names ok", "time ok")))
+        if info["matched"]:
+            score += 10
+        scored.append((score, info))
+    if not scored:
+        return None
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return scored[0][1]
 
 
 def match_history_ticket(
