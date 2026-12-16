@@ -85,6 +85,22 @@ def create_app(
     )
     app.state.service = svc
 
+    @app.middleware("http")
+    async def legacy_api_compatibility_header(request: Request, call_next):
+        """
+        Mark single-user dashboard routes as development/legacy for Wagerly
+        multi-user compatibility. Does not change response bodies or behaviour.
+        """
+        response = await call_next(request)
+        path = request.url.path or ""
+        if path.startswith("/api/"):
+            response.headers["X-TT-Elite-API-Compatibility"] = "single_user_v1"
+            if path != "/api/summary":
+                response.headers["X-TT-Elite-API-Legacy"] = "1"
+            else:
+                response.headers["X-TT-Elite-API-Legacy"] = "0"
+        return response
+
     if STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     templates = Jinja2Templates(directory=str(TEMPLATE_DIR))

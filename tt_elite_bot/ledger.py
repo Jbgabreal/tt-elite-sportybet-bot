@@ -566,6 +566,41 @@ class Ledger:
                     last_sent_at TEXT,
                     PRIMARY KEY (session_date, alert_key)
                 );
+
+                -- Multi-user-ready reconciliation (additive; does not settle tickets).
+                CREATE TABLE IF NOT EXISTS reconciliation_observations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    customer_id TEXT NOT NULL DEFAULT 'owner',
+                    match_tier TEXT NOT NULL,
+                    sportybet_ticket_id TEXT,
+                    booking_code TEXT,
+                    composite_key TEXT NOT NULL,
+                    local_ticket_id TEXT,
+                    state TEXT NOT NULL DEFAULT 'reconciliation_pending',
+                    open_bets_status TEXT,
+                    history_status TEXT,
+                    open_bets_payload_json TEXT,
+                    history_payload_json TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    resolved_at TEXT,
+                    UNIQUE(customer_id, composite_key, state)
+                );
+
+                CREATE TABLE IF NOT EXISTS audit_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    customer_id TEXT NOT NULL DEFAULT 'owner',
+                    event_type TEXT NOT NULL,
+                    subject_key TEXT,
+                    message TEXT NOT NULL,
+                    payload_json TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_recon_pending
+                    ON reconciliation_observations(customer_id, state);
+                CREATE INDEX IF NOT EXISTS idx_audit_customer
+                    ON audit_events(customer_id, created_at);
                 """
             )
             self._ensure_column(conn, "scan_history", "clean_json", "TEXT")
@@ -3404,4 +3439,508 @@ class Ledger:
             },
             "double_signal": self._slice_leg_stats(double_signal),
             "by_tournament": by_tournament,
+        }
+
+    # --- reconciliation (additive; never settles tickets) ---
+
+    def record_audit_event(
+        self,
+        event_type: str,
+        message: str,
+        *,
+        customer_id: str = "owner",
+        subject_key: Optional[str] = None,
+        payload: Optional[Mapping[str, Any]] = None,
+    ) -> int:
+        """Append a customer-scoped audit row (idempotent schema; always inserts)."""
+        cid = (customer_id or "owner").strip() or "owner"
+        with self._conn() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO audit_events(
+                    customer_id, event_type, subject_key, message,
+                    payload_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cid,
+                    (event_type or "event").strip() or "event",
+                    (subject_key or "").strip() or None,
+                    message or "",
+                    json.dumps(dict(payload or {}), default=str),
+                    _utc_now(),
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_audit_events(
+        self,
+        *,
+        customer_id: str = "owner",
+        limit: int = 50,
+        event_type: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        cid = (customer_id or "owner").strip() or "owner"
+        clauses = ["customer_id = ?"]
+        params: list[Any] = [cid]
+        if event_type:
+            clauses.append("event_type = ?")
+            params.append(str(event_type).strip())
+        params.append(int(limit))
+        where = " AND ".join(clauses)
+        with self._conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT id, customer_id, event_type, subject_key, message,
+                       payload_json, created_at
+                FROM audit_events
+                WHERE {where}
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            payload: Any = {}
+            try:
+                payload = json.loads(r["payload_json"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                payload = {}
+            out.append(
+                {
+                    "id": r["id"],
+                    "customer_id": r["customer_id"],
+                    "event_type": r["event_type"],
+                    "subject_key": r["subject_key"],
+                    "message": r["message"],
+                    "payload": payload,
+                    "created_at": r["created_at"],
+                }
+            )
+        return out
+
+    def record_reconciliation_mismatch(
+        self,
+        *,
+        customer_id: str = "owner",
+        match_tier: str,
+        sportybet_ticket_id: str = "",
+        booking_code: str = "",
+        composite_key: str,
+        local_ticket_id: str = "",
+        open_bets_status: str,
+        history_status: str,
+        open_bets_payload: Optional[Mapping[str, Any]] = None,
+        history_payload: Optional[Mapping[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """
+        Mark open-bets vs history disagreement as ``reconciliation_pending``.
+
+        Preserves both observations. Does not change ticket settlement status.
+        """
+        from tt_elite_bot.reconciliation import (
+            normalize_booking_code,
+            normalize_sportybet_ticket_id,
+            open_bets_vs_history_disagree,
+        )
+
+        if not open_bets_vs_history_disagree(open_bets_status, history_status):
+            return {"recorded": False, "reason": "no_disagreement"}
+        cid = (customer_id or "owner").strip() or "owner"
+        sb = normalize_sportybet_ticket_id(sportybet_ticket_id)
+        booking = normalize_booking_code(booking_code)
+        composite = (composite_key or "").strip()
+        if not composite:
+            return {"recorded": False, "reason": "missing_composite_key"}
+        now = _utc_now()
+        with self._conn() as conn:
+            existing = conn.execute(
+                """
+                SELECT id FROM reconciliation_observations
+                WHERE customer_id = ? AND composite_key = ?
+                  AND state = 'reconciliation_pending'
+                """,
+                (cid, composite),
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE reconciliation_observations
+                    SET match_tier = ?,
+                        sportybet_ticket_id = COALESCE(?, sportybet_ticket_id),
+                        booking_code = COALESCE(?, booking_code),
+                        local_ticket_id = COALESCE(?, local_ticket_id),
+                        open_bets_status = ?,
+                        history_status = ?,
+                        open_bets_payload_json = ?,
+                        history_payload_json = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        match_tier,
+                        sb or None,
+                        booking or None,
+                        (local_ticket_id or "").strip() or None,
+                        open_bets_status,
+                        history_status,
+                        json.dumps(dict(open_bets_payload or {}), default=str),
+                        json.dumps(dict(history_payload or {}), default=str),
+                        now,
+                        existing["id"],
+                    ),
+                )
+                row_id = int(existing["id"])
+                created = False
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO reconciliation_observations(
+                        customer_id, match_tier, sportybet_ticket_id,
+                        booking_code, composite_key, local_ticket_id, state,
+                        open_bets_status, history_status,
+                        open_bets_payload_json, history_payload_json,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'reconciliation_pending',
+                              ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cid,
+                        match_tier,
+                        sb or None,
+                        booking or None,
+                        composite,
+                        (local_ticket_id or "").strip() or None,
+                        open_bets_status,
+                        history_status,
+                        json.dumps(dict(open_bets_payload or {}), default=str),
+                        json.dumps(dict(history_payload or {}), default=str),
+                        now,
+                        now,
+                    ),
+                )
+                row_id = int(cur.lastrowid or 0)
+                created = True
+        self.record_audit_event(
+            "reconciliation_pending",
+            (
+                f"Open bets ({open_bets_status}) vs history ({history_status}) "
+                f"disagree for {booking or sb or composite} "
+                f"(tier={match_tier}); both observations preserved"
+            ),
+            customer_id=cid,
+            subject_key=composite,
+            payload={
+                "reconciliation_id": row_id,
+                "match_tier": match_tier,
+                "sportybet_ticket_id": sb,
+                "booking_code": booking,
+                "local_ticket_id": local_ticket_id,
+                "open_bets_status": open_bets_status,
+                "history_status": history_status,
+                "created": created,
+            },
+        )
+        return {
+            "recorded": True,
+            "created": created,
+            "id": row_id,
+            "state": "reconciliation_pending",
+            "customer_id": cid,
+            "composite_key": composite,
+        }
+
+    def list_reconciliation_pending(
+        self,
+        *,
+        customer_id: str = "owner",
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        cid = (customer_id or "owner").strip() or "owner"
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, customer_id, match_tier, sportybet_ticket_id,
+                       booking_code, composite_key, local_ticket_id, state,
+                       open_bets_status, history_status,
+                       open_bets_payload_json, history_payload_json,
+                       created_at, updated_at, resolved_at
+                FROM reconciliation_observations
+                WHERE customer_id = ? AND state = 'reconciliation_pending'
+                ORDER BY updated_at DESC, id DESC
+                LIMIT ?
+                """,
+                (cid, int(limit)),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            ob_payload: Any = {}
+            hist_payload: Any = {}
+            try:
+                ob_payload = json.loads(r["open_bets_payload_json"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                pass
+            try:
+                hist_payload = json.loads(r["history_payload_json"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                pass
+            out.append(
+                {
+                    "id": r["id"],
+                    "customer_id": r["customer_id"],
+                    "match_tier": r["match_tier"],
+                    "sportybet_ticket_id": r["sportybet_ticket_id"],
+                    "booking_code": r["booking_code"],
+                    "composite_key": r["composite_key"],
+                    "local_ticket_id": r["local_ticket_id"],
+                    "state": r["state"],
+                    "open_bets_status": r["open_bets_status"],
+                    "history_status": r["history_status"],
+                    "open_bets_payload": ob_payload,
+                    "history_payload": hist_payload,
+                    "created_at": r["created_at"],
+                    "updated_at": r["updated_at"],
+                    "resolved_at": r["resolved_at"],
+                }
+            )
+        return out
+
+    def reconciliation_pending_ticket_ids(
+        self, *, customer_id: str = "owner"
+    ) -> set[str]:
+        """Local ticket ids currently marked reconciliation_pending."""
+        ids: set[str] = set()
+        for row in self.list_reconciliation_pending(customer_id=customer_id):
+            tid = str(row.get("local_ticket_id") or "").strip()
+            if tid:
+                ids.add(tid)
+        return ids
+
+    def tickets_treated_as_open_for_exclusion(
+        self,
+        *,
+        customer_id: str = "owner",
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """
+        Tickets that must be treated as open for duplicate / leg exclusion.
+
+        Includes ledger ``status='open'`` plus any ticket referenced by an
+        active ``reconciliation_pending`` observation (even if already settled
+        locally). Never silently drops pending tickets from exclusion.
+        """
+        pending_ids = self.reconciliation_pending_ticket_ids(
+            customer_id=customer_id
+        )
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for ticket in self.list_tickets(limit=limit):
+            tid = str(ticket.get("ticket_id") or "")
+            status = str(ticket.get("status") or "").strip().lower()
+            if status == "open" or tid in pending_ids:
+                out.append(ticket)
+                seen.add(tid)
+        # Pending rows may reference tickets older than list_tickets limit —
+        # still surface identity for exclusion callers via payload legs.
+        for row in self.list_reconciliation_pending(customer_id=customer_id):
+            tid = str(row.get("local_ticket_id") or "").strip()
+            if tid and tid not in seen:
+                payload = row.get("open_bets_payload") or row.get(
+                    "history_payload"
+                ) or {}
+                legs = []
+                if isinstance(payload, Mapping):
+                    legs = list(payload.get("legs") or [])
+                out.append(
+                    {
+                        "ticket_id": tid,
+                        "booking_code": row.get("booking_code"),
+                        "sportybet_ticket_id": row.get("sportybet_ticket_id"),
+                        "status": "reconciliation_pending",
+                        "legs": legs,
+                        "bet_type": (
+                            payload.get("bet_type")
+                            if isinstance(payload, Mapping)
+                            else None
+                        ),
+                        "stake_ngn": (
+                            payload.get("stake_ngn")
+                            if isinstance(payload, Mapping)
+                            else 0
+                        ),
+                        "tournament_id": (
+                            payload.get("tournament_id")
+                            if isinstance(payload, Mapping)
+                            else ""
+                        ),
+                        "placed_at": (
+                            payload.get("placed_at")
+                            if isinstance(payload, Mapping)
+                            else None
+                        ),
+                    }
+                )
+                seen.add(tid)
+        return out
+
+    def apply_open_vs_history_reconciliation(
+        self,
+        *,
+        customer_id: str = "owner",
+        open_bets: Sequence[Mapping[str, Any]],
+        history: Sequence[Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        """
+        Compare SportyBet open-bets cards vs history cards; record mismatches.
+
+        Matching order: sportybet_ticket_id → booking_code → composite_key.
+        Does not settle or reopen tickets.
+        """
+        from tt_elite_bot.reconciliation import (
+            STATUS_ABSENT,
+            STATUS_OPEN,
+            STATUS_SETTLED,
+            STATUS_UNKNOWN,
+            open_bets_vs_history_disagree,
+            resolve_match_tier,
+            ticket_match_keys,
+        )
+
+        cid = (customer_id or "owner").strip() or "owner"
+        recorded = 0
+        checked = 0
+
+        def _status_of(item: Mapping[str, Any], *, default_open: bool) -> str:
+            raw = str(item.get("status") or "").strip().lower()
+            if raw in {STATUS_OPEN, "unsettled", "pending"}:
+                return STATUS_OPEN
+            if raw in {STATUS_SETTLED, "won", "lost", "void", "cashout", "win", "loss"}:
+                return STATUS_SETTLED
+            if raw in {STATUS_ABSENT, "missing"}:
+                return STATUS_ABSENT
+            if raw:
+                return STATUS_UNKNOWN
+            return STATUS_OPEN if default_open else STATUS_UNKNOWN
+
+        history_list = [h for h in history if isinstance(h, Mapping)]
+        open_list = [o for o in open_bets if isinstance(o, Mapping)]
+
+        # Index history by each match tier for reverse lookup.
+        hist_by_sb: dict[str, Mapping[str, Any]] = {}
+        hist_by_booking: dict[str, Mapping[str, Any]] = {}
+        hist_by_composite: dict[str, Mapping[str, Any]] = {}
+        for h in history_list:
+            keys = ticket_match_keys(h, customer_id=cid)
+            if keys["sportybet_ticket_id"]:
+                hist_by_sb[keys["sportybet_ticket_id"]] = h
+            if keys["booking_code"]:
+                hist_by_booking[keys["booking_code"]] = h
+            hist_by_composite[keys["composite_key"]] = h
+
+        for ob in open_list:
+            checked += 1
+            ob_keys = ticket_match_keys(ob, customer_id=cid)
+            matched: Optional[Mapping[str, Any]] = None
+            tier = "composite_key"
+            if ob_keys["sportybet_ticket_id"] and ob_keys[
+                "sportybet_ticket_id"
+            ] in hist_by_sb:
+                matched = hist_by_sb[ob_keys["sportybet_ticket_id"]]
+                tier = "sportybet_ticket_id"
+            elif ob_keys["booking_code"] and ob_keys["booking_code"] in hist_by_booking:
+                matched = hist_by_booking[ob_keys["booking_code"]]
+                tier = "booking_code"
+            elif ob_keys["composite_key"] in hist_by_composite:
+                matched = hist_by_composite[ob_keys["composite_key"]]
+                tier = "composite_key"
+
+            ob_status = _status_of(ob, default_open=True)
+            if matched is None:
+                # Present in open bets but not in history feed — pending if we
+                # expected a history row (caller may pass partial history).
+                hist_status = STATUS_ABSENT
+            else:
+                hist_status = _status_of(matched, default_open=False)
+                resolved = resolve_match_tier(ob, matched, customer_id=cid)
+                if resolved:
+                    tier = resolved
+
+            if not open_bets_vs_history_disagree(ob_status, hist_status):
+                continue
+            result = self.record_reconciliation_mismatch(
+                customer_id=cid,
+                match_tier=tier,
+                sportybet_ticket_id=ob_keys["sportybet_ticket_id"],
+                booking_code=ob_keys["booking_code"],
+                composite_key=ob_keys["composite_key"],
+                local_ticket_id=str(
+                    ob.get("local_ticket_id") or ob.get("ticket_id") or ""
+                ),
+                open_bets_status=ob_status,
+                history_status=hist_status,
+                open_bets_payload=dict(ob),
+                history_payload=dict(matched) if matched else {},
+            )
+            if result.get("recorded"):
+                recorded += 1
+
+        # History says settled/open but open-bets feed lacks the ticket.
+        open_composites = {
+            ticket_match_keys(o, customer_id=cid)["composite_key"] for o in open_list
+        }
+        open_sbs = {
+            ticket_match_keys(o, customer_id=cid)["sportybet_ticket_id"]
+            for o in open_list
+            if ticket_match_keys(o, customer_id=cid)["sportybet_ticket_id"]
+        }
+        open_bookings = {
+            ticket_match_keys(o, customer_id=cid)["booking_code"]
+            for o in open_list
+            if ticket_match_keys(o, customer_id=cid)["booking_code"]
+        }
+        for h in history_list:
+            checked += 1
+            h_keys = ticket_match_keys(h, customer_id=cid)
+            hist_status = _status_of(h, default_open=False)
+            present = (
+                (h_keys["sportybet_ticket_id"] and h_keys["sportybet_ticket_id"] in open_sbs)
+                or (h_keys["booking_code"] and h_keys["booking_code"] in open_bookings)
+                or h_keys["composite_key"] in open_composites
+            )
+            if present:
+                continue
+            # Only flag when history claims still-open (open bets should show it)
+            # or when a settled history row conflicts with a known local open.
+            if hist_status != STATUS_OPEN:
+                continue
+            result = self.record_reconciliation_mismatch(
+                customer_id=cid,
+                match_tier=(
+                    "sportybet_ticket_id"
+                    if h_keys["sportybet_ticket_id"]
+                    else (
+                        "booking_code"
+                        if h_keys["booking_code"]
+                        else "composite_key"
+                    )
+                ),
+                sportybet_ticket_id=h_keys["sportybet_ticket_id"],
+                booking_code=h_keys["booking_code"],
+                composite_key=h_keys["composite_key"],
+                local_ticket_id=str(
+                    h.get("local_ticket_id") or h.get("ticket_id") or ""
+                ),
+                open_bets_status=STATUS_ABSENT,
+                history_status=hist_status,
+                open_bets_payload={},
+                history_payload=dict(h),
+            )
+            if result.get("recorded"):
+                recorded += 1
+
+        return {
+            "checked": checked,
+            "recorded": recorded,
+            "customer_id": cid,
         }

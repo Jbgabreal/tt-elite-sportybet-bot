@@ -102,6 +102,7 @@ from tt_elite_bot.web.schemas import (
     SessionStatusOut,
     StatusOut,
     StrategySettingsOut,
+    ReconciliationPendingOut,
     SummaryOut,
     SummaryPnlOut,
     SummaryTicketOut,
@@ -1480,12 +1481,18 @@ class DashboardService:
         Covers tickets placed before a deploy (e.g. T8050N) when Bet History
         scrape misses or mis-pairs legs. Each leg is keyed by its own
         ``game_id`` / fixture id — never by cross-card name pairs.
+
+        Also includes ``reconciliation_pending`` tickets (treated as open for
+        duplicate prevention even if local status is already settled).
         """
         settings = self.effective_settings()
+        customer_id = str(
+            getattr(settings, "customer_id", "owner") or "owner"
+        ).strip() or "owner"
         seeded = 0
-        for ticket in self.ledger.list_tickets(limit=200):
-            if str(ticket.get("status") or "").strip().lower() != "open":
-                continue
+        for ticket in self.ledger.tickets_treated_as_open_for_exclusion(
+            customer_id=customer_id, limit=200
+        ):
             legs = list(ticket.get("legs") or [])
             kind = str(ticket.get("bet_type") or "").strip().lower()
             if not kind:
@@ -1496,6 +1503,14 @@ class DashboardService:
                 str(ticket.get("booking_code") or "").strip()
                 or str(ticket.get("ticket_id") or "").strip()
                 or "ticket"
+            )
+            pending = (
+                str(ticket.get("status") or "").strip().lower()
+                == "reconciliation_pending"
+                or str(ticket.get("ticket_id") or "")
+                in self.ledger.reconciliation_pending_ticket_ids(
+                    customer_id=customer_id
+                )
             )
             for leg in legs:
                 if not isinstance(leg, dict):
@@ -1508,9 +1523,14 @@ class DashboardService:
                     leg.get("start_time"),
                     settings=settings,
                 )
+                reason_prefix = (
+                    "Reconciliation-pending acca"
+                    if pending
+                    else f"Open acca {code}"
+                )
                 self.ledger.add_leg_block(
                     key,
-                    reason=f"Open acca {code}: {selection}",
+                    reason=f"{reason_prefix}: {selection}",
                     source="open_bet",
                     expires_at=expires,
                     bet_type=BET_TYPE_ACCA,
@@ -1524,6 +1544,71 @@ class DashboardService:
         if seeded:
             self.ledger.log_activity(
                 f"Seeded {seeded} open-acca block(s) from tickets table",
+                category="scan",
+            )
+        seeded += self._seed_exclusion_from_reconciliation_pending()
+        return seeded
+
+    def _seed_exclusion_from_reconciliation_pending(self) -> int:
+        """
+        Treat reconciliation_pending tickets as open for leg exclusion.
+
+        Prevents duplicate placement while open-bets vs history disagree.
+        Does not change settlement outcomes.
+        """
+        settings = self.effective_settings()
+        customer_id = str(
+            getattr(settings, "customer_id", "owner") or "owner"
+        ).strip() or "owner"
+        pending_ids = self.ledger.reconciliation_pending_ticket_ids(
+            customer_id=customer_id
+        )
+        if not pending_ids:
+            return 0
+        seeded = 0
+        for ticket in self.ledger.tickets_treated_as_open_for_exclusion(
+            customer_id=customer_id, limit=200
+        ):
+            tid = str(ticket.get("ticket_id") or "")
+            if tid not in pending_ids and str(
+                ticket.get("status") or ""
+            ).strip().lower() != "reconciliation_pending":
+                continue
+            legs = list(ticket.get("legs") or [])
+            kind = str(ticket.get("bet_type") or "").strip().lower()
+            if not kind:
+                kind = "single" if len(legs) <= 1 else BET_TYPE_ACCA
+            code = (
+                str(ticket.get("booking_code") or "").strip()
+                or tid
+                or "pending"
+            )
+            for leg in legs:
+                if not isinstance(leg, dict):
+                    continue
+                key = match_key_from_leg_payload(leg)
+                if not key:
+                    continue
+                selection = str(leg.get("selection") or "").strip() or key
+                expires = None
+                if kind == BET_TYPE_ACCA:
+                    expires = acca_block_expires_at(
+                        leg.get("start_time"),
+                        settings=settings,
+                    )
+                self.ledger.add_leg_block(
+                    key,
+                    reason=(
+                        f"Reconciliation-pending {kind} {code}: {selection}"
+                    ),
+                    source="open_bet",
+                    expires_at=expires,
+                    bet_type=kind if kind in {"single", BET_TYPE_ACCA} else "single",
+                )
+                seeded += 1
+        if seeded:
+            self.ledger.log_activity(
+                f"Seeded {seeded} reconciliation-pending exclusion block(s)",
                 category="scan",
             )
         return seeded
@@ -3822,6 +3907,9 @@ class DashboardService:
         """
         with self._lock:
             eff = self.effective_settings()
+            customer_id = str(
+                getattr(eff, "customer_id", "owner") or "owner"
+            ).strip() or "owner"
             data_source_at = datetime.now(timezone.utc).strftime(
                 "%Y-%m-%dT%H:%M:%SZ"
             )
@@ -3840,6 +3928,26 @@ class DashboardService:
             ][:20]
             split = self.ledger.pnl_summary_split()
             session = self._session_for_status()
+            pending_rows = self.ledger.list_reconciliation_pending(
+                customer_id=customer_id, limit=50
+            )
+            pending = [
+                ReconciliationPendingOut(
+                    id=int(r["id"]),
+                    customer_id=str(r.get("customer_id") or customer_id),
+                    match_tier=str(r.get("match_tier") or ""),
+                    sportybet_ticket_id=r.get("sportybet_ticket_id"),
+                    booking_code=r.get("booking_code"),
+                    composite_key=str(r.get("composite_key") or ""),
+                    local_ticket_id=r.get("local_ticket_id"),
+                    state=str(r.get("state") or "reconciliation_pending"),
+                    open_bets_status=r.get("open_bets_status"),
+                    history_status=r.get("history_status"),
+                    created_at=r.get("created_at"),
+                    updated_at=r.get("updated_at"),
+                )
+                for r in pending_rows
+            ]
             return SummaryOut(
                 data_source_at=data_source_at,
                 session=session,
@@ -3865,6 +3973,9 @@ class DashboardService:
                 last_history_read_at=self.ledger.get_meta(
                     "last_bet_history_read_at"
                 ),
+                reconciliation_pending=pending,
+                customer_id=customer_id,
+                api_compatibility="single_user_v1",
                 site_timezone=(
                     str(getattr(eff, "site_timezone", "") or "").strip()
                     or getattr(site_tz_from_settings(eff), "key", "")
