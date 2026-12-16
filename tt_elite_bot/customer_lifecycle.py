@@ -61,11 +61,40 @@ def migration_applied(conn: sqlite3.Connection) -> bool:
     return row is not None
 
 
+def _lifecycle_backup_db(conn: sqlite3.Connection, db_path: Path) -> Optional[Path]:
+    """
+    Timestamped file copy before first lifecycle schema change.
+
+    Uses a distinct ``.backup-lifecycle-*`` name. Commits the open connection
+    first so the copy does not deadlock under Ledger._init_db.
+    """
+    path = Path(db_path)
+    if not path.is_file():
+        return None
+    try:
+        conn.commit()
+    except Exception:
+        logger.exception("Lifecycle pre-backup commit failed")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    dest = path.with_name(f"{path.name}.backup-lifecycle-{stamp}")
+    n = 0
+    while dest.exists():
+        n += 1
+        dest = path.with_name(f"{path.name}.backup-lifecycle-{stamp}-{n}")
+    import shutil
+
+    shutil.copy2(path, dest)
+    logger.info("Lifecycle DB backup written to %s", dest.name)
+    return dest
+
+
 def apply_customer_lifecycle_v1(conn: sqlite3.Connection, db_path: Path) -> bool:
     """
-    Create ``customers`` table, migrate owner to active, backup if needed.
+    Create ``customers`` table, seed owner as active if missing, backup once.
 
-    Idempotent. Returns True when migration ran.
+    Idempotent. Returns True when migration ran (schema changed). Already-applied
+    migrations do not take another backup and do not overwrite an existing
+    owner row (so an admin pause of the owner sticks).
     """
     conn.execute(
         """
@@ -76,26 +105,17 @@ def apply_customer_lifecycle_v1(conn: sqlite3.Connection, db_path: Path) -> bool
         """
     )
     if migration_applied(conn):
-        # Still ensure owner row exists for safety on fresh partial upgrades.
-        _ensure_owner_active(conn)
+        # Only create the owner row when missing — never force active again.
+        _ensure_owner_row(conn)
         return False
 
-    # Backup once before first lifecycle migrate when isolation has not already
-    # backed up this DB. Skip when nested inside Ledger._init_db after
-    # customer_isolation_v1 (avoids sqlite lock + duplicate backups).
-    if Path(db_path).is_file() and _table_exists(conn, "tickets"):
+    # Always take a timestamped backup before first lifecycle migrate when the
+    # DB file already has data (including DBs that already applied #48).
+    if Path(db_path).is_file() and (
+        _table_exists(conn, "tickets") or _table_exists(conn, "schema_migrations")
+    ):
         try:
-            from tt_elite_bot.ledger_customer_migration import (
-                backup_db_file,
-                migration_applied as isolation_applied,
-            )
-
-            if not isolation_applied(conn):
-                # Release write locks before file copy.
-                conn.commit()
-                dest = backup_db_file(Path(db_path))
-                if dest is not None:
-                    logger.info("Lifecycle DB backup written to %s", dest.name)
+            _lifecycle_backup_db(conn, Path(db_path))
         except Exception:
             logger.exception("Lifecycle DB backup failed; continuing migrate")
 
@@ -114,7 +134,8 @@ def apply_customer_lifecycle_v1(conn: sqlite3.Connection, db_path: Path) -> bool
         )
         """
     )
-    _ensure_owner_active(conn)
+    # Seed owner as active only when no row exists (current install unchanged).
+    _ensure_owner_row(conn)
     conn.execute(
         "INSERT OR IGNORE INTO schema_migrations(id, applied_at) VALUES (?, ?)",
         (MIGRATION_ID, _utc_now()),
@@ -123,33 +144,21 @@ def apply_customer_lifecycle_v1(conn: sqlite3.Connection, db_path: Path) -> bool
     return True
 
 
-def _ensure_owner_active(conn: sqlite3.Connection) -> None:
-    now = _utc_now()
+def _ensure_owner_row(conn: sqlite3.Connection) -> None:
+    """
+    Insert owner as ``active`` only when no customers row exists.
+
+    Never overwrites an existing owner state (admin pause must stick).
+    """
+    if not _table_exists(conn, "customers"):
+        return
     row = conn.execute(
         "SELECT customer_id FROM customers WHERE customer_id = ?",
         (OWNER_CUSTOMER_ID,),
     ).fetchone()
     if row:
-        conn.execute(
-            """
-            UPDATE customers
-            SET state = ?, connection_ready = 1, stake_reviewed = 1,
-                guard_reviewed = 1, admin_activated = 1, updated_at = ?
-            WHERE customer_id = ? AND state != ?
-            """,
-            (STATE_ACTIVE, now, OWNER_CUSTOMER_ID, STATE_ACTIVE),
-        )
-        # Force owner active even if already present with wrong flags.
-        conn.execute(
-            """
-            UPDATE customers
-            SET state = ?, connection_ready = 1, stake_reviewed = 1,
-                guard_reviewed = 1, admin_activated = 1, updated_at = ?
-            WHERE customer_id = ?
-            """,
-            (STATE_ACTIVE, now, OWNER_CUSTOMER_ID),
-        )
         return
+    now = _utc_now()
     conn.execute(
         """
         INSERT INTO customers(

@@ -34,6 +34,9 @@ DEFAULT_AUDIENCE = "tt-elite-engine"
 ROLE_CUSTOMER = "customer"
 ROLE_ADMIN = "admin"
 ALLOWED_ROLES = frozenset({ROLE_CUSTOMER, ROLE_ADMIN})
+# Maximum accepted token lifetime (exp − iat). Configurable via
+# WAGERLY_JWT_MAX_TTL_SECONDS or WagerlyTokenVerifier(max_ttl_seconds=...).
+DEFAULT_MAX_TOKEN_TTL_SECONDS = 15 * 60
 
 
 class TokenAuthError(Exception):
@@ -122,6 +125,16 @@ def current_kid(keys: dict[str, str], *, preferred: Optional[str] = None) -> Opt
     return sorted(keys.keys())[0]
 
 
+def _max_ttl_from_env(default: int = DEFAULT_MAX_TOKEN_TTL_SECONDS) -> int:
+    raw = (os.environ.get("WAGERLY_JWT_MAX_TTL_SECONDS") or "").strip()
+    if not raw:
+        return int(default)
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return int(default)
+
+
 class WagerlyTokenVerifier:
     """Verify Wagerly-issued customer/admin JWTs with rotation + jti replay."""
 
@@ -133,12 +146,18 @@ class WagerlyTokenVerifier:
         audience: str = DEFAULT_AUDIENCE,
         replay_cache: Optional[JtiReplayCache] = None,
         leeway_seconds: int = 5,
+        max_ttl_seconds: Optional[int] = None,
     ) -> None:
         self.keys = dict(keys)
         self.issuer = issuer
         self.audience = audience
         self.replay = replay_cache or JtiReplayCache()
         self.leeway = max(0, int(leeway_seconds))
+        self.max_ttl_seconds = (
+            int(max_ttl_seconds)
+            if max_ttl_seconds is not None
+            else _max_ttl_from_env()
+        )
 
     @property
     def enabled(self) -> bool:
@@ -210,6 +229,14 @@ class WagerlyTokenVerifier:
         if not jti:
             raise TokenAuthError("missing jti")
         exp = float(claims.get("exp") or 0)
+        iat = float(claims.get("iat") or 0)
+        lifetime = exp - iat
+        if lifetime <= 0:
+            raise TokenAuthError("invalid token lifetime")
+        if lifetime > float(self.max_ttl_seconds):
+            raise TokenAuthError(
+                f"token lifetime exceeds maximum ({self.max_ttl_seconds}s)"
+            )
         if self.replay.seen_or_add(jti, exp=exp):
             raise TokenAuthError("token replay rejected")
         return VerifiedToken(

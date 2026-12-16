@@ -29,12 +29,20 @@ def authed_client(app: Any) -> TestClient:
 
 def _default_test_kickoff() -> str:
     """
-    Kickoff ~3h ahead of local wall clock.
+    Kickoff ~3h ahead of local wall clock, staying on today's calendar day.
 
-    Site-tz midnight rollover treats clocks >12h ahead as "yesterday", so a
-    fixed ``23:59`` default fails morning runs. Stay inside the ±12h window.
+    Site-tz midnight rollover treats clocks >12h ahead as "yesterday", and
+    ``session_date`` pinning treats a post-midnight HH:MM as already past.
+    Prefer same-day 23:50 when ``now + 3h`` would cross midnight.
     """
-    return (datetime.now().astimezone() + timedelta(hours=3)).strftime("%H:%M")
+    now = datetime.now().astimezone()
+    target = now + timedelta(hours=3)
+    if target.date() != now.date():
+        end = now.replace(hour=23, minute=50, second=0, microsecond=0)
+        target = end if end > now + timedelta(minutes=20) else now + timedelta(minutes=20)
+        if target.date() != now.date():
+            target = end
+    return target.strftime("%H:%M")
 
 
 @pytest.fixture

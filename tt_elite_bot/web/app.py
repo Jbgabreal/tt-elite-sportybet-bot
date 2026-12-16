@@ -477,6 +477,11 @@ def create_app(
             "admin.pause_customer",
             f"Paused automation for {customer_id}",
             subject_key=customer_id,
+            payload={
+                "customer_id": customer_id,
+                "state": STATE_PAUSED,
+                "is_owner": customer_id == OWNER_CUSTOMER_ID,
+            },
         )
         return payload
 

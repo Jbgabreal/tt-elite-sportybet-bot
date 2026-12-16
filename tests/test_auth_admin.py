@@ -411,3 +411,117 @@ class TestKeyRotation:
         verified = verifier.verify(tok)
         assert verified.customer_id == "cust_a"
         assert verified.kid == "k0"
+
+
+class TestTokenLifetimeCap:
+    def test_ten_year_token_rejected(self, jwt_secret: str) -> None:
+        verifier = WagerlyTokenVerifier(
+            keys={"k1": jwt_secret}, max_ttl_seconds=900
+        )
+        tok = mint_test_token(
+            customer_id="cust_a",
+            secret=jwt_secret,
+            ttl_seconds=10 * 365 * 24 * 3600,
+        )
+        with pytest.raises(Exception) as excinfo:
+            verifier.verify(tok)
+        assert "lifetime" in str(excinfo.value).lower()
+
+    def test_default_ttl_still_accepted(self, jwt_secret: str) -> None:
+        verifier = WagerlyTokenVerifier(
+            keys={"k1": jwt_secret}, max_ttl_seconds=900
+        )
+        tok = mint_test_token(
+            customer_id="cust_a", secret=jwt_secret, ttl_seconds=300
+        )
+        assert verifier.verify(tok).customer_id == "cust_a"
+
+
+class TestOwnerPauseSticks:
+    def test_admin_pause_owner_not_undone_by_migrate(
+        self, tmp_settings: Settings
+    ) -> None:
+        life = CustomerLifecycleStore(tmp_settings.sqlite_path)
+        assert life.get("owner")["state"] == STATE_ACTIVE
+        life.set_state("owner", STATE_PAUSED, reason="paused by admin")
+        assert life.get("owner")["state"] == STATE_PAUSED
+        # Re-open store / re-run migrate path must not force active again.
+        life2 = CustomerLifecycleStore(tmp_settings.sqlite_path)
+        assert life2.get("owner")["state"] == STATE_PAUSED
+        from tt_elite_bot.ledger import Ledger
+
+        Ledger(tmp_settings.sqlite_path, customer_id="owner")
+        assert life2.get("owner")["state"] == STATE_PAUSED
+
+
+class TestLifecycleBackup:
+    def test_backup_taken_even_when_isolation_already_applied(
+        self, tmp_path: Path
+    ) -> None:
+        from tt_elite_bot.ledger import Ledger
+        from tt_elite_bot.customer_lifecycle import (
+            MIGRATION_ID,
+            apply_customer_lifecycle_v1,
+            migration_applied,
+        )
+
+        db = tmp_path / "iso_then_life.db"
+        # Apply isolation (#48) first via Ledger — no customers table yet
+        # if we strip lifecycle... Ledger applies both. Simulate: create DB
+        # with isolation migration recorded, then run lifecycle alone.
+        led = Ledger(db, customer_id="owner")
+        del led
+        # Remove lifecycle migration marker + customers to re-run lifecycle
+        # on a DB that already has isolation.
+        import sqlite3
+
+        conn = sqlite3.connect(str(db))
+        conn.execute(
+            "DELETE FROM schema_migrations WHERE id = ?", (MIGRATION_ID,)
+        )
+        conn.execute("DROP TABLE IF EXISTS customers")
+        conn.commit()
+        assert not migration_applied(conn)
+        before = {
+            p.name for p in tmp_path.iterdir() if "backup-lifecycle" in p.name
+        }
+        assert apply_customer_lifecycle_v1(conn, db) is True
+        conn.commit()
+        after = {
+            p.name for p in tmp_path.iterdir() if "backup-lifecycle" in p.name
+        }
+        assert after - before, "expected a new .backup-lifecycle-* file"
+        # Idempotent: second call does not create another backup.
+        before2 = set(after)
+        assert apply_customer_lifecycle_v1(conn, db) is False
+        after2 = {
+            p.name for p in tmp_path.iterdir() if "backup-lifecycle" in p.name
+        }
+        assert after2 == before2
+        conn.close()
+
+
+class TestRunnerLifecycleGate:
+    def test_runner_halts_live_when_customer_disabled(
+        self, tmp_path: Path
+    ) -> None:
+        from tt_elite_bot.config import ExecutionMode, load_settings
+        from tt_elite_bot.runner import Runner
+
+        settings = load_settings(
+            sqlite_path=tmp_path / "run.db",
+            user_data_dir=tmp_path / ".browser_profile",
+            artifacts_dir=tmp_path / "artifacts",
+            mode=ExecutionMode.LIVE,
+            customer_id="cust_cli",
+            telegram_bot_token="",
+            telegram_commands_enabled=False,
+            site_timezone="America/Toronto",
+        )
+        life = CustomerLifecycleStore(settings.sqlite_path)
+        life.ensure_customer("cust_cli", state=STATE_DISABLED)
+        runner = Runner(settings, confirm_live=True)
+        report = runner.run_once()
+        assert report.status == "HALT"
+        assert report.messages
+        assert "disabled" in report.messages[0].lower()

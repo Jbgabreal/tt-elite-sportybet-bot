@@ -19,7 +19,26 @@ from tests.conftest import make_match
 
 
 def _future_hhmm(hours: float = 3.0) -> str:
-    return (datetime.now().astimezone() + timedelta(hours=hours)).strftime("%H:%M")
+    """
+    HH:MM kickoff safely ahead of now without midnight-wrap ambiguity.
+
+    SportyBet start times are date-less HH:MM. When ``session_date`` pins the
+    calendar day, a clock that crossed local midnight (e.g. 01:25 after 22:00)
+    is treated as *past* and falsely settles. Stay on today's local calendar
+    day whenever possible; near midnight, clamp to 23:50 the same day.
+    """
+    now = datetime.now().astimezone()
+    target = now + timedelta(hours=float(hours))
+    if target.date() != now.date():
+        end = now.replace(hour=23, minute=50, second=0, microsecond=0)
+        if end <= now + timedelta(minutes=20):
+            # Extremely late local evening: keep a small same-day lead.
+            target = now + timedelta(minutes=20)
+            if target.date() != now.date():
+                target = end
+        else:
+            target = end
+    return target.strftime("%H:%M")
 
 
 def _leg(

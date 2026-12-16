@@ -340,6 +340,10 @@ def live_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 def _two_leg_ticket() -> AccaTicket:
+    # Deterministic future kickoffs (avoid fixed HH:MM that is past in site tz).
+    from tests.conftest import _default_test_kickoff
+
+    kick = _default_test_kickoff()
     return AccaTicket(
         legs=[
             CleanLeg(
@@ -350,6 +354,7 @@ def _two_leg_ticket() -> AccaTicket:
                     1.80,
                     mid="m1",
                     game_id="11732",
+                    start=kick,
                 ),
                 reason="ok",
             ),
@@ -360,7 +365,7 @@ def _two_leg_ticket() -> AccaTicket:
                     "Lukaszewski, Mikolaj",
                     1.90,
                     mid="m2",
-                    start="18:00",
+                    start=kick,
                     game_id="11733",
                 ),
                 reason="ok",
