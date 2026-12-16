@@ -15,6 +15,8 @@ from tt_elite_bot.balance_guard import (
     freshness_from_observed_at,
 )
 from tt_elite_bot.config import Settings
+from tt_elite_bot.customer import OWNER_CUSTOMER_ID
+from tt_elite_bot.customer_lifecycle import CustomerLifecycleStore
 from tt_elite_bot.guardrails import Guardrails
 from tt_elite_bot.h2h import H2HClient
 from tt_elite_bot.ledger import Ledger
@@ -51,9 +53,21 @@ class Runner:
         self.ledger = Ledger(settings.sqlite_path)
         self.guardrails = Guardrails(settings, self.ledger)
         self.notifier = TelegramNotifier(settings)
+        self._lifecycle = CustomerLifecycleStore(settings.sqlite_path)
 
     def close(self) -> None:
         self.notifier.close()
+
+    def _customer_id(self) -> str:
+        return (
+            str(getattr(self.settings, "customer_id", "") or "").strip()
+            or OWNER_CUSTOMER_ID
+        )
+
+    def assert_placement_lifecycle_allowed(self) -> Optional[str]:
+        """Return a block reason if lifecycle forbids placement, else None."""
+        ok, reason = self._lifecycle.placement_allowed(self._customer_id())
+        return None if ok else reason
 
     def run_once(self) -> RunReport:
         messages: list[str] = []
@@ -75,6 +89,13 @@ class Runner:
             msg = "; ".join(daily.reasons)
             logger.error(msg)
             return RunReport(status="HALT", messages=[msg])
+
+        # Lifecycle gate for live placement (same as dashboard paths).
+        if not dry_run:
+            life_block = self.assert_placement_lifecycle_allowed()
+            if life_block:
+                logger.error(life_block)
+                return RunReport(status="HALT", messages=[life_block])
 
         h2h = H2HClient(
             primary_base=self.settings.h2h_primary_base,
@@ -132,6 +153,13 @@ class Runner:
                 for ticket in result.tickets:
                     place_balance = float(balance.available_ngn or 0.0)
                     if not dry_run:
+                        # Re-check lifecycle alongside the fail-closed balance
+                        # guard so a mid-run admin pause still blocks place.
+                        life_block = self.assert_placement_lifecycle_allowed()
+                        if life_block:
+                            messages.append(life_block)
+                            logger.warning(life_block)
+                            break
                         # Fail-closed: never size live stakes from a masked /
                         # stale / unverified balance (display last-known only).
                         observed = self.ledger.get_meta("balance_observed_at")

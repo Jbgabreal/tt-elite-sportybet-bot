@@ -266,6 +266,8 @@ class TestAuthAndApiIsolation:
             ) == "17"
 
         # A put (even with spoofed customer_id in body) must not overwrite B.
+        # Body customer_id is ignored by the schema; auth identity wins → 200
+        # for A's own settings only.
         r = client.put(
             "/api/settings",
             headers={"Authorization": f"Bearer {tok_a}"},
@@ -274,17 +276,15 @@ class TestAuthAndApiIsolation:
                 "customer_id": "cust_b",
             },
         )
-        assert r.status_code in {200, 403, 422}
+        assert r.status_code == 200
         with customer_scope("cust_b"):
             assert svc.ledger.get_dashboard_setting(
                 "auto_scan_interval_minutes"
             ) == "17"
         with customer_scope("cust_a"):
-            a_val = svc.ledger.get_dashboard_setting(
+            assert svc.ledger.get_dashboard_setting(
                 "auto_scan_interval_minutes"
-            )
-        if r.status_code == 200:
-            assert a_val == "99"
+            ) == "99"
 
     def test_index_injects_owner_token_on_localhost(
         self, tmp_settings: Settings

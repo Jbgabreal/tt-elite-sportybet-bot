@@ -234,6 +234,9 @@ class Settings(BaseSettings):
     web_host: str = "127.0.0.1"
     web_port: int = 8000
     auto_scan_enabled: bool = False
+    # Localhost owner GET fallback (env ALLOW_LOCALHOST_OWNER_FALLBACK; default ON).
+    # Kept for the single-owner Windows install; disable only when tightening access.
+    allow_localhost_owner_fallback: bool = True
 
     def decline_patterns_list(self) -> list[str]:
         raw = (self.place_decline_patterns or "").strip()

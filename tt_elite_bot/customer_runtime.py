@@ -1,5 +1,5 @@
 """
-Per-customer runtime handles (ledger, browser lock, balance) for the dashboard.
+Per-customer runtime handles (ledger, browser lock, balance, dashboard state).
 
 Uses a ContextVar so request handlers and background owner tasks bind the
 active customer without rewriting every ``self.ledger`` call site.
@@ -11,8 +11,9 @@ import threading
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import TYPE_CHECKING, Any, Iterator, Optional
 
 from tt_elite_bot.customer import (
     OWNER_CUSTOMER_ID,
@@ -20,6 +21,10 @@ from tt_elite_bot.customer import (
     validate_customer_id,
 )
 from tt_elite_bot.ledger import Ledger
+
+if TYPE_CHECKING:
+    from tt_elite_bot.strategy import AccaTicket, CleanLeg, MatchCandidate, WatchItem
+    from tt_elite_bot.web.schemas import ScanResultOut, ScanStatusOut, SessionStatusOut
 
 _active_customer_id: ContextVar[str] = ContextVar(
     "tt_elite_active_customer_id", default=OWNER_CUSTOMER_ID
@@ -49,16 +54,43 @@ def customer_scope(customer_id: str) -> Iterator[str]:
 
 
 @dataclass
+class CustomerDashboardState:
+    """In-memory per-customer dashboard session (not shared across tenants)."""
+
+    session: Any = None  # SessionStatusOut — set lazily
+    scan: Any = None  # ScanStatusOut
+    last_result: Any = None  # ScanResultOut
+    last_clean_legs: list[Any] = field(default_factory=list)
+    last_watch_items: list[Any] = field(default_factory=list)
+    last_candidates: list[Any] = field(default_factory=list)
+    pending_accas: dict[str, Any] = field(default_factory=dict)
+    pending_stakes: dict[str, float] = field(default_factory=dict)
+    confirm_live: bool = False
+    auto_scan_enabled: bool = False
+    auto_scan_interval: int = 30
+    auto_scan_next_at: Optional[datetime] = None
+    telegram_clean_leg_alerts: bool = False
+    telegram_forward_override_set: bool = False
+    telegram_forward_chat_ids: list[str] = field(default_factory=list)
+    # Per-customer strategy overlay (never mutate shared base_settings).
+    strategy_overrides: dict[str, Any] = field(default_factory=dict)
+    scan_lock: threading.Lock = field(default_factory=threading.Lock)
+    login_lock: threading.Lock = field(default_factory=threading.Lock)
+    settings_loaded: bool = False
+
+
+@dataclass
 class CustomerRuntime:
     customer_id: str
     ledger: Ledger
     browser_lock: threading.Lock = field(default_factory=threading.Lock)
     balance_ngn: Optional[float] = None
     balance_observed_at: Optional[str] = None
+    dash: CustomerDashboardState = field(default_factory=CustomerDashboardState)
 
 
 class CustomerRuntimeRegistry:
-    """Lazy per-customer Ledger + browser lock sharing one SQLite file."""
+    """Lazy per-customer Ledger + browser lock + dashboard state."""
 
     def __init__(self, sqlite_path: Path | str, owner_user_data_dir: Path | str) -> None:
         self.sqlite_path = Path(sqlite_path)

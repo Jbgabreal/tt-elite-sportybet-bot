@@ -167,46 +167,17 @@ class DashboardService:
         self._runner_scan = runner_scan
 
         self._lock = threading.RLock()
-        self._scan_lock = threading.Lock()
-        self._login_lock = threading.Lock()
-
-        self._session = SessionStatusOut(status="Unknown", detail="Not checked yet")
-        # Balance fields are properties backed by the active customer's runtime.
-        rt = self._runtimes.get(OWNER_CUSTOMER_ID)
-        if rt.balance_ngn is not None:
-            self._session = self._session.model_copy(
-                update={
-                    "balance_ngn": rt.balance_ngn,
-                    "balance_observed_at": rt.balance_observed_at,
-                }
-            )
-        self._scan = ScanStatusOut(running=False, phase="idle", message="Ready")
-        self._last_result = ScanResultOut(status="IDLE", reason="No scan yet")
-        # Raw legs from the latest scan — used by manual Test Single placement.
-        self._last_clean_legs: list[CleanLeg] = []
-        self._last_watch_items: list[WatchItem] = []
-        # Upcoming scrape rows for kickoff enrichment when watch/clean omit start_time.
-        self._last_candidates: list[MatchCandidate] = []
-        self._pending_accas: dict[str, AccaTicket] = {}
-        self._pending_stakes: dict[str, float] = {}
-        self._confirm_live = False
-
-        self._auto_scan_enabled = False
-        self._auto_scan_interval = self.base_settings.interval_minutes
-        self._auto_scan_next_at: Optional[datetime] = None
+        # Owner-only background auto-scan thread (not per-customer).
         self._auto_thread: Optional[threading.Thread] = None
         self._auto_stop = threading.Event()
-        self._telegram_clean_leg_alerts = bool(
-            self.base_settings.telegram_clean_leg_alerts
-        )
-        # When True, dashboard DB value overrides env for forward chat ids.
-        self._telegram_forward_override_set = False
-        self._telegram_forward_chat_ids: list[str] = list(
-            getattr(self.base_settings, "telegram_forward_chat_ids", None) or []
-        )
         self._telegram_commands: Optional[TelegramCommandPoller] = None
+        # Lifecycle store (shared SQLite; customer rows).
+        from tt_elite_bot.customer_lifecycle import CustomerLifecycleStore
+
+        self._lifecycle = CustomerLifecycleStore(self.base_settings.sqlite_path)
 
         with customer_scope(OWNER_CUSTOMER_ID):
+            self._ensure_dash_defaults()
             self._load_persisted_settings()
             self.ledger.log_activity("Dashboard service started", category="system")
 
@@ -219,9 +190,180 @@ class DashboardService:
         return self._runtimes.get(self.customer_id).ledger
 
     @property
+    def _dash(self):
+        """Per-customer in-memory dashboard state (hydrated once from ledger)."""
+        rt = self._runtimes.get(self.customer_id)
+        self._ensure_dash_defaults(rt)
+        if not rt.dash.settings_loaded:
+            self._load_persisted_settings()
+        return rt.dash
+
+    def _ensure_dash_defaults(self, rt=None) -> None:
+        rt = rt or self._runtimes.get(self.customer_id)
+        d = rt.dash
+        if d.session is None:
+            d.session = SessionStatusOut(
+                status="Unknown", detail="Not checked yet"
+            )
+            if rt.balance_ngn is not None:
+                d.session = d.session.model_copy(
+                    update={
+                        "balance_ngn": rt.balance_ngn,
+                        "balance_observed_at": rt.balance_observed_at,
+                    }
+                )
+        if d.scan is None:
+            d.scan = ScanStatusOut(running=False, phase="idle", message="Ready")
+        if d.last_result is None:
+            d.last_result = ScanResultOut(status="IDLE", reason="No scan yet")
+        if not d.settings_loaded and d.auto_scan_interval == 30:
+            d.auto_scan_interval = int(self.base_settings.interval_minutes)
+            d.telegram_clean_leg_alerts = bool(
+                self.base_settings.telegram_clean_leg_alerts
+            )
+            d.telegram_forward_chat_ids = list(
+                getattr(self.base_settings, "telegram_forward_chat_ids", None) or []
+            )
+
+    def _settings_for_customer(self) -> Settings:
+        """Base settings plus this customer's strategy overlay (no shared mutate)."""
+        overlay = dict(self._dash.strategy_overrides or {})
+        if not overlay:
+            return self.base_settings
+        return self.base_settings.model_copy(update=overlay)
+
+    @property
     def _browser_lock(self) -> threading.Lock:
         """Per-customer browser op lock (owner profile never shared)."""
         return self._runtimes.get(self.customer_id).browser_lock
+
+    @property
+    def _scan_lock(self) -> threading.Lock:
+        return self._dash.scan_lock
+
+    @property
+    def _login_lock(self) -> threading.Lock:
+        return self._dash.login_lock
+
+    @property
+    def _session(self) -> SessionStatusOut:
+        return self._dash.session
+
+    @_session.setter
+    def _session(self, value: SessionStatusOut) -> None:
+        self._dash.session = value
+
+    @property
+    def _scan(self) -> ScanStatusOut:
+        return self._dash.scan
+
+    @_scan.setter
+    def _scan(self, value: ScanStatusOut) -> None:
+        self._dash.scan = value
+
+    @property
+    def _last_result(self) -> ScanResultOut:
+        return self._dash.last_result
+
+    @_last_result.setter
+    def _last_result(self, value: ScanResultOut) -> None:
+        self._dash.last_result = value
+
+    @property
+    def _last_clean_legs(self) -> list:
+        return self._dash.last_clean_legs
+
+    @_last_clean_legs.setter
+    def _last_clean_legs(self, value: list) -> None:
+        self._dash.last_clean_legs = value
+
+    @property
+    def _last_watch_items(self) -> list:
+        return self._dash.last_watch_items
+
+    @_last_watch_items.setter
+    def _last_watch_items(self, value: list) -> None:
+        self._dash.last_watch_items = value
+
+    @property
+    def _last_candidates(self) -> list:
+        return self._dash.last_candidates
+
+    @_last_candidates.setter
+    def _last_candidates(self, value: list) -> None:
+        self._dash.last_candidates = value
+
+    @property
+    def _pending_accas(self) -> dict:
+        return self._dash.pending_accas
+
+    @_pending_accas.setter
+    def _pending_accas(self, value: dict) -> None:
+        self._dash.pending_accas = value
+
+    @property
+    def _pending_stakes(self) -> dict:
+        return self._dash.pending_stakes
+
+    @_pending_stakes.setter
+    def _pending_stakes(self, value: dict) -> None:
+        self._dash.pending_stakes = value
+
+    @property
+    def _confirm_live(self) -> bool:
+        return self._dash.confirm_live
+
+    @_confirm_live.setter
+    def _confirm_live(self, value: bool) -> None:
+        self._dash.confirm_live = bool(value)
+
+    @property
+    def _auto_scan_enabled(self) -> bool:
+        return self._dash.auto_scan_enabled
+
+    @_auto_scan_enabled.setter
+    def _auto_scan_enabled(self, value: bool) -> None:
+        self._dash.auto_scan_enabled = bool(value)
+
+    @property
+    def _auto_scan_interval(self) -> int:
+        return int(self._dash.auto_scan_interval)
+
+    @_auto_scan_interval.setter
+    def _auto_scan_interval(self, value: int) -> None:
+        self._dash.auto_scan_interval = int(value)
+
+    @property
+    def _auto_scan_next_at(self) -> Optional[datetime]:
+        return self._dash.auto_scan_next_at
+
+    @_auto_scan_next_at.setter
+    def _auto_scan_next_at(self, value: Optional[datetime]) -> None:
+        self._dash.auto_scan_next_at = value
+
+    @property
+    def _telegram_clean_leg_alerts(self) -> bool:
+        return self._dash.telegram_clean_leg_alerts
+
+    @_telegram_clean_leg_alerts.setter
+    def _telegram_clean_leg_alerts(self, value: bool) -> None:
+        self._dash.telegram_clean_leg_alerts = bool(value)
+
+    @property
+    def _telegram_forward_override_set(self) -> bool:
+        return self._dash.telegram_forward_override_set
+
+    @_telegram_forward_override_set.setter
+    def _telegram_forward_override_set(self, value: bool) -> None:
+        self._dash.telegram_forward_override_set = bool(value)
+
+    @property
+    def _telegram_forward_chat_ids(self) -> list[str]:
+        return self._dash.telegram_forward_chat_ids
+
+    @_telegram_forward_chat_ids.setter
+    def _telegram_forward_chat_ids(self, value: list[str]) -> None:
+        self._dash.telegram_forward_chat_ids = list(value or [])
 
     @property
     def _balance_ngn(self) -> Optional[float]:
@@ -238,6 +380,11 @@ class DashboardService:
     @_balance_observed_at.setter
     def _balance_observed_at(self, value: Optional[str]) -> None:
         self._runtimes.get(self.customer_id).balance_observed_at = value
+
+    def assert_placement_lifecycle_allowed(self) -> Optional[str]:
+        """Return a block reason if lifecycle forbids placement, else None."""
+        ok, reason = self._lifecycle.placement_allowed(self.customer_id)
+        return None if ok else reason
 
     def settings_for_browser(self, settings: Optional[Settings] = None) -> Settings:
         """Settings copy with this customer's isolated user_data_dir."""
@@ -501,6 +648,9 @@ class DashboardService:
         return out, changed
 
     def _load_persisted_settings(self) -> None:
+        # Mark loaded first so nested property access does not recurse.
+        d = self._runtimes.get(self.customer_id).dash
+        d.settings_loaded = True
         raw = self.ledger.get_all_dashboard_settings()
         self._auto_scan_enabled = raw.get("auto_scan_enabled", "0") == "1"
         try:
@@ -537,8 +687,8 @@ class DashboardService:
                 if not isinstance(data, dict):
                     raise TypeError("strategy_json must be an object")
                 data, migrated = self._migrate_persisted_strategy(data)
-                # Merge into base_settings for defaults continuity
-                self.base_settings = self.base_settings.model_copy(update=data)
+                # Per-customer overlay — never mutate shared base_settings.
+                d.strategy_overrides = dict(data)
                 if migrated:
                     self.ledger.set_dashboard_setting(
                         "strategy_json", json.dumps(data)
@@ -562,7 +712,7 @@ class DashboardService:
                 telegram_forward_chat_ids=",".join(
                     self._resolved_forward_chat_ids()
                 ),
-                strategy=self._strategy_from_settings(self.base_settings),
+                strategy=self._strategy_from_settings(self._settings_for_customer()),
             )
 
     def update_settings(self, patch: DashboardSettingsUpdate) -> DashboardSettingsOut:
@@ -576,12 +726,11 @@ class DashboardService:
                 )
 
             if patch.strategy is not None:
-                self.base_settings = self.base_settings.model_copy(
-                    update=patch.strategy.model_dump()
-                )
+                data = patch.strategy.model_dump()
+                self._dash.strategy_overrides = dict(data)
                 self.ledger.set_dashboard_setting(
                     "strategy_json",
-                    json.dumps(patch.strategy.model_dump()),
+                    json.dumps(data),
                 )
 
             if patch.execution_mode is not None:
@@ -1455,9 +1604,12 @@ class DashboardService:
 
     def _is_live_auto_place(self) -> bool:
         settings = self.get_settings()
-        return (
+        if not (
             settings.execution_mode == "live" and bool(settings.live_confirmed)
-        )
+        ):
+            return False
+        # Lifecycle must allow placement (disabled/disconnected/paused block).
+        return self.assert_placement_lifecycle_allowed() is None
 
     def _best_effort_clear_slip(self, driver: Any, *, context: str) -> None:
         try:
@@ -1527,9 +1679,7 @@ class DashboardService:
         duplicate prevention even if local status is already settled).
         """
         settings = self.effective_settings()
-        customer_id = str(
-            getattr(settings, "customer_id", "owner") or "owner"
-        ).strip() or "owner"
+        customer_id = self.customer_id
         seeded = 0
         for ticket in self.ledger.tickets_treated_as_open_for_exclusion(
             customer_id=customer_id, limit=200
@@ -1598,9 +1748,7 @@ class DashboardService:
         Does not change settlement outcomes.
         """
         settings = self.effective_settings()
-        customer_id = str(
-            getattr(settings, "customer_id", "owner") or "owner"
-        ).strip() or "owner"
+        customer_id = self.customer_id
         pending_ids = self.ledger.reconciliation_pending_ticket_ids(
             customer_id=customer_id
         )
@@ -3332,6 +3480,14 @@ class DashboardService:
                 stake_ngn=float(req.stake_ngn),
             )
 
+        life_block = self.assert_placement_lifecycle_allowed()
+        if life_block:
+            return TestSingleResponse(
+                ok=False,
+                message=life_block,
+                stake_ngn=float(req.stake_ngn),
+            )
+
         if self._scan.running or self._scan_lock.locked():
             return TestSingleResponse(
                 ok=False,
@@ -3558,6 +3714,13 @@ class DashboardService:
         )
         dry_run = not live_mode
         confirm_live = live_mode
+
+        if live_mode:
+            life_block = self.assert_placement_lifecycle_allowed()
+            if life_block:
+                return PlaceBetResponse(
+                    ok=False, dry_run=True, message=life_block
+                )
 
         # 5R halt blocks automated live placement only; dry-run booking codes
         # and recommendations still proceed (streak remains visible in status).
@@ -3956,9 +4119,7 @@ class DashboardService:
         """
         with self._lock:
             eff = self.effective_settings()
-            customer_id = str(
-                getattr(eff, "customer_id", "owner") or "owner"
-            ).strip() or "owner"
+            customer_id = self.customer_id
             data_source_at = datetime.now(timezone.utc).strftime(
                 "%Y-%m-%dT%H:%M:%SZ"
             )

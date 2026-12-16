@@ -668,6 +668,9 @@ class Ledger:
             )
 
             apply_customer_isolation_v1(conn, self.db_path)
+            from tt_elite_bot.customer_lifecycle import apply_customer_lifecycle_v1
+
+            apply_customer_lifecycle_v1(conn, self.db_path)
             self._backfill_tournament_tags(conn)
             self._backfill_scoreline_first_seen(conn)
             self._clear_sportybet_ticket_ids_matching_leg_game_ids(conn)

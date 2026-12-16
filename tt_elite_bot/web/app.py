@@ -2,26 +2,36 @@
 
 from __future__ import annotations
 
+import logging
+import os
 import subprocess
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import AsyncIterator, Optional
+from typing import Any, AsyncIterator, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from tt_elite_bot.auth import (
     AuthStore,
+    AuthStoreError,
     CustomerContext,
     auth_store_path,
+    build_wagerly_verifier,
+    require_admin,
     require_customer,
 )
 from tt_elite_bot.config import Settings
 from tt_elite_bot.customer import OWNER_CUSTOMER_ID
+from tt_elite_bot.customer_lifecycle import (
+    STATE_PAUSED,
+    connection_status_public,
+)
 from tt_elite_bot.customer_runtime import customer_scope
+from tt_elite_bot.secrets_redact import redact_secrets, refuse_secret_leak
 from tt_elite_bot.web.schemas import (
     ActivityOut,
     DashboardSettingsOut,
@@ -41,6 +51,8 @@ from tt_elite_bot.web.schemas import (
     TestSingleResponse,
 )
 from tt_elite_bot.web.service import DashboardService
+
+logger = logging.getLogger(__name__)
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 TEMPLATE_DIR = PACKAGE_DIR / "templates"
@@ -70,19 +82,32 @@ def _dashboard_asset_version() -> str:
 ASSET_VERSION = _dashboard_asset_version()
 
 
-def _refuse_secret_leak(payload: object, token: str) -> None:
-    blob = str(payload).lower()
-    tok = (token or "").strip()
-    if tok and tok.lower() in blob:
-        raise HTTPException(status_code=500, detail="Refusing to leak secrets")
-    for needle in (
-        "telegram_bot_token",
-        "\"password\"",
-        "authorization",
-        "cookie",
-    ):
-        if needle in blob and needle == "telegram_bot_token":
-            raise HTTPException(status_code=500, detail="Refusing to leak secrets")
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _known_secrets(svc: DashboardService, store: AuthStore) -> list[str]:
+    secrets: list[str] = []
+    tok = (svc.base_settings.telegram_bot_token or "").strip()
+    if tok:
+        secrets.append(tok)
+    owner = store.token_for(OWNER_CUSTOMER_ID)
+    if owner:
+        secrets.append(owner)
+    # Never include profile path as a "known secret" substring check against
+    # benign status text that happens to mention the folder name; the redactor
+    # still strips profile-path *keys*.
+    return secrets
+
+
+def _guard_payload(payload: object, svc: DashboardService, store: AuthStore) -> None:
+    try:
+        refuse_secret_leak(payload, known_secrets=_known_secrets(svc, store))
+    except ValueError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 def create_app(
@@ -92,11 +117,22 @@ def create_app(
     auth_store: Optional[AuthStore] = None,
 ) -> FastAPI:
     svc = service or DashboardService(settings)
-    store = auth_store or AuthStore(
-        auth_store_path(svc.base_settings.sqlite_path)
+    try:
+        store = auth_store or AuthStore(
+            auth_store_path(svc.base_settings.sqlite_path)
+        )
+        # Ensure owner token exists (never logged).
+        store.ensure_owner_token()
+    except AuthStoreError:
+        logger.exception("Auth store failed to load — refusing to start dashboard")
+        raise
+
+    # Env overrides Settings; default ON so the owner install is unchanged.
+    allow_localhost_fallback = _env_bool(
+        "ALLOW_LOCALHOST_OWNER_FALLBACK",
+        bool(getattr(svc.base_settings, "allow_localhost_owner_fallback", True)),
     )
-    # Ensure owner token exists (never logged).
-    store.ensure_owner_token()
+    jwt_verifier = build_wagerly_verifier(svc.base_settings.sqlite_path)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -116,6 +152,8 @@ def create_app(
     )
     app.state.service = svc
     app.state.auth_store = store
+    app.state.jwt_verifier = jwt_verifier
+    app.state.allow_localhost_owner_fallback = allow_localhost_fallback
 
     @app.middleware("http")
     async def api_headers_and_customer_bind(request: Request, call_next):
@@ -141,6 +179,26 @@ def create_app(
 
     def _with_customer(ctx: CustomerContext):
         return customer_scope(ctx.customer_id)
+
+    def _audit_admin(
+        ctx: CustomerContext,
+        event_type: str,
+        message: str,
+        *,
+        subject_key: Optional[str] = None,
+        payload: Optional[dict[str, Any]] = None,
+    ) -> None:
+        # Admin actions are audited against the admin actor's customer_id
+        # (or owner ledger when acting as admin JWT with admin customer_id).
+        with customer_scope(ctx.customer_id):
+            safe_payload = redact_secrets(dict(payload or {}))
+            svc.ledger.record_audit_event(
+                event_type,
+                message,
+                customer_id=ctx.customer_id,
+                subject_key=subject_key,
+                payload=safe_payload if isinstance(safe_payload, dict) else {},
+            )
 
     @app.get("/", response_class=HTMLResponse)
     def index(request: Request) -> HTMLResponse:
@@ -180,9 +238,7 @@ def create_app(
         with _with_customer(ctx):
             status = svc.get_status()
         payload = status.model_dump()
-        _refuse_secret_leak(
-            payload, svc.effective_settings().telegram_bot_token or ""
-        )
+        _guard_payload(payload, svc, store)
         return status
 
     @app.get("/api/summary", response_model=SummaryOut)
@@ -194,9 +250,7 @@ def create_app(
         with _with_customer(ctx):
             summary = svc.get_summary()
         payload = summary.model_dump()
-        _refuse_secret_leak(
-            payload, svc.effective_settings().telegram_bot_token or ""
-        )
+        _guard_payload(payload, svc, store)
         return summary
 
     @app.get("/api/settings", response_model=DashboardSettingsOut)
@@ -356,5 +410,135 @@ def create_app(
                 return svc.settle_ticket(ticket_id, body.result)
             except (ValueError, KeyError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # ------------------------------------------------------------------ admin
+
+    @app.get("/api/admin/customers")
+    def admin_list_customers(
+        request: Request,
+        ctx: CustomerContext = Depends(require_admin),
+    ) -> dict[str, Any]:
+        request.state.customer = ctx
+        rows = [
+            connection_status_public(r) for r in svc._lifecycle.list_customers()
+        ]
+        payload = {"customers": rows}
+        _guard_payload(payload, svc, store)
+        _audit_admin(
+            ctx,
+            "admin.list_customers",
+            "Listed customer connection status",
+            payload={"count": len(rows)},
+        )
+        return payload
+
+    @app.get("/api/admin/customers/{customer_id}")
+    def admin_get_customer(
+        customer_id: str,
+        request: Request,
+        ctx: CustomerContext = Depends(require_admin),
+    ) -> dict[str, Any]:
+        request.state.customer = ctx
+        row = svc._lifecycle.get(customer_id) or svc._lifecycle.ensure_customer(
+            customer_id
+        )
+        payload = connection_status_public(row)
+        _guard_payload(payload, svc, store)
+        _audit_admin(
+            ctx,
+            "admin.get_customer",
+            f"Viewed connection status for {customer_id}",
+            subject_key=customer_id,
+        )
+        return payload
+
+    @app.post("/api/admin/customers/{customer_id}/pause")
+    def admin_pause_customer(
+        customer_id: str,
+        request: Request,
+        ctx: CustomerContext = Depends(require_admin),
+    ) -> dict[str, Any]:
+        request.state.customer = ctx
+        row = svc._lifecycle.set_state(
+            customer_id, STATE_PAUSED, reason="paused by admin"
+        )
+        # Also flip in-memory auto-scan off for that customer if loaded.
+        with customer_scope(customer_id):
+            try:
+                svc.update_settings(
+                    DashboardSettingsUpdate(auto_scan_enabled=False)
+                )
+            except Exception:
+                logger.exception("Failed to disable auto-scan while pausing %s", customer_id)
+        payload = connection_status_public(row)
+        _guard_payload(payload, svc, store)
+        _audit_admin(
+            ctx,
+            "admin.pause_customer",
+            f"Paused automation for {customer_id}",
+            subject_key=customer_id,
+            payload={
+                "customer_id": customer_id,
+                "state": STATE_PAUSED,
+                "is_owner": customer_id == OWNER_CUSTOMER_ID,
+            },
+        )
+        return payload
+
+    @app.get("/api/admin/audit")
+    def admin_audit(
+        request: Request,
+        ctx: CustomerContext = Depends(require_admin),
+        limit: int = 50,
+        customer_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        request.state.customer = ctx
+        # Use admin actor ledger scope, but allow filtering by subject customer.
+        with customer_scope(ctx.customer_id):
+            if customer_id:
+                events = svc.ledger.list_audit_events(
+                    customer_id=customer_id, limit=min(200, max(1, int(limit)))
+                )
+            else:
+                # Cross-customer admin view: query via owner DB connection
+                # by listing each known customer plus admin actor.
+                events = []
+                seen_ids: set[str] = set()
+                for row in svc._lifecycle.list_customers():
+                    cid = str(row.get("customer_id") or "")
+                    if not cid or cid in seen_ids:
+                        continue
+                    seen_ids.add(cid)
+                    events.extend(
+                        svc.ledger.list_audit_events(
+                            customer_id=cid, limit=min(50, max(1, int(limit)))
+                        )
+                    )
+                # Include admin actor's own events (may not be in customers yet).
+                if ctx.customer_id not in seen_ids:
+                    events.extend(
+                        svc.ledger.list_audit_events(
+                            customer_id=ctx.customer_id,
+                            limit=min(50, max(1, int(limit))),
+                        )
+                    )
+                events.sort(key=lambda e: int(e.get("id") or 0), reverse=True)
+                events = events[: min(200, max(1, int(limit)))]
+        # Redact any accidental secret keys in payloads.
+        safe_events = []
+        for ev in events:
+            safe = dict(ev)
+            if isinstance(safe.get("payload"), dict):
+                safe["payload"] = redact_secrets(safe["payload"])
+            safe_events.append(safe)
+        payload = {"events": safe_events}
+        _guard_payload(payload, svc, store)
+        _audit_admin(
+            ctx,
+            "admin.list_audit",
+            "Listed audit events",
+            payload={"limit": limit, "filter_customer_id": customer_id},
+        )
+        return payload
 
     return app
