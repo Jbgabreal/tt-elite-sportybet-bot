@@ -2155,7 +2155,6 @@ class DashboardService:
             code = _sanitize_booking_code(
                 getattr(place, "booking_code", None)
             )
-            code_display = code or "unknown"
             if code:
                 booking_codes.append(code)
             slip_legs = list(getattr(place, "slip_legs", None) or [])
@@ -2185,29 +2184,63 @@ class DashboardService:
             self.ledger.reset_infra_failure_streak()
             placed = True
             reason_code = "OK"
-            place_message = (
-                f"LIVE {bet_type} placed — code {code_display} "
-                f"odds={booking_odds:.2f} stake=₦{plan.stake_ngn:.0f}"
+            from tt_elite_bot.bet_history import ticket_display_label
+            from tt_elite_bot.booking_code_capture import (
+                booking_code_missing_log_line,
             )
-            try:
-                TelegramNotifier(self.effective_settings()).alert_booking(
-                    booking_code=code_display,
-                    stake_ngn=plan.stake_ngn,
-                    ticket=ticket,
-                    mode="live",
-                    dry_run=False,
-                    played_legs=slip_legs,
-                    played_total_odds=booking_odds,
+
+            code_display = ticket_display_label(
+                {
+                    "booking_code": code,
+                    "ticket_id": ticket_id,
+                }
+            )
+            if code:
+                place_message = (
+                    f"LIVE {bet_type} placed — code {code_display} "
+                    f"odds={booking_odds:.2f} stake=₦{plan.stake_ngn:.0f}"
                 )
+            else:
+                place_message = booking_code_missing_log_line(
+                    bet_type=str(bet_type or ""),
+                    local_ticket_id=str(ticket_id or ""),
+                    sportybet_ticket_id=sb_tid,
+                )
+            try:
+                notifier = TelegramNotifier(self.effective_settings())
+                if code:
+                    notifier.alert_booking(
+                        booking_code=code,
+                        stake_ngn=plan.stake_ngn,
+                        ticket=ticket,
+                        mode="live",
+                        dry_run=False,
+                        played_legs=slip_legs,
+                        played_total_odds=booking_odds,
+                    )
+                else:
+                    # Owner chat only — never invent a code; nothing to group.
+                    notifier.alert_booking_code_missing(
+                        sportybet_ticket_id=sb_tid,
+                        local_ticket_id=str(ticket_id or ""),
+                        bet_type=str(bet_type or ""),
+                    )
             except Exception as exc:
                 logger.warning("Telegram live alert failed: %s", exc)
-            self.ledger.log_activity(
-                f"LIVE auto-placed {bet_type} {code_display} "
-                f"stake=₦{plan.stake_ngn:.2f} odds={booking_odds:.2f} "
-                f"for {ticket.label}",
-                level="warning",
-                category="place",
-            )
+            if code:
+                self.ledger.log_activity(
+                    f"LIVE auto-placed {bet_type} {code_display} "
+                    f"stake=₦{plan.stake_ngn:.2f} odds={booking_odds:.2f} "
+                    f"for {ticket.label}",
+                    level="warning",
+                    category="place",
+                )
+            else:
+                self.ledger.log_activity(
+                    place_message,
+                    level="warning",
+                    category="place",
+                )
             return (
                 self._serialize_ticket(
                     ticket,
@@ -3598,7 +3631,14 @@ class DashboardService:
                 code = _sanitize_booking_code(
                     getattr(place, "booking_code", None)
                 )
-                code_display = code or "unknown"
+                from tt_elite_bot.bet_history import ticket_display_label
+                from tt_elite_bot.booking_code_capture import (
+                    booking_code_missing_log_line,
+                )
+
+                code_display = ticket_display_label(
+                    {"booking_code": code, "ticket_id": ticket_id}
+                )
                 slip_legs = list(getattr(place, "slip_legs", None) or [])
                 try:
                     booking_odds = float(
@@ -3607,6 +3647,9 @@ class DashboardService:
                 except (TypeError, ValueError):
                     booking_odds = float(ticket.total_odds)
                 legs_payload = self._legs_payload_with_booking(ticket, slip_legs)
+                sb_tid = str(
+                    getattr(place, "sportybet_ticket_id", None) or ""
+                ).strip() or None
 
                 # Record as test_single — visible in /api/history, settles for
                 # P&L, but does NOT increment daily bets or feed 5R / daily loss.
@@ -3619,18 +3662,36 @@ class DashboardService:
                     scan_odds=ticket.total_odds,
                     booking_odds=booking_odds,
                     mode=TEST_SINGLE_KIND,
+                    sportybet_ticket_id=sb_tid,
                 )
                 placed_ok = True
-                TelegramNotifier(settings).alert_booking(
-                    booking_code=code_display,
-                    stake_ngn=stake,
-                    ticket=ticket,
-                    mode=TEST_SINGLE_KIND,
-                    dry_run=False,
-                    kind=TEST_SINGLE_KIND,
-                    played_legs=slip_legs,
-                    played_total_odds=booking_odds,
-                )
+                notifier = TelegramNotifier(settings)
+                if code:
+                    notifier.alert_booking(
+                        booking_code=code,
+                        stake_ngn=stake,
+                        ticket=ticket,
+                        mode=TEST_SINGLE_KIND,
+                        dry_run=False,
+                        kind=TEST_SINGLE_KIND,
+                        played_legs=slip_legs,
+                        played_total_odds=booking_odds,
+                    )
+                else:
+                    notifier.alert_booking_code_missing(
+                        sportybet_ticket_id=sb_tid,
+                        local_ticket_id=str(ticket_id or ""),
+                        bet_type="single",
+                    )
+                    self.ledger.log_activity(
+                        booking_code_missing_log_line(
+                            bet_type="single",
+                            local_ticket_id=str(ticket_id or ""),
+                            sportybet_ticket_id=sb_tid,
+                        ),
+                        level="warning",
+                        category="place",
+                    )
                 self.ledger.log_activity(
                     (
                         f"TEST SINGLE placed {code_display} "
@@ -3942,7 +4003,14 @@ class DashboardService:
                 code = _sanitize_booking_code(
                     getattr(place, "booking_code", None)
                 )
-                code_display = code or "unknown"
+                from tt_elite_bot.bet_history import ticket_display_label
+                from tt_elite_bot.booking_code_capture import (
+                    booking_code_missing_log_line,
+                )
+
+                code_display = ticket_display_label(
+                    {"booking_code": code, "ticket_id": ticket_id}
+                )
                 slip_legs = list(getattr(place, "slip_legs", None) or [])
                 try:
                     booking_odds = float(
@@ -3951,6 +4019,9 @@ class DashboardService:
                 except (TypeError, ValueError):
                     booking_odds = float(ticket.total_odds)
                 legs_payload = self._legs_payload_with_booking(ticket, slip_legs)
+                sb_tid = str(
+                    getattr(place, "sportybet_ticket_id", None) or ""
+                ).strip() or None
                 self.ledger.record_open_ticket(
                     ticket_id,
                     booking_code=code,
@@ -3960,27 +4031,50 @@ class DashboardService:
                     scan_odds=ticket.total_odds,
                     booking_odds=booking_odds,
                     mode="live",
+                    sportybet_ticket_id=sb_tid,
                 )
                 placed_ok = True
                 self.ledger.increment_daily_bet(stake)
-                TelegramNotifier(settings).alert_booking(
-                    booking_code=code_display,
-                    stake_ngn=stake,
-                    ticket=ticket,
-                    mode="live",
-                    dry_run=False,
-                    played_legs=slip_legs,
-                    played_total_odds=booking_odds,
-                )
-                self.ledger.log_activity(
-                    f"LIVE placed {code_display} stake=₦{stake:.2f}",
-                    level="warning",
-                    category="place",
-                )
+                notifier = TelegramNotifier(settings)
+                if code:
+                    notifier.alert_booking(
+                        booking_code=code,
+                        stake_ngn=stake,
+                        ticket=ticket,
+                        mode="live",
+                        dry_run=False,
+                        played_legs=slip_legs,
+                        played_total_odds=booking_odds,
+                    )
+                    self.ledger.log_activity(
+                        f"LIVE placed {code_display} stake=₦{stake:.2f}",
+                        level="warning",
+                        category="place",
+                    )
+                    msg = f"Live bet placed — code {code_display}"
+                else:
+                    notifier.alert_booking_code_missing(
+                        sportybet_ticket_id=sb_tid,
+                        local_ticket_id=str(ticket_id or ""),
+                        bet_type=str(
+                            getattr(ticket, "bet_type", None) or "live"
+                        ),
+                    )
+                    miss = booking_code_missing_log_line(
+                        bet_type=str(
+                            getattr(ticket, "bet_type", None) or "live"
+                        ),
+                        local_ticket_id=str(ticket_id or ""),
+                        sportybet_ticket_id=sb_tid,
+                    )
+                    self.ledger.log_activity(
+                        miss, level="warning", category="place"
+                    )
+                    msg = miss
                 return PlaceBetResponse(
                     ok=True,
                     dry_run=False,
-                    message=f"Live bet placed — code {code_display}",
+                    message=msg,
                     booking_code=code,
                     ticket_id=ticket_id,
                 )
@@ -4291,6 +4385,44 @@ class DashboardService:
                         ),
                         category="settle",
                     )
+                    # Ticket-id-only backfill for placeholders missing a
+                    # booking code (History never shows the share code).
+                    backfill_fn = getattr(
+                        active, "backfill_sportybet_ticket_ids", None
+                    )
+                    if callable(backfill_fn):
+                        try:
+                            filled = backfill_fn(
+                                open_locals,
+                                navigate=True,
+                                return_to_tournament=False,
+                                activity_log=self.ledger.log_activity,
+                            )
+                            for local_id, sb_id in (filled or {}).items():
+                                if self.ledger.set_sportybet_ticket_id(
+                                    local_id, sb_id
+                                ):
+                                    self.ledger.log_activity(
+                                        (
+                                            "Backfilled sportybet_ticket_id="
+                                            f"{sb_id} for "
+                                            f"{ticket_display_label({'ticket_id': local_id})}"
+                                        ),
+                                        category="settle",
+                                    )
+                            # Refresh open locals after backfill so settlement
+                            # matching can use newly stored ticket ids.
+                            if filled:
+                                open_locals = [
+                                    t
+                                    for t in self.ledger.list_tickets(limit=200)
+                                    if str(t.get("status") or "").lower()
+                                    == "open"
+                                ]
+                        except Exception as exc:
+                            logger.info(
+                                "sportybet ticket-id backfill skipped: %s", exc
+                            )
                     # Open-local-first: only open Ticket Details for list rows
                     # that soft-match an open local ticket (never Delete/Cashout).
                     try:

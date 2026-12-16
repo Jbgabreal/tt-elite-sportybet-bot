@@ -555,7 +555,11 @@ class Runner:
                 code = _sanitize_booking_code(
                     getattr(place, "booking_code", None)
                 )
-                code_display = code or "unknown"
+                from tt_elite_bot.bet_history import ticket_display_label
+                from tt_elite_bot.booking_code_capture import (
+                    booking_code_missing_log_line,
+                )
+
                 if code:
                     codes.append(code)
                 slip_legs = list(getattr(place, "slip_legs", None) or [])
@@ -568,6 +572,9 @@ class Runner:
                 bet_type = getattr(ticket, "bet_type", None) or (
                     "single" if len(ticket.legs) == 1 else "acca"
                 )
+                sb_tid = str(
+                    getattr(place, "sportybet_ticket_id", None) or ""
+                ).strip() or None
                 self.ledger.record_open_ticket(
                     ticket_id,
                     booking_code=code,
@@ -578,22 +585,42 @@ class Runner:
                     booking_odds=booking_odds,
                     mode="live",
                     bet_type=bet_type,
+                    sportybet_ticket_id=sb_tid,
                 )
                 placed_ok = True
                 self.ledger.increment_daily_bet(stake)
-                self.notifier.alert_booking(
-                    booking_code=code_display,
-                    stake_ngn=stake,
-                    ticket=ticket,
-                    mode=mode_label,
-                    dry_run=False,
-                    played_legs=slip_legs,
-                    played_total_odds=booking_odds,
+                code_display = ticket_display_label(
+                    {"booking_code": code, "ticket_id": ticket_id}
                 )
-                messages.append(
-                    f"LIVE placed ticket {ticket_id} code={code_display} "
-                    f"stake=₦{stake:.2f}"
-                )
+                if code:
+                    self.notifier.alert_booking(
+                        booking_code=code,
+                        stake_ngn=stake,
+                        ticket=ticket,
+                        mode=mode_label,
+                        dry_run=False,
+                        played_legs=slip_legs,
+                        played_total_odds=booking_odds,
+                    )
+                    messages.append(
+                        f"LIVE placed ticket {ticket_id} code={code_display} "
+                        f"stake=₦{stake:.2f}"
+                    )
+                else:
+                    self.notifier.alert_booking_code_missing(
+                        sportybet_ticket_id=sb_tid,
+                        local_ticket_id=str(ticket_id or ""),
+                        bet_type=str(bet_type or ""),
+                    )
+                    miss = booking_code_missing_log_line(
+                        bet_type=str(bet_type or ""),
+                        local_ticket_id=str(ticket_id or ""),
+                        sportybet_ticket_id=sb_tid,
+                    )
+                    self.ledger.log_activity(
+                        miss, level="warning", category="place"
+                    )
+                    messages.append(miss)
         except SessionWallError as exc:
             try:
                 driver.clear_betslip(require_empty=False)

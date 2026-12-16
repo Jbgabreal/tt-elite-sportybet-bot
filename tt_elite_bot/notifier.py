@@ -1006,6 +1006,44 @@ class TelegramNotifier:
             self._forward_placement_message(forward_text)
         return ok
 
+    def alert_booking_code_missing(
+        self,
+        *,
+        sportybet_ticket_id: Optional[str] = None,
+        local_ticket_id: Optional[str] = None,
+        bet_type: str = "",
+    ) -> bool:
+        """
+        Owner-chat-only notice when the success-modal booking code was missed.
+
+        Never forwards to group chats. Includes SportyBet ticket ID when known
+        so settlement / duplicate prevention can continue without a fake code.
+        """
+        sb = str(sportybet_ticket_id or "").strip()
+        local = str(local_ticket_id or "").strip()
+        kind = (bet_type or "").strip().lower()
+        lines = [
+            "⚠️ <b>TT Elite — booking code not captured</b>",
+        ]
+        if kind:
+            lines.append(f"Bet type: <code>{escape_html(kind)}</code>")
+        if sb:
+            lines.append(
+                f"Ticket ID: <code>{escape_html(sb)}</code>"
+            )
+        elif local:
+            lines.append(
+                f"Local ticket: <code>{escape_html(local)}</code>"
+            )
+        else:
+            lines.append("Ticket ID: <i>not available yet</i>")
+        lines.append(
+            "Bet was placed on SportyBet; share code was not read from the "
+            "success modal. No group message sent."
+        )
+        # Owner / main chat only — do not call _forward_placement_message.
+        return self.send("\n".join(lines))
+
     def maybe_alert_pass(self, result: StrategyResult) -> bool:
         if self.settings.silent_on_pass:
             return False
