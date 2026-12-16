@@ -10,6 +10,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
+from tt_elite_bot.booking_code_capture import (
+    DEFAULT_POST_PLACE_CODE_TIMEOUT_S,
+    extract_booking_code_from_modal_text,
+    is_valid_booking_code as _is_valid_booking_code,
+    redact_placement_modal_text,
+    sanitize_booking_code as _sanitize_booking_code,
+)
 from tt_elite_bot.config import Settings
 from tt_elite_bot.notifier import match_too_close_to_start
 from tt_elite_bot.placement import (
@@ -57,54 +64,6 @@ _ODDS_ONLY_RE = re.compile(r"^\d+(?:\.\d+)?$")
 _BET_HISTORY_URL = (
     "https://www.sportybet.com/ng/my_accounts/bet_history/sport_bets"
 )
-
-# 6-char alnum tokens that must never be treated as a Booking Code.
-_INVALID_BOOKING_CODES = frozenset(
-    {
-        "LOGOUT",
-        "LOGIN",
-        "SIGNIN",
-        "SIGNUP",
-        "CANCEL",
-        "CONFIRM",
-        "REMOVE",
-        "DELETE",
-        "CLOSE",
-        "SUBMIT",
-        "ACCEPT",
-        "REJECT",
-        "FAILED",
-        "ERROR",
-        "SUCCESS",
-        "PENDING",
-        "OPENED",
-        "CLOSED",
-        "SPORTS",
-        "BUTTON",
-        "DIALOG",
-        "MODALS",
-    }
-)
-
-
-def _is_valid_booking_code(code: str) -> bool:
-    text = (code or "").strip().upper()
-    if not re.fullmatch(r"[A-Z0-9]{6}", text):
-        return False
-    if text in _INVALID_BOOKING_CODES:
-        return False
-    # Require at least one digit — SportyBet codes are mixed, sentinels are words.
-    if not re.search(r"\d", text):
-        return False
-    return True
-
-
-def _sanitize_booking_code(code: Optional[str]) -> Optional[str]:
-    """Return a validated booking code, or None (never a sentinel / empty)."""
-    text = (code or "").strip().upper()
-    if not text or not _is_valid_booking_code(text):
-        return None
-    return text
 
 
 @dataclass(frozen=True)
@@ -3602,13 +3561,15 @@ class SportyBetDriver:
         return_to_tournament: bool = True,
         open_tickets: Optional[Sequence[dict[str, Any]]] = None,
         activity_log: Optional[Any] = None,
+        require_settled: bool = True,
     ) -> list[Any]:
         """
-        Read settled SportyBet tickets for open local tickets only.
+        Read SportyBet Bet History tickets for open local tickets.
 
         Flow (Bukola):
         1. Start from open local tickets.
-        2. Settled filter; leave All Dates alone.
+        2. Apply ``views`` filters (default Settled). When ``require_settled``
+           is True and Settled was not clicked, fall back to Settled.
         3. Read list page 1; page further only while rows are newer than the
            oldest open ticket (cap ~3 pages).
         4. Pre-match list rows by placed time, type, surname set, stake.
@@ -3664,7 +3625,7 @@ class SportyBetDriver:
                     clicked_filters.append(str(label))
                     if re.search(r"settled", str(label), flags=re.I):
                         settled_clicked = True
-            if not settled_clicked:
+            if require_settled and not settled_clicked:
                 if self._click_bet_history_tab("Settled"):
                     clicked_filters.append("Settled")
                     settled_clicked = True
@@ -3776,7 +3737,14 @@ class SportyBetDriver:
                             )
                     finally:
                         self._navigate_back_from_ticket_detail()
-                        self._click_bet_history_tab("Settled")
+                        # Restore the active filter tab after detail back-nav.
+                        restore = (
+                            "Settled"
+                            if require_settled or settled_clicked
+                            else (clicked_filters[0] if clicked_filters else "Unsettled")
+                        )
+                        if not self._is_forbidden_history_control(restore):
+                            self._click_bet_history_tab(restore)
 
                 if not should_fetch_next_list_page(
                     page_number=page_number,
@@ -4329,88 +4297,190 @@ class SportyBetDriver:
                 pass
         return False
 
-    def _read_post_place_booking_code(self, *, timeout_s: float = 8.0) -> Optional[str]:
+    def _success_modal_visible(self) -> bool:
+        """True when a post-place success / share / booking modal is on screen."""
+        try:
+            modal = self.selectors.locate_success_modal(self.page)
+            for i in range(min(modal.count(), 8)):
+                try:
+                    if modal.nth(i).is_visible():
+                        return True
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        try:
+            if self._booking_code_modal_visible():
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _wait_for_success_modal(self, *, timeout_s: float) -> bool:
+        """Poll until the success modal appears (or timeout). Does not close it."""
+        deadline = time.time() + max(0.2, timeout_s)
+        while time.time() < deadline:
+            if self._success_modal_visible():
+                return True
+            time.sleep(0.2)
+        return self._success_modal_visible()
+
+    def _collect_post_place_modal_texts(self) -> list[str]:
+        """Visible success-modal texts plus toast / booking-code node text."""
+        texts: list[str] = []
+
+        def _as_text(value: Any) -> str:
+            return value if isinstance(value, str) else ""
+
+        try:
+            modal = self.selectors.locate_success_modal(self.page)
+            for i in range(min(modal.count(), 8)):
+                try:
+                    node = modal.nth(i)
+                    if not node.is_visible():
+                        continue
+                    text = _as_text(node.inner_text(timeout=1200))
+                    if text.strip():
+                        texts.append(text)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        try:
+            toast = self.page.locator(self.selectors.success_toast)
+            for i in range(min(toast.count(), 4)):
+                try:
+                    t = _as_text(toast.nth(i).inner_text(timeout=800))
+                    if t.strip():
+                        texts.append(t)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        try:
+            loc = self.selectors.locate_booking_code(self.page)
+            for i in range(min(loc.count(), 4)):
+                try:
+                    node = loc.nth(i)
+                    if not node.is_visible():
+                        continue
+                    t = _as_text(node.inner_text(timeout=800))
+                    if t.strip():
+                        texts.append(t)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return texts
+
+    def _read_post_place_booking_code(
+        self, *, timeout_s: float = DEFAULT_POST_PLACE_CODE_TIMEOUT_S
+    ) -> Optional[str]:
         """
         Read booking/share code from the post-Confirm success modal.
 
-        Never returns sentinel words (LOGOUT, CANCEL, …). Returns None when
-        the code cannot be found — the bet still counts as placed.
+        Waits for the modal, then retries every variant until ``timeout_s``.
+        Does not close the modal or navigate. Never returns sentinel words
+        (LOGOUT, CANCEL, …). Returns None when the code cannot be found —
+        the bet still counts as placed.
         """
-        deadline = time.time() + max(0.5, timeout_s)
+        total = max(0.5, float(timeout_s))
+        # Spend up to ~40% of the budget waiting for the modal to appear.
+        wait_budget = min(8.0, total * 0.4)
+        self._wait_for_success_modal(timeout_s=wait_budget)
+        deadline = time.time() + total
         while time.time() < deadline:
-            # Prefer visible success / share / booking modal text.
-            try:
-                modal = self.selectors.locate_success_modal(self.page)
-                for i in range(min(modal.count(), 6)):
-                    try:
-                        node = modal.nth(i)
-                        if not node.is_visible():
-                            continue
-                        text = node.inner_text(timeout=1200) or ""
-                    except Exception:
-                        continue
-                    if not isinstance(text, str):
-                        continue
-                    for m in re.finditer(r"\b([A-Z0-9]{6})\b", text.upper()):
-                        code = _sanitize_booking_code(m.group(1))
-                        if code:
-                            return code
-            except Exception:
-                pass
+            for text in self._collect_post_place_modal_texts():
+                code = extract_booking_code_from_modal_text(text)
+                if code:
+                    return code
             # Dedicated booking-code nodes (same hooks as Book Bet modal).
             code = _sanitize_booking_code(self._read_booking_code())
             if code:
                 return code
-            # Page-level fallback: Bet Successful / Booking Code / Share nearby.
+            # Page-level fallback near success labels (body may include chrome).
             try:
-                body = self.page.locator("body").inner_text(timeout=2000) or ""
+                body = self.page.locator("body").inner_text(timeout=1500) or ""
                 if isinstance(body, str):
-                    near = re.search(
-                        r"(?:Bet\s*Successful|Booking\s*Code|Share(?:\s*Code)?)"
-                        r"[^A-Z0-9]{0,48}([A-Z0-9]{6})",
-                        body,
-                        flags=re.I,
-                    )
-                    if near:
-                        code = _sanitize_booking_code(near.group(1))
-                        if code:
-                            return code
+                    code = extract_booking_code_from_modal_text(body)
+                    if code:
+                        return code
             except Exception:
                 pass
             time.sleep(0.25)
         return None
 
-    def _dump_post_place_modal_forensics(self, label: str = "post_place_no_booking") -> None:
-        """Screenshot + modal/body text when booking code capture fails."""
+    def _dump_post_place_modal_forensics(
+        self, label: str = "post_place_no_booking"
+    ) -> None:
+        """
+        Screenshot + redacted modal text when booking-code capture fails.
+
+        Masks the header balance area in the screenshot when feasible.
+        Amounts in the text dump are redacted; codes/ids stay visible.
+        """
         try:
-            self.screenshot(label)
-        except Exception as exc:
-            logger.debug("Post-place forensic screenshot skipped: %s", exc)
-        try:
-            path = self._artifact_stamp(label, ".txt")
-            chunks: list[str] = []
+            path = self._artifact_stamp(label, ".png")
+            mask: list[Any] = []
             try:
-                modal = self.selectors.locate_success_modal(self.page)
-                for i in range(min(modal.count(), 6)):
+                bal = self.selectors.locate_balance(self.page)
+                for i in range(min(bal.count(), 4)):
                     try:
-                        node = modal.nth(i)
+                        node = bal.nth(i)
                         if node.is_visible():
-                            text = node.inner_text(timeout=1000)
-                            if isinstance(text, str) and text.strip():
-                                chunks.append(f"--- modal[{i}] ---\n{text}")
+                            mask.append(node)
                     except Exception:
                         continue
             except Exception:
                 pass
             try:
+                # Playwright mask hides wallet digits in the forensic shot.
+                self.page.screenshot(
+                    path=str(path), full_page=True, mask=mask or None
+                )
+                logger.info("Post-place forensic screenshot saved: %s", path)
+            except TypeError:
+                # Older Playwright without mask= — plain screenshot.
+                self.page.screenshot(path=str(path), full_page=True)
+                logger.info("Post-place forensic screenshot saved: %s", path)
+            except Exception as exc:
+                logger.debug("Post-place forensic screenshot skipped: %s", exc)
+                try:
+                    self.screenshot(label)
+                except Exception:
+                    pass
+        except Exception as exc:
+            logger.debug("Post-place forensic screenshot skipped: %s", exc)
+        try:
+            path = self._artifact_stamp(label, ".txt")
+            chunks: list[str] = []
+            for i, text in enumerate(self._collect_post_place_modal_texts()):
+                redacted = redact_placement_modal_text(text)
+                if redacted.strip():
+                    chunks.append(f"--- modal[{i}] ---\n{redacted}")
+            try:
                 body = self.page.locator("body").inner_text(timeout=1500)
                 if isinstance(body, str) and body.strip():
-                    chunks.append("--- body ---\n" + body[:4000])
+                    chunks.append(
+                        "--- body ---\n"
+                        + redact_placement_modal_text(body[:4000])
+                    )
             except Exception:
                 pass
             if chunks:
                 path.write_text("\n\n".join(chunks), encoding="utf-8")
-                logger.info("Post-place modal forensics saved: %s", path)
+                logger.info(
+                    "Post-place modal forensics (amounts redacted) saved: %s",
+                    path,
+                )
+                # Also emit a compact redacted preview into the activity log stream.
+                preview = redact_placement_modal_text(
+                    " | ".join(chunks)[:800]
+                )
+                logger.warning(
+                    "Post-place booking code miss — modal text (redacted): %s",
+                    preview,
+                )
         except Exception as exc:
             logger.debug("Post-place modal text dump skipped: %s", exc)
 
@@ -4501,6 +4571,168 @@ class SportyBetDriver:
         except Exception:
             pass
         return False
+
+    def capture_ticket_id_from_history_fallback(
+        self,
+        *,
+        legs: Sequence[Any],
+        stake_ngn: float,
+        total_odds: float,
+        reject_ids: Optional[Sequence[str]] = None,
+        return_to_tournament: bool = True,
+    ) -> Optional[str]:
+        """
+        Read-only Bet History / Open Bets fallback for the SportyBet ticket ID.
+
+        Matches on leg Game IDs + pick side, stake, total odds (and placement
+        window via the shared matcher). Never invents a booking code. Never
+        clicks Cashout, Delete, Place, Confirm, or Book a Bet.
+        """
+        from tt_elite_bot.booking_code_capture import match_history_for_ticket_id
+        from tt_elite_bot.bet_history import pick_side_from_leg_payload
+
+        # Build a synthetic local ticket dict for the matcher.
+        leg_payloads: list[dict[str, Any]] = []
+        for leg in legs or []:
+            if isinstance(leg, dict):
+                leg_payloads.append(dict(leg))
+                continue
+            # CleanLeg-like objects from placement.
+            match = getattr(leg, "match", None)
+            payload: dict[str, Any] = {
+                "selection": getattr(leg, "selection", None)
+                or getattr(match, "selection", None)
+                or getattr(match, "player_a", None),
+                "game_id": getattr(match, "game_id", None)
+                or getattr(leg, "game_id", None),
+                "match_id": getattr(match, "match_id", None)
+                or getattr(leg, "match_id", None),
+                "player_a": getattr(match, "player_a", None),
+                "player_b": getattr(match, "player_b", None),
+                "odds": getattr(leg, "odds", None)
+                or getattr(match, "odds", None),
+            }
+            side = pick_side_from_leg_payload(payload)
+            if side:
+                payload["pick_side"] = side
+            leg_payloads.append(payload)
+
+        open_ticket: dict[str, Any] = {
+            "legs": leg_payloads,
+            "stake_ngn": float(stake_ngn or 0),
+            "booking_odds": float(total_odds or 0),
+            "total_odds": float(total_odds or 0),
+            "status": "open",
+            "mode": "live",
+        }
+        try:
+            history = self.read_bet_history_tickets(
+                views=("Unsettled", "Open", "Running", "Pending"),
+                navigate=True,
+                return_to_tournament=return_to_tournament,
+                open_tickets=[open_ticket],
+                require_settled=False,
+            )
+        except Exception as exc:
+            logger.warning("History ticket-id fallback scrape failed: %s", exc)
+            return None
+
+        hit = match_history_for_ticket_id(
+            open_ticket, history, settings=self.settings
+        )
+        if hit is None:
+            return None
+        tid = str(hit.ticket_id or "").strip()
+        if not tid:
+            return None
+        rejected = {str(x).strip() for x in (reject_ids or []) if str(x).strip()}
+        if tid in rejected:
+            logger.info(
+                "Ignoring History ticket id %s (equals a leg game id)", tid
+            )
+            return None
+        return tid
+
+    def backfill_sportybet_ticket_ids(
+        self,
+        open_tickets: Sequence[dict[str, Any]],
+        *,
+        navigate: bool = True,
+        return_to_tournament: bool = True,
+        activity_log: Optional[Any] = None,
+    ) -> dict[str, str]:
+        """
+        Fill ``sportybet_ticket_id`` for open local tickets missing a booking
+        code. Booking codes are never invented — History never shows them.
+
+        Returns mapping of local ``ticket_id`` → SportyBet ticket id.
+        Read-only: never Cashout / Delete / Place.
+        """
+        from tt_elite_bot.booking_code_capture import (
+            match_history_for_ticket_id,
+            needs_ticket_id_backfill,
+        )
+        from tt_elite_bot.bet_history import ticket_display_label
+
+        targets = [
+            dict(t)
+            for t in (open_tickets or [])
+            if isinstance(t, dict) and needs_ticket_id_backfill(t)
+        ]
+        if not targets:
+            return {}
+
+        def _alog(msg: str, *, level: str = "info") -> None:
+            logger.info("%s", msg)
+            if activity_log is None:
+                return
+            try:
+                activity_log(str(msg), level=level, category="settle")
+            except TypeError:
+                try:
+                    activity_log(str(msg), category="settle")
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+        _alog(
+            "Ticket-id backfill: "
+            f"{len(targets)} open ticket(s) missing booking code + sportybet id "
+            f"labels={[ticket_display_label(t) for t in targets[:12]]}"
+        )
+        try:
+            history = self.read_bet_history_tickets(
+                views=("Unsettled", "Open", "Running", "Pending"),
+                navigate=navigate,
+                return_to_tournament=return_to_tournament,
+                open_tickets=targets,
+                activity_log=activity_log,
+                require_settled=False,
+            )
+        except Exception as exc:
+            _alog(f"Ticket-id backfill scrape failed: {exc}", level="warning")
+            return {}
+
+        filled: dict[str, str] = {}
+        for ticket in targets:
+            local_id = str(ticket.get("ticket_id") or "").strip()
+            if not local_id:
+                continue
+            hit = match_history_for_ticket_id(
+                ticket, history, settings=self.settings
+            )
+            if hit is None:
+                continue
+            sb = str(hit.ticket_id or "").strip()
+            if not sb:
+                continue
+            filled[local_id] = sb
+            _alog(
+                f"Ticket-id backfill: {ticket_display_label(ticket)} "
+                f"→ sportybet_ticket_id={sb}"
+            )
+        return filled
 
     def place_bet(
         self,
@@ -4802,21 +5034,9 @@ class SportyBetDriver:
             return conflict
 
         success = self._detect_place_success(before_balance=balance_before)
-        # Live booking/share code lives on the post-Confirm success modal —
-        # never obtained via Book Bet on the live path.
-        booking_code = self._read_post_place_booking_code(timeout_s=8.0)
-        if not booking_code:
-            # Short retry — modal can lag behind the success toast.
-            time.sleep(0.8)
-            booking_code = self._read_post_place_booking_code(timeout_s=4.0)
-        if booking_code:
-            logger.info("Post-place booking code captured: %s", booking_code)
-        else:
-            logger.warning(
-                "Post-place booking code not found — recording as unknown; "
-                "ticket remains matchable via Bet History fixture ids"
-            )
-            self._dump_post_place_modal_forensics("post_place_no_booking")
+        # Live booking/share code lives ONLY on the post-Confirm success modal.
+        # Do not close, clear, or navigate until the code is read or the
+        # bounded timeout elapses. Never use Book a Bet after live Place.
         reject_game_ids: list[str] = []
         for leg in played_legs or []:
             if not isinstance(leg, dict):
@@ -4828,18 +5048,54 @@ class SportyBetDriver:
                 m = re.match(r"^(?:id:)?(\d+)$", raw, flags=re.I)
                 if m:
                     reject_game_ids.append(m.group(1))
-        sportybet_ticket_id = self._read_post_place_sportybet_ticket_id(
-            timeout_s=3.0, reject_ids=reject_game_ids
+
+        booking_code = self._read_post_place_booking_code(
+            timeout_s=DEFAULT_POST_PLACE_CODE_TIMEOUT_S
         )
+        # Ticket Details ID from the same modal (while still open).
+        sportybet_ticket_id = self._read_post_place_sportybet_ticket_id(
+            timeout_s=4.0, reject_ids=reject_game_ids
+        )
+        if booking_code:
+            logger.info("Post-place booking code captured: %s", booking_code)
+        else:
+            logger.warning(
+                "Post-place booking code not found after %.0fs — "
+                "leaving booking_code missing (never invent a fake code); "
+                "will try read-only ticket-id fallback from History/Open Bets",
+                DEFAULT_POST_PLACE_CODE_TIMEOUT_S,
+            )
+            self._dump_post_place_modal_forensics("post_place_no_booking")
         if sportybet_ticket_id:
             logger.info(
                 "Post-place SportyBet ticket id captured: %s",
                 sportybet_ticket_id,
             )
+
         try:
             self._close_post_place_modal(timeout_s=6.0)
         except Exception as exc:
             logger.debug("Post-place modal close skipped: %s", exc)
+
+        # Read-only History / Open Bets fallback: ticket ID only, never a code.
+        if not sportybet_ticket_id:
+            try:
+                sportybet_ticket_id = self.capture_ticket_id_from_history_fallback(
+                    legs=played_legs or [],
+                    stake_ngn=float(stake_ngn or 0),
+                    total_odds=float(played_total or expected_total_odds or 0),
+                    reject_ids=reject_game_ids,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Post-place ticket-id History fallback failed: %s", exc
+                )
+            if sportybet_ticket_id:
+                logger.info(
+                    "Post-place SportyBet ticket id from History/Open Bets: %s",
+                    sportybet_ticket_id,
+                )
+
         shot = self.screenshot(
             "place_bet_done" if success else "place_bet_submitted"
         )

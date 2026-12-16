@@ -70,6 +70,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Mark a ticket settled: win|loss|void (updates 5R streak)",
     )
     p.add_argument(
+        "--backfill-ticket-ids",
+        action="store_true",
+        help=(
+            "Read-only: fill sportybet_ticket_id for open placeholder tickets "
+            "from Bet History / Open Bets (never invents a booking code)"
+        ),
+    )
+    p.add_argument(
         "--record-scoreline",
         nargs=6,
         metavar=("MATCH_ID", "PLAYER_A", "PLAYER_B", "WINNER", "SCORE_A", "SCORE_B"),
@@ -126,6 +134,7 @@ def main(argv: list[str] | None = None) -> int:
         bool(args.settle_ticket),
         bool(args.record_scoreline),
         args.web,
+        args.backfill_ticket_ids,
     ]
     if sum(1 for a in actions if a) == 0:
         build_parser().print_help()
@@ -147,6 +156,36 @@ def main(argv: list[str] | None = None) -> int:
     if args.reset_kill_switch:
         guards.reset_kill_switch()
         print("Kill switch reset. Consecutive losses cleared.")
+        return 0
+
+    if args.backfill_ticket_ids:
+        from tt_elite_bot.booking_code_capture import needs_ticket_id_backfill
+        from tt_elite_bot.bet_history import ticket_display_label
+
+        open_locals = [
+            t
+            for t in ledger.list_tickets(limit=200)
+            if needs_ticket_id_backfill(t)
+        ]
+        if not open_locals:
+            print("No open tickets need sportybet_ticket_id backfill.")
+            return 0
+        with SportyBetDriver(settings, headed=settings.headed) as driver:
+            filled = driver.backfill_sportybet_ticket_ids(
+                open_locals,
+                navigate=True,
+                return_to_tournament=True,
+                activity_log=ledger.log_activity,
+            )
+        n = 0
+        for local_id, sb_id in (filled or {}).items():
+            if ledger.set_sportybet_ticket_id(local_id, sb_id):
+                n += 1
+                print(
+                    f"Backfilled {ticket_display_label({'ticket_id': local_id})} "
+                    f"→ sportybet_ticket_id={sb_id}"
+                )
+        print(f"Backfilled {n} ticket id(s); booking codes left missing.")
         return 0
 
     if args.settle_ticket:

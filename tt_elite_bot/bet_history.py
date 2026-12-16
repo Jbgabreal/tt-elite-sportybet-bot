@@ -228,6 +228,9 @@ def game_id_from_leg_payload(leg: dict[str, Any]) -> str:
 
 def pick_side_from_leg_payload(leg: dict[str, Any]) -> str:
     """Home/away pick for a stored ticket leg."""
+    explicit = _norm_side(str(leg.get("pick_side") or "").strip())
+    if explicit in {"home", "away"}:
+        return explicit
     side = leg.get("side_index")
     try:
         if side is not None and str(side).strip() != "":
