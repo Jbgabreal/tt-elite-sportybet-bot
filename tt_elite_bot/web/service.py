@@ -8,6 +8,7 @@ import threading
 import uuid
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from tt_elite_bot.balance_guard import (
@@ -20,6 +21,12 @@ from tt_elite_bot.balance_guard import (
     evaluate_balance_for_placement,
 )
 from tt_elite_bot.config import ExecutionMode, Settings, load_settings
+from tt_elite_bot.customer import OWNER_CUSTOMER_ID
+from tt_elite_bot.customer_runtime import (
+    CustomerRuntimeRegistry,
+    customer_scope,
+    get_active_customer_id,
+)
 from tt_elite_bot.guardrails import Guardrails
 from tt_elite_bot.h2h import H2HClient
 from tt_elite_bot.ledger import Ledger, acca_block_expires_at
@@ -149,7 +156,11 @@ class DashboardService:
             configure_site_timezone(self.base_settings.site_timezone)
         except Exception:
             pass
-        self.ledger = Ledger(self.base_settings.sqlite_path)
+        # Per-customer ledger + browser locks. Owner keeps existing profile dir.
+        self._runtimes = CustomerRuntimeRegistry(
+            self.base_settings.sqlite_path,
+            self.base_settings.user_data_dir,
+        )
         self._driver_factory = driver_factory or (
             lambda s, headed=True: SportyBetDriver(s, headed=headed)
         )
@@ -158,32 +169,17 @@ class DashboardService:
         self._lock = threading.RLock()
         self._scan_lock = threading.Lock()
         self._login_lock = threading.Lock()
-        # One shared Chromium profile (.browser_profile) — serialize all browser work
-        # so Scan / Refresh / Login / Place cannot collide on Windows.
-        # Must be acquired+released on the SAME thread (threading.Lock is owned).
-        self._browser_lock = threading.Lock()
 
         self._session = SessionStatusOut(status="Unknown", detail="Not checked yet")
-        # Persisted in ledger meta so balance + observed_at survive restart.
-        # Updated only on a successful readable SportyBet balance read (not
-        # masked/hidden). observed_at is the time the engine observed the
-        # balance — not a guarantee or settlement time.
-        self._balance_observed_at: Optional[str] = self.ledger.get_meta(
-            "balance_observed_at"
-        )
-        self._balance_ngn: Optional[float] = None
-        raw_bal = self.ledger.get_meta("balance_ngn_last")
-        if raw_bal is not None:
-            try:
-                self._balance_ngn = float(raw_bal)
-                self._session = self._session.model_copy(
-                    update={
-                        "balance_ngn": self._balance_ngn,
-                        "balance_observed_at": self._balance_observed_at,
-                    }
-                )
-            except (TypeError, ValueError):
-                pass
+        # Balance fields are properties backed by the active customer's runtime.
+        rt = self._runtimes.get(OWNER_CUSTOMER_ID)
+        if rt.balance_ngn is not None:
+            self._session = self._session.model_copy(
+                update={
+                    "balance_ngn": rt.balance_ngn,
+                    "balance_observed_at": rt.balance_observed_at,
+                }
+            )
         self._scan = ScanStatusOut(running=False, phase="idle", message="Ready")
         self._last_result = ScanResultOut(status="IDLE", reason="No scan yet")
         # Raw legs from the latest scan — used by manual Test Single placement.
@@ -210,8 +206,46 @@ class DashboardService:
         )
         self._telegram_commands: Optional[TelegramCommandPoller] = None
 
-        self._load_persisted_settings()
-        self.ledger.log_activity("Dashboard service started", category="system")
+        with customer_scope(OWNER_CUSTOMER_ID):
+            self._load_persisted_settings()
+            self.ledger.log_activity("Dashboard service started", category="system")
+
+    @property
+    def customer_id(self) -> str:
+        return get_active_customer_id()
+
+    @property
+    def ledger(self) -> Ledger:
+        return self._runtimes.get(self.customer_id).ledger
+
+    @property
+    def _browser_lock(self) -> threading.Lock:
+        """Per-customer browser op lock (owner profile never shared)."""
+        return self._runtimes.get(self.customer_id).browser_lock
+
+    @property
+    def _balance_ngn(self) -> Optional[float]:
+        return self._runtimes.get(self.customer_id).balance_ngn
+
+    @_balance_ngn.setter
+    def _balance_ngn(self, value: Optional[float]) -> None:
+        self._runtimes.get(self.customer_id).balance_ngn = value
+
+    @property
+    def _balance_observed_at(self) -> Optional[str]:
+        return self._runtimes.get(self.customer_id).balance_observed_at
+
+    @_balance_observed_at.setter
+    def _balance_observed_at(self, value: Optional[str]) -> None:
+        self._runtimes.get(self.customer_id).balance_observed_at = value
+
+    def settings_for_browser(self, settings: Optional[Settings] = None) -> Settings:
+        """Settings copy with this customer's isolated user_data_dir."""
+        base = settings or self.effective_settings()
+        profile = self._runtimes.profile_dir(self.customer_id)
+        if Path(base.user_data_dir).resolve() == Path(profile).resolve():
+            return base
+        return base.model_copy(update={"user_data_dir": profile})
 
     # ------------------------------------------------------------------ settings
 
@@ -1084,69 +1118,11 @@ class DashboardService:
         if not self._login_lock.acquire(blocking=False):
             return MessageOut(ok=False, message="Login window already opening")
 
+        cid = self.customer_id
+
         def _worker() -> None:
-            # Acquire browser lock on THIS thread (Lock ownership is thread-local).
-            if not self._browser_lock.acquire(blocking=False):
-                with self._lock:
-                    self._session = SessionStatusOut(
-                        status="Unknown", detail=self._browser_busy_message()
-                    )
-                self._login_lock.release()
-                return
-            try:
-                settings = self.effective_settings()
-                settings = settings.model_copy(update={"headed": True})
-                self.ledger.log_activity(
-                    "Opening SportyBet headed login browser", category="session"
-                )
-                with self._driver_factory(settings, headed=True) as driver:
-                    driver.login_interactive()
-                    try:
-                        bal = driver.read_balance_and_bets(navigate=False)
-                        with self._lock:
-                            self._session = SessionStatusOut(
-                                status="Signed In",
-                                detail="Session saved to persistent Chromium profile",
-                            )
-                        if not self._record_balance_observation(
-                            bal,
-                            settings=settings,
-                            detail="Session saved to persistent Chromium profile",
-                        ):
-                            with self._lock:
-                                self._session = self._session.model_copy(
-                                    update={
-                                        "status": "Signed In",
-                                        "detail": (
-                                            "Session saved; balance masked/unreadable"
-                                        ),
-                                        "open_bets": self._ledger_open_ticket_count(),
-                                    }
-                                )
-                    except SessionWallError as exc:
-                        with self._lock:
-                            self._session = SessionStatusOut(
-                                status="Signed Out"
-                                if exc.kind == "signed_out"
-                                else "Unknown",
-                                detail=str(exc),
-                            )
-                self.ledger.log_activity(
-                    "Login interactive finished", category="session"
-                )
-            except Exception as exc:
-                logger.exception("Login failed")
-                friendly = humanize_playwright_error(exc)
-                self.ledger.log_activity(
-                    f"Login failed: {friendly}", level="error", category="session"
-                )
-                with self._lock:
-                    self._session = SessionStatusOut(
-                        status="Unknown", detail=f"Login error: {friendly}"
-                    )
-            finally:
-                self._browser_lock.release()
-                self._login_lock.release()
+            with customer_scope(cid):
+                self._open_login_worker()
 
         threading.Thread(target=_worker, name="sportybet-login", daemon=True).start()
         return MessageOut(
@@ -1155,8 +1131,73 @@ class DashboardService:
             "Never enter your SportyBet password in this dashboard.",
         )
 
+    def _open_login_worker(self) -> None:
+        # Acquire browser lock on THIS thread (Lock ownership is thread-local).
+        if not self._browser_lock.acquire(blocking=False):
+            with self._lock:
+                self._session = SessionStatusOut(
+                    status="Unknown", detail=self._browser_busy_message()
+                )
+            self._login_lock.release()
+            return
+        try:
+            settings = self.settings_for_browser(
+                self.effective_settings().model_copy(update={"headed": True})
+            )
+            self.ledger.log_activity(
+                "Opening SportyBet headed login browser", category="session"
+            )
+            with self._driver_factory(settings, headed=True) as driver:
+                driver.login_interactive()
+                try:
+                    bal = driver.read_balance_and_bets(navigate=False)
+                    with self._lock:
+                        self._session = SessionStatusOut(
+                            status="Signed In",
+                            detail="Session saved to persistent Chromium profile",
+                        )
+                    if not self._record_balance_observation(
+                        bal,
+                        settings=settings,
+                        detail="Session saved to persistent Chromium profile",
+                    ):
+                        with self._lock:
+                            self._session = self._session.model_copy(
+                                update={
+                                    "status": "Signed In",
+                                    "detail": (
+                                        "Session saved; balance masked/unreadable"
+                                    ),
+                                    "open_bets": self._ledger_open_ticket_count(),
+                                }
+                            )
+                except SessionWallError as exc:
+                    with self._lock:
+                        self._session = SessionStatusOut(
+                            status="Signed Out"
+                            if exc.kind == "signed_out"
+                            else "Unknown",
+                            detail=str(exc),
+                        )
+            self.ledger.log_activity(
+                "Login interactive finished", category="session"
+            )
+        except Exception as exc:
+            logger.exception("Login failed")
+            friendly = humanize_playwright_error(exc)
+            self.ledger.log_activity(
+                f"Login failed: {friendly}", level="error", category="session"
+            )
+            with self._lock:
+                self._session = SessionStatusOut(
+                    status="Unknown", detail=f"Login error: {friendly}"
+                )
+        finally:
+            self._browser_lock.release()
+            self._login_lock.release()
+
     def refresh_balance(self) -> SessionStatusOut:
-        settings = self.effective_settings()
+        settings = self.settings_for_browser()
         if not self._browser_lock.acquire(blocking=False):
             sess = SessionStatusOut(
                 status="Unknown", detail=self._browser_busy_message()
@@ -2492,7 +2533,7 @@ class DashboardService:
         return placed_out, pending, stakes, booking_codes, status, last_reason
 
     def _run_scan_pipeline(self) -> ScanResultOut:
-        settings = self.effective_settings()
+        settings = self.settings_for_browser()
         guards = Guardrails(settings, self.ledger)
 
         # 5R halt blocks scans only in live automated mode.
@@ -2987,71 +3028,11 @@ class DashboardService:
                 )
             return status
 
-        def _worker() -> None:
-            # Acquire browser lock on THIS thread (Lock ownership is thread-local).
-            if not self._browser_lock.acquire(blocking=False):
-                self._set_scan(
-                    running=False,
-                    phase="error",
-                    message=self._browser_busy_message(),
-                    last_status="ERROR",
-                    finished_at=_iso(_utc_now()),
-                )
-                with self._lock:
-                    self._last_result = ScanResultOut(
-                        status="ERROR", reason=self._browser_busy_message()
-                    )
-                self._scan_lock.release()
-                return
+        cid = self.customer_id
 
-            started = _utc_now()
-            self._set_scan(
-                running=True,
-                phase="starting",
-                message="Scan started",
-                started_at=_iso(started),
-                finished_at=None,
-                last_status=None,
-                pass_reason=None,
-            )
-            try:
-                result = self._run_scan_pipeline()
-                with self._lock:
-                    self._last_result = result
-                self._set_scan(
-                    running=False,
-                    phase="done",
-                    message=result.reason or result.status,
-                    finished_at=_iso(_utc_now()),
-                    last_status=result.status,
-                    pass_reason=result.reason if result.status == "PASS" else None,
-                )
-            except Exception as exc:
-                logger.exception("Scan failed")
-                friendly = humanize_playwright_error(exc)
-                if not friendly.strip():
-                    friendly = (
-                        f"{type(exc).__name__}: browser/runtime failure "
-                        "(see dashboard activity log)"
-                    )
-                self.ledger.log_activity(
-                    f"Scan failed: {friendly}", level="error", category="scan"
-                )
-                fail = ScanResultOut(status="ERROR", reason=friendly)
-                with self._lock:
-                    self._last_result = fail
-                self._set_scan(
-                    running=False,
-                    phase="error",
-                    message=friendly,
-                    finished_at=_iso(_utc_now()),
-                    last_status="ERROR",
-                )
-            finally:
-                self._browser_lock.release()
-                self._scan_lock.release()
-                if self._auto_scan_enabled:
-                    self._schedule_next_auto_scan()
+        def _worker() -> None:
+            with customer_scope(cid):
+                self._scan_worker_body()
 
         if background:
             threading.Thread(target=_worker, name="tt-scan", daemon=True).start()
@@ -3063,6 +3044,72 @@ class DashboardService:
             # _worker already handles + releases
             pass
         return self.get_scan_status()
+
+    def _scan_worker_body(self) -> None:
+        # Acquire browser lock on THIS thread (Lock ownership is thread-local).
+        if not self._browser_lock.acquire(blocking=False):
+            self._set_scan(
+                running=False,
+                phase="error",
+                message=self._browser_busy_message(),
+                last_status="ERROR",
+                finished_at=_iso(_utc_now()),
+            )
+            with self._lock:
+                self._last_result = ScanResultOut(
+                    status="ERROR", reason=self._browser_busy_message()
+                )
+            self._scan_lock.release()
+            return
+
+        started = _utc_now()
+        self._set_scan(
+            running=True,
+            phase="starting",
+            message="Scan started",
+            started_at=_iso(started),
+            finished_at=None,
+            last_status=None,
+            pass_reason=None,
+        )
+        try:
+            result = self._run_scan_pipeline()
+            with self._lock:
+                self._last_result = result
+            self._set_scan(
+                running=False,
+                phase="done",
+                message=result.reason or result.status,
+                finished_at=_iso(_utc_now()),
+                last_status=result.status,
+                pass_reason=result.reason if result.status == "PASS" else None,
+            )
+        except Exception as exc:
+            logger.exception("Scan failed")
+            friendly = humanize_playwright_error(exc)
+            if not friendly.strip():
+                friendly = (
+                    f"{type(exc).__name__}: browser/runtime failure "
+                    "(see dashboard activity log)"
+                )
+            self.ledger.log_activity(
+                f"Scan failed: {friendly}", level="error", category="scan"
+            )
+            fail = ScanResultOut(status="ERROR", reason=friendly)
+            with self._lock:
+                self._last_result = fail
+            self._set_scan(
+                running=False,
+                phase="error",
+                message=friendly,
+                finished_at=_iso(_utc_now()),
+                last_status="ERROR",
+            )
+        finally:
+            self._browser_lock.release()
+            self._scan_lock.release()
+            if self._auto_scan_enabled:
+                self._schedule_next_auto_scan()
 
     # ------------------------------------------------------------------ place bet
 
@@ -3315,6 +3362,7 @@ class DashboardService:
         guards = Guardrails(settings, self.ledger)
         # Single-leg totals cannot clear min_acca_odds (3.00) — override floor.
         min_total = 1.0
+        settings = self.settings_for_browser(settings)
 
         if not self._browser_lock.acquire(blocking=False):
             return TestSingleResponse(
@@ -3577,13 +3625,14 @@ class DashboardService:
         stake = pre.stake.stake_ngn
         lock_acquired = False
         placed_ok = False
+        browser_settings = self.settings_for_browser(settings)
 
         if not self._browser_lock.acquire(blocking=False):
             return PlaceBetResponse(
                 ok=False, dry_run=dry_run, message=self._browser_busy_message()
             )
         try:
-            with self._driver_factory(settings, headed=True) as driver:
+            with self._driver_factory(browser_settings, headed=True) as driver:
                 if live_mode:
                     try:
                         snap = driver.read_balance_and_bets(navigate=True)
@@ -3975,7 +4024,7 @@ class DashboardService:
                 ),
                 reconciliation_pending=pending,
                 customer_id=customer_id,
-                api_compatibility="single_user_v1",
+                api_compatibility="customer_v1",
                 site_timezone=(
                     str(getattr(eff, "site_timezone", "") or "").strip()
                     or getattr(site_tz_from_settings(eff), "key", "")
@@ -4058,7 +4107,8 @@ class DashboardService:
             try:
                 if active is None:
                     active = self._driver_factory(
-                        settings, headed=settings.headed
+                        self.settings_for_browser(settings),
+                        headed=settings.headed,
                     )
                     active.__enter__()
                     owned_driver = True
@@ -4248,23 +4298,25 @@ class DashboardService:
         self._auto_stop.clear()
 
         def _loop() -> None:
-            while not self._auto_stop.is_set():
-                if not self._auto_scan_enabled:
+            # Auto-scan always runs as owner (in-process; Bukola's machine).
+            with customer_scope(OWNER_CUSTOMER_ID):
+                while not self._auto_stop.is_set():
+                    if not self._auto_scan_enabled:
+                        self._auto_stop.wait(2.0)
+                        continue
+                    now = _utc_now()
+                    next_at = self._auto_scan_next_at
+                    if next_at is None:
+                        self._schedule_next_auto_scan()
+                        continue
+                    if now >= next_at:
+                        if not self._scan.running:
+                            self.ledger.log_activity(
+                                "Auto-scan triggered", category="scan"
+                            )
+                            self.start_scan(background=True)
+                        self._schedule_next_auto_scan()
                     self._auto_stop.wait(2.0)
-                    continue
-                now = _utc_now()
-                next_at = self._auto_scan_next_at
-                if next_at is None:
-                    self._schedule_next_auto_scan()
-                    continue
-                if now >= next_at:
-                    if not self._scan.running:
-                        self.ledger.log_activity(
-                            "Auto-scan triggered", category="scan"
-                        )
-                        self.start_scan(background=True)
-                    self._schedule_next_auto_scan()
-                self._auto_stop.wait(2.0)
 
         self._auto_thread = threading.Thread(
             target=_loop, name="tt-auto-scan", daemon=True
@@ -4272,14 +4324,16 @@ class DashboardService:
         self._auto_thread.start()
 
     def start_background_tasks(self) -> None:
-        if self._auto_scan_enabled:
-            self._ensure_auto_scan_thread()
-            if self._auto_scan_next_at is None:
-                self._schedule_next_auto_scan()
-        self._ensure_telegram_commands()
+        with customer_scope(OWNER_CUSTOMER_ID):
+            if self._auto_scan_enabled:
+                self._ensure_auto_scan_thread()
+                if self._auto_scan_next_at is None:
+                    self._schedule_next_auto_scan()
+            self._ensure_telegram_commands()
 
     def _ensure_telegram_commands(self) -> None:
         """Start (or no-op restart) the Telegram getUpdates long-poller."""
+        # Poller is owner-scoped; ledger property resolves via ContextVar.
         if self._telegram_commands is None:
             self._telegram_commands = TelegramCommandPoller(self, self.ledger)
         self._telegram_commands.start()
@@ -4291,7 +4345,10 @@ class DashboardService:
                 self._telegram_commands.stop()
             except Exception as exc:  # pragma: no cover - best effort
                 logger.warning("Telegram command poller stop failed: %s", exc)
-        self.ledger.log_activity("Dashboard service stopped", category="system")
+        with customer_scope(OWNER_CUSTOMER_ID):
+            self.ledger.log_activity(
+                "Dashboard service stopped", category="system"
+            )
 
     # ------------------------------------------------------------------ test helpers
 

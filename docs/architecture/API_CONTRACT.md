@@ -1,14 +1,15 @@
-# API contract — single-user dashboard + `/api/summary`
+# API contract — customer-isolated dashboard + `/api/summary`
 
-**Compatibility marker:** `single_user_v1`  
+**Compatibility marker:** `customer_v1`  
 **Headers (all `/api/*`):**
 
 | Header | Value |
 |---|---|
-| `X-TT-Elite-API-Compatibility` | `single_user_v1` |
+| `X-TT-Elite-API-Compatibility` | `customer_v1` |
 | `X-TT-Elite-API-Legacy` | `0` for `/api/summary`; `1` for other `/api/*` routes |
+| `X-TT-Elite-Customer` | Authenticated `customer_id` when resolved |
 
-Legacy routes remain fully functional for the current single-owner dashboard. They are marked so Wagerly / multi-user clients prefer `/api/summary` and future customer-scoped endpoints.
+Owner localhost **GET** `/api/status`, `/api/summary`, `/api/history` (and other listed read routes) may omit a bearer and run as `owner`. **Writes always require** `Authorization: Bearer <token>`. Body/query `customer_id` is never trusted for auth.
 
 **Secrets policy:** Responses must never include credentials, cookies, tokens, passwords, `.env` values, browser profile paths as secret material, or Telegram bot tokens.
 
@@ -18,7 +19,7 @@ Legacy routes remain fully functional for the current single-owner dashboard. Th
 
 **Method:** GET only (POST/PUT/PATCH/DELETE → 405).  
 **Side effects:** None (read-only; no writes on GET).  
-**Auth (today):** none (localhost dashboard).
+**Auth (today):** localhost GET as `owner` without bearer; otherwise Bearer token.
 
 ### Response (`SummaryOut`)
 
@@ -37,7 +38,7 @@ Legacy routes remain fully functional for the current single-owner dashboard. Th
 | `last_history_read_at` | string \| null | Last successful SportyBet Bet History read |
 | `reconciliation_pending` | array | Open-bets vs history mismatches (both observations preserved) |
 | `customer_id` | string | Current owner id (default `owner`) |
-| `api_compatibility` | string | `single_user_v1` |
+| `api_compatibility` | string | `customer_v1` |
 | `site_timezone` | string | Display timezone key |
 | `site_timezone_abbr` | string | Abbreviation |
 

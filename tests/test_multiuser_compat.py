@@ -333,13 +333,13 @@ class TestSummaryAndLegacyApi:
         client = TestClient(app)
         r = client.get("/api/summary")
         assert r.status_code == 200
-        assert r.headers.get("X-TT-Elite-API-Compatibility") == "single_user_v1"
+        assert r.headers.get("X-TT-Elite-API-Compatibility") == "customer_v1"
         assert r.headers.get("X-TT-Elite-API-Legacy") == "0"
         data = r.json()
         assert data["balance_freshness"] == "fresh"
         assert data["balance_data_label"] == "observed"
         assert data["customer_id"] == "owner"
-        assert data["api_compatibility"] == "single_user_v1"
+        assert data["api_compatibility"] == "customer_v1"
         assert len(data["reconciliation_pending"]) == 1
         assert data["reconciliation_pending"][0]["state"] == (
             "reconciliation_pending"
@@ -361,7 +361,7 @@ class TestSummaryAndLegacyApi:
         r = client.get("/api/status")
         assert r.status_code == 200
         assert r.headers.get("X-TT-Elite-API-Legacy") == "1"
-        assert r.headers.get("X-TT-Elite-API-Compatibility") == "single_user_v1"
+        assert r.headers.get("X-TT-Elite-API-Compatibility") == "customer_v1"
 
     def test_summary_get_only_no_writes(self, tmp_settings: Settings) -> None:
         svc = DashboardService(tmp_settings)

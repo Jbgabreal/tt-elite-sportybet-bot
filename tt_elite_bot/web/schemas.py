@@ -367,7 +367,7 @@ class SummaryOut(BaseModel):
         default_factory=list
     )
     customer_id: str = "owner"
-    api_compatibility: str = "single_user_v1"
+    api_compatibility: str = "customer_v1"
     site_timezone: str = "America/Toronto"
     site_timezone_abbr: str = "EST"
 

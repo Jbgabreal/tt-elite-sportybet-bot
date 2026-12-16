@@ -9,6 +9,11 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&family=IBM+Plex+Mono:wght@500;600&family=Sora:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/dashboard.css?v={{ asset_version }}" />
+  {# Owner bearer injected only for localhost HTML so writes keep working. #}
+  <meta name="tt-elite-customer" content="{{ owner_customer_id }}" />
+  {% if owner_api_token %}
+  <meta name="tt-elite-token" content="{{ owner_api_token }}" />
+  {% endif %}
 </head>
 <body>
   <div class="shell">
