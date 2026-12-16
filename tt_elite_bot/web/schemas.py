@@ -10,7 +10,11 @@ from pydantic import BaseModel, Field, field_validator
 class SessionStatusOut(BaseModel):
     status: str  # Signed In | Signed Out | Unknown
     balance_ngn: Optional[float] = None
+    # Time the engine last successfully observed a readable SportyBet balance
+    # (ISO 8601 UTC Z). Not a guarantee or settlement time.
+    balance_observed_at: Optional[str] = None
     next_stake_ngn: Optional[float] = None
+    # Bot ledger open-ticket count (not the flaky SportyBet chrome scrape).
     open_bets: int = 0
     detail: str = ""
 
@@ -279,12 +283,55 @@ class StatusOut(BaseModel):
     scan: ScanStatusOut
     auto_scan_next_at: Optional[str] = None
     balance_ngn: Optional[float] = None
+    # Time the engine last successfully observed a readable SportyBet balance
+    # (ISO 8601 UTC Z). Not a guarantee or settlement time.
+    balance_observed_at: Optional[str] = None
     next_stake_ngn: Optional[float] = None
     leg_blocklist: list[LegBlockOut] = Field(default_factory=list)
     auto_place_paused: bool = False
     auto_place_pause_reason: str = ""
     daily_caps: DailyCapsOut = Field(default_factory=DailyCapsOut)
     # User-facing clocks use SITE_TIMEZONE; storage remains UTC.
+    site_timezone: str = "America/Toronto"
+    site_timezone_abbr: str = "EST"
+
+
+class SummaryTicketOut(BaseModel):
+    ticket_id: str
+    booking_code: Optional[str] = None
+    sportybet_ticket_id: Optional[str] = None
+    status: str = "open"
+    result: Optional[str] = None
+    stake_ngn: float = 0.0
+    total_odds: float = 0.0
+    mode: str = ""
+    bet_type: str = ""
+    placed_at: Optional[str] = None
+    settled_at: Optional[str] = None
+
+
+class SummaryPnlOut(BaseModel):
+    """Settled P&L kept separate for live/actual vs paper/dry-run."""
+
+    actual: dict[str, Any] = Field(default_factory=dict)
+    paper: dict[str, Any] = Field(default_factory=dict)
+
+
+class SummaryOut(BaseModel):
+    """Atomic read-only snapshot for operators / external monitors."""
+
+    data_source_at: str
+    session: SessionStatusOut
+    balance_ngn: Optional[float] = None
+    # Time the engine last successfully observed a readable SportyBet balance
+    # (ISO 8601 UTC Z). Not a guarantee or settlement time.
+    balance_observed_at: Optional[str] = None
+    balance_freshness: str = "unavailable"  # fresh | aging | stale | unavailable
+    balance_age_seconds: Optional[float] = None
+    open_tickets: list[SummaryTicketOut] = Field(default_factory=list)
+    recent_settlements: list[SummaryTicketOut] = Field(default_factory=list)
+    pnl: SummaryPnlOut = Field(default_factory=SummaryPnlOut)
+    last_history_read_at: Optional[str] = None
     site_timezone: str = "America/Toronto"
     site_timezone_abbr: str = "EST"
 

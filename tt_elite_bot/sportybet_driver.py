@@ -296,6 +296,9 @@ class BalanceSnapshot:
     available_ngn: float
     open_bets: int
     raw_text: str = ""
+    # False when the SportyBet "show balance" eye is off / text is masked
+    # or otherwise unparseable. Callers must not treat available_ngn as real.
+    readable: bool = True
 
 
 @dataclass
@@ -1003,6 +1006,26 @@ class SportyBetDriver:
     # --- balance ---
 
     @staticmethod
+    def is_balance_text_readable(text: str) -> bool:
+        """
+        True when wallet text looks like a real numeric balance.
+
+        SportyBet's "show balance" eye-off state typically renders masked
+        characters (**** / ••••) with no usable digits. Empty or
+        non-numeric chrome must not be treated as ₦0.00.
+        """
+        raw = (text or "").strip()
+        if not raw:
+            return False
+        if re.search(r"[*•●∙·]|x{3,}|\.{3,}", raw, flags=re.I):
+            return False
+        # Strip currency labels then require at least one digit token.
+        cleaned = raw.replace(",", "").replace("₦", "").replace("NGN", "")
+        cleaned = re.sub(r"[^\d.]", " ", cleaned)
+        nums = re.findall(r"\d+(?:\.\d+)?", cleaned)
+        return bool(nums)
+
+    @staticmethod
     def _parse_ngn(text: str) -> float:
         cleaned = text.replace(",", "").replace("₦", "").replace("NGN", "")
         cleaned = re.sub(r"[^\d.]", " ", cleaned)
@@ -1017,6 +1040,10 @@ class SportyBetDriver:
 
         By default navigates to the TT Elite URL first — a fresh persistent
         context opens on about:blank, where balance nodes never exist.
+
+        When the balance node is masked/hidden, ``readable`` is False and
+        ``available_ngn`` may be 0.0 — callers must not treat that as a
+        successful observation.
         """
         if navigate:
             self.goto_tournament()
@@ -1025,8 +1052,11 @@ class SportyBetDriver:
         loc = self.selectors.locate_balance(self.page)
         if loc.count() > 0:
             raw = loc.first.inner_text(timeout=5000)
-        available = self._parse_ngn(raw)
-        # Open bets count is best-effort
+        readable = self.is_balance_text_readable(raw)
+        available = self._parse_ngn(raw) if readable else 0.0
+        # Open bets count is best-effort SportyBet chrome scrape (often has
+        # no digit on the tournament page — prefer ledger open tickets in
+        # status/summary APIs).
         open_bets = 0
         try:
             open_loc = self.page.locator(self.selectors.open_bets)
@@ -1038,7 +1068,10 @@ class SportyBetDriver:
         except Exception:
             pass
         return BalanceSnapshot(
-            available_ngn=available, open_bets=open_bets, raw_text=raw
+            available_ngn=available,
+            open_bets=open_bets,
+            raw_text=raw,
+            readable=readable,
         )
 
     # --- scrape ---

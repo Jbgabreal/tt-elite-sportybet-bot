@@ -2647,6 +2647,53 @@ class Ledger:
             "by_tournament": by_tournament,
         }
 
+    def pnl_summary_split(self) -> dict[str, dict[str, Any]]:
+        """
+        Settled P&L split into actual (live / test_single) vs paper (dry_run).
+
+        Never combine the two — dry-run/paper must stay separate from real money.
+        """
+        actual = {
+            "open_tickets": 0,
+            "wins": 0,
+            "losses": 0,
+            "voids": 0,
+            "staked_ngn": 0.0,
+            "pnl_ngn": 0.0,
+        }
+        paper = {
+            "open_tickets": 0,
+            "wins": 0,
+            "losses": 0,
+            "voids": 0,
+            "staked_ngn": 0.0,
+            "pnl_ngn": 0.0,
+        }
+        for ticket in self.list_tickets(limit=500):
+            mode = str(ticket.get("mode") or "").strip().lower()
+            is_actual = mode in {"live", "test_single"}
+            bucket = actual if is_actual else paper
+            stake = float(ticket.get("stake_ngn") or 0)
+            odds = float(ticket.get("total_odds") or 0)
+            status = str(ticket.get("status") or "")
+            result = str(ticket.get("result") or "").lower()
+            if status == "open" or not result:
+                bucket["open_tickets"] += 1
+                continue
+            bucket["staked_ngn"] += stake
+            if result == "win":
+                bucket["wins"] += 1
+                bucket["pnl_ngn"] += stake * (odds - 1.0)
+            elif result == "loss":
+                bucket["losses"] += 1
+                bucket["pnl_ngn"] -= stake
+            else:
+                bucket["voids"] += 1
+        for bucket in (actual, paper):
+            bucket["staked_ngn"] = round(float(bucket["staked_ngn"]), 2)
+            bucket["pnl_ngn"] = round(float(bucket["pnl_ngn"]), 2)
+        return {"actual": actual, "paper": paper}
+
     def settle_scan_leg_outcome(
         self,
         *,

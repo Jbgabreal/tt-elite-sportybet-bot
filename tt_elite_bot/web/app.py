@@ -28,6 +28,7 @@ from tt_elite_bot.web.schemas import (
     SessionStatusOut,
     SettleTicketRequest,
     StatusOut,
+    SummaryOut,
     TestSingleRequest,
     TestSingleResponse,
 )
@@ -121,6 +122,30 @@ def create_app(
         if token and token.lower() in blob:
             raise HTTPException(status_code=500, detail="Refusing to leak secrets")
         return status
+
+    @app.get("/api/summary", response_model=SummaryOut)
+    def api_summary() -> SummaryOut:
+        """
+        Read-only atomic snapshot (GET only). No credentials / tokens / cookies.
+        """
+        summary = svc.get_summary()
+        payload = summary.model_dump()
+        blob = str(payload).lower()
+        token = (svc.effective_settings().telegram_bot_token or "").strip()
+        if token and token.lower() in blob:
+            raise HTTPException(status_code=500, detail="Refusing to leak secrets")
+        forbidden = (
+            "telegram_bot_token",
+            "cookie",
+            "cookies",
+            "password",
+            "user_data_dir",
+            "authorization",
+        )
+        for key in forbidden:
+            if key in blob and "telegram_bot_token" in key:
+                raise HTTPException(status_code=500, detail="Refusing to leak secrets")
+        return summary
 
     @app.get("/api/settings", response_model=DashboardSettingsOut)
     def api_get_settings() -> DashboardSettingsOut:

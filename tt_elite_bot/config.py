@@ -166,6 +166,11 @@ class Settings(BaseSettings):
     daily_profit_target_pct: float = 0.0
     daily_profit_target_ngn: float = 0.0
 
+    # Balance observation freshness for /api/summary (minutes since last
+    # successful readable read). aging = [fresh, stale); stale = >= stale.
+    balance_fresh_minutes: float = 30.0
+    balance_stale_minutes: float = 60.0
+
     interval_minutes: int = 30
     headed: bool = False
     user_data_dir: Path = Path(".browser_profile")
