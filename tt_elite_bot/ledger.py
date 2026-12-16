@@ -374,12 +374,21 @@ class SameDayFormRecord:
 
 
 class Ledger:
-    """Persistent store for risk state and session learning."""
+    """Persistent store for risk state and session learning (customer-scoped)."""
 
-    def __init__(self, db_path: Path | str) -> None:
+    def __init__(
+        self, db_path: Path | str, *, customer_id: str = "owner"
+    ) -> None:
+        from tt_elite_bot.customer import validate_customer_id
+
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.customer_id = validate_customer_id(customer_id)
         self._init_schema()
+
+    @property
+    def _cid(self) -> str:
+        return self.customer_id
 
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
@@ -399,12 +408,15 @@ class Ledger:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS meta (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
+                    customer_id TEXT NOT NULL DEFAULT 'owner',
+                    key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    PRIMARY KEY (customer_id, key)
                 );
 
                 CREATE TABLE IF NOT EXISTS tickets (
-                    ticket_id TEXT PRIMARY KEY,
+                    customer_id TEXT NOT NULL DEFAULT 'owner',
+                    ticket_id TEXT NOT NULL,
                     booking_code TEXT,
                     total_odds REAL NOT NULL,
                     stake_ngn REAL NOT NULL,
@@ -413,11 +425,13 @@ class Ledger:
                     placed_at TEXT NOT NULL,
                     settled_at TEXT,
                     legs_json TEXT NOT NULL,
-                    session_date TEXT NOT NULL
+                    session_date TEXT NOT NULL,
+                    PRIMARY KEY (customer_id, ticket_id)
                 );
 
                 CREATE TABLE IF NOT EXISTS leg_scorelines (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    customer_id TEXT NOT NULL DEFAULT 'owner',
                     match_id TEXT NOT NULL,
                     player_a TEXT NOT NULL,
                     player_b TEXT NOT NULL,
@@ -426,42 +440,50 @@ class Ledger:
                     score_b INTEGER NOT NULL,
                     session_date TEXT NOT NULL,
                     settled_at TEXT NOT NULL,
-                    UNIQUE(match_id, session_date)
+                    UNIQUE(customer_id, match_id, session_date)
                 );
 
                 CREATE TABLE IF NOT EXISTS player_session_flags (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    customer_id TEXT NOT NULL DEFAULT 'owner',
                     player TEXT NOT NULL,
                     session_date TEXT NOT NULL,
                     flag TEXT NOT NULL,
                     reason TEXT NOT NULL,
                     weight REAL NOT NULL DEFAULT 1.0,
                     created_at TEXT NOT NULL,
-                    UNIQUE(player, session_date, flag)
+                    UNIQUE(customer_id, player, session_date, flag)
                 );
 
                 CREATE TABLE IF NOT EXISTS duplicate_locks (
-                    lock_key TEXT PRIMARY KEY,
+                    customer_id TEXT NOT NULL DEFAULT 'owner',
+                    lock_key TEXT NOT NULL,
                     match_ids_json TEXT NOT NULL,
                     start_time TEXT,
                     created_at TEXT NOT NULL,
-                    ticket_id TEXT
+                    ticket_id TEXT,
+                    PRIMARY KEY (customer_id, lock_key)
                 );
 
                 CREATE TABLE IF NOT EXISTS daily_stats (
-                    day TEXT PRIMARY KEY,
+                    customer_id TEXT NOT NULL DEFAULT 'owner',
+                    day TEXT NOT NULL,
                     bets_count INTEGER NOT NULL DEFAULT 0,
                     loss_ngn REAL NOT NULL DEFAULT 0,
-                    stake_ngn REAL NOT NULL DEFAULT 0
+                    stake_ngn REAL NOT NULL DEFAULT 0,
+                    PRIMARY KEY (customer_id, day)
                 );
 
                 CREATE TABLE IF NOT EXISTS dashboard_settings (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
+                    customer_id TEXT NOT NULL DEFAULT 'owner',
+                    key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    PRIMARY KEY (customer_id, key)
                 );
 
                 CREATE TABLE IF NOT EXISTS activity_log (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    customer_id TEXT NOT NULL DEFAULT 'owner',
                     created_at TEXT NOT NULL,
                     level TEXT NOT NULL DEFAULT 'info',
                     category TEXT NOT NULL DEFAULT 'general',
@@ -471,6 +493,7 @@ class Ledger:
 
                 CREATE TABLE IF NOT EXISTS scan_history (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    customer_id TEXT NOT NULL DEFAULT 'owner',
                     created_at TEXT NOT NULL,
                     status TEXT NOT NULL,
                     reason TEXT NOT NULL,
@@ -483,6 +506,7 @@ class Ledger:
                 );
 
                 CREATE TABLE IF NOT EXISTS prematch_odds (
+                    customer_id TEXT NOT NULL DEFAULT 'owner',
                     game_id TEXT NOT NULL,
                     side_key TEXT NOT NULL,
                     side_index INTEGER NOT NULL DEFAULT 0,
@@ -492,11 +516,12 @@ class Ledger:
                     session_date TEXT NOT NULL,
                     first_seen_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
-                    PRIMARY KEY (game_id, side_key, session_date)
+                    PRIMARY KEY (customer_id, game_id, side_key, session_date)
                 );
 
                 CREATE TABLE IF NOT EXISTS scan_legs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    customer_id TEXT NOT NULL DEFAULT 'owner',
                     scan_id INTEGER,
                     created_at TEXT NOT NULL,
                     session_date TEXT NOT NULL,
@@ -525,46 +550,50 @@ class Ledger:
                     outcome TEXT,
                     final_score TEXT,
                     settled_at TEXT,
-                    UNIQUE(session_date, match_id, selection, scan_odds, status)
+                    UNIQUE(customer_id, session_date, match_id, selection, scan_odds, status)
                 );
 
                 CREATE TABLE IF NOT EXISTS same_day_form (
+                    customer_id TEXT NOT NULL DEFAULT 'owner',
                     player TEXT NOT NULL,
                     session_date TEXT NOT NULL,
                     wins INTEGER NOT NULL DEFAULT 0,
                     losses INTEGER NOT NULL DEFAULT 0,
                     status TEXT NOT NULL DEFAULT 'unknown',
                     updated_at TEXT NOT NULL,
-                    PRIMARY KEY (player, session_date)
+                    PRIMARY KEY (customer_id, player, session_date)
                 );
 
                 CREATE TABLE IF NOT EXISTS leg_blocklist (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    customer_id TEXT NOT NULL DEFAULT 'owner',
                     session_date TEXT NOT NULL,
                     match_key TEXT NOT NULL,
                     reason TEXT NOT NULL,
                     source TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     expires_at TEXT,
-                    UNIQUE(session_date, match_key, source)
+                    UNIQUE(customer_id, session_date, match_key, source)
                 );
 
                 CREATE TABLE IF NOT EXISTS failed_combos (
+                    customer_id TEXT NOT NULL DEFAULT 'owner',
                     signature TEXT NOT NULL,
                     session_date TEXT NOT NULL,
                     reason TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
-                    PRIMARY KEY (signature, session_date)
+                    PRIMARY KEY (customer_id, signature, session_date)
                 );
 
                 CREATE TABLE IF NOT EXISTS clean_leg_alerts (
+                    customer_id TEXT NOT NULL DEFAULT 'owner',
                     session_date TEXT NOT NULL,
                     alert_key TEXT NOT NULL,
                     selection TEXT NOT NULL DEFAULT '',
                     last_odds REAL NOT NULL,
                     active INTEGER NOT NULL DEFAULT 1,
                     last_sent_at TEXT,
-                    PRIMARY KEY (session_date, alert_key)
+                    PRIMARY KEY (customer_id, session_date, alert_key)
                 );
 
                 -- Multi-user-ready reconciliation (additive; does not settle tickets).
@@ -633,6 +662,12 @@ class Ledger:
             self._ensure_column(conn, "leg_scorelines", "first_seen_at", "TEXT")
             self._ensure_column(conn, "leg_scorelines", "match_order", "INTEGER")
             self._ensure_column(conn, "leg_scorelines", "match_time", "TEXT")
+            # Customer isolation: backup + add customer_id + rebuild PKs (idempotent).
+            from tt_elite_bot.ledger_customer_migration import (
+                apply_customer_isolation_v1,
+            )
+
+            apply_customer_isolation_v1(conn, self.db_path)
             self._backfill_tournament_tags(conn)
             self._backfill_scoreline_first_seen(conn)
             self._clear_sportybet_ticket_ids_matching_leg_game_ids(conn)
@@ -753,16 +788,17 @@ class Ledger:
     def get_meta(self, key: str, default: Optional[str] = None) -> Optional[str]:
         with self._conn() as conn:
             row = conn.execute(
-                "SELECT value FROM meta WHERE key = ?", (key,)
+                "SELECT value FROM meta WHERE customer_id = ? AND key = ?",
+                (self.customer_id, key),
             ).fetchone()
             return row["value"] if row else default
 
     def set_meta(self, key: str, value: str) -> None:
         with self._conn() as conn:
             conn.execute(
-                "INSERT INTO meta(key, value) VALUES(?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (key, value),
+                "INSERT INTO meta(customer_id, key, value) VALUES(?, ?, ?) "
+                "ON CONFLICT(customer_id, key) DO UPDATE SET value = excluded.value",
+                (self.customer_id, key, value),
             )
 
     def is_kill_switch_active(self) -> bool:
@@ -837,13 +873,14 @@ class Ledger:
             conn.execute(
                 """
                 INSERT INTO tickets(
-                    ticket_id, booking_code, total_odds, stake_ngn, result,
+                    customer_id, ticket_id, booking_code, total_odds, stake_ngn, result,
                     status, placed_at, settled_at, legs_json, session_date,
                     scan_odds, booking_odds, odds_drift, mode, outcome, bet_type,
                     tournament_id, tournament_name, sportybet_ticket_id
-                ) VALUES (?, ?, ?, ?, NULL, 'open', ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, NULL, 'open', ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
                 """,
                 (
+                    self.customer_id,
                     ticket_id,
                     booking_code,
                     total_odds,
@@ -875,9 +912,9 @@ class Ledger:
                 """
                 UPDATE tickets
                 SET sportybet_ticket_id = ?
-                WHERE ticket_id = ?
+                WHERE customer_id = ? AND ticket_id = ?
                 """,
-                (sb, tid),
+                (sb, self.customer_id, tid),
             )
             return int(cur.rowcount or 0) > 0
 
@@ -885,7 +922,8 @@ class Ledger:
         """Return the ticket ``mode`` (live / dry_run / paper / test_single)."""
         with self._conn() as conn:
             row = conn.execute(
-                "SELECT mode FROM tickets WHERE ticket_id = ?", (ticket_id,)
+                "SELECT mode FROM tickets WHERE customer_id = ? AND ticket_id = ?",
+                (self.customer_id, ticket_id),
             ).fetchone()
             if not row:
                 return None
@@ -899,7 +937,8 @@ class Ledger:
             raise ValueError(f"Invalid result: {result}")
         with self._conn() as conn:
             row = conn.execute(
-                "SELECT * FROM tickets WHERE ticket_id = ?", (ticket_id,)
+                "SELECT * FROM tickets WHERE customer_id = ? AND ticket_id = ?",
+                (self.customer_id, ticket_id),
             ).fetchone()
             if not row:
                 raise KeyError(f"Unknown ticket: {ticket_id}")
@@ -908,9 +947,9 @@ class Ledger:
                 """
                 UPDATE tickets
                 SET result = ?, status = 'settled', settled_at = ?
-                WHERE ticket_id = ?
+                WHERE customer_id = ? AND ticket_id = ?
                 """,
-                (result, settled_at, ticket_id),
+                (result, settled_at, self.customer_id, ticket_id),
             )
             return SettledTicket(
                 ticket_id=row["ticket_id"],
@@ -946,9 +985,10 @@ class Ledger:
     def _ensure_daily(self, conn: sqlite3.Connection, day: Optional[str] = None) -> str:
         day = day or _site_day()
         conn.execute(
-            "INSERT OR IGNORE INTO daily_stats(day, bets_count, loss_ngn, stake_ngn) "
-            "VALUES (?, 0, 0, 0)",
-            (day,),
+            "INSERT OR IGNORE INTO daily_stats("
+            "customer_id, day, bets_count, loss_ngn, stake_ngn) "
+            "VALUES (?, ?, 0, 0, 0)",
+            (self.customer_id, day),
         )
         return day
 
@@ -957,7 +997,8 @@ class Ledger:
         with self._conn() as conn:
             self._ensure_daily(conn, day)
             row = conn.execute(
-                "SELECT * FROM daily_stats WHERE day = ?", (day,)
+                "SELECT * FROM daily_stats WHERE customer_id = ? AND day = ?",
+                (self.customer_id, day),
             ).fetchone()
             return {
                 "day": row["day"],
@@ -974,9 +1015,9 @@ class Ledger:
                 UPDATE daily_stats
                 SET bets_count = bets_count + 1,
                     stake_ngn = stake_ngn + ?
-                WHERE day = ?
+                WHERE customer_id = ? AND day = ?
                 """,
-                (stake_ngn, day),
+                (stake_ngn, self.customer_id, day),
             )
 
     def add_daily_loss(self, loss_ngn: float, day: Optional[str] = None) -> None:
@@ -986,9 +1027,9 @@ class Ledger:
                 """
                 UPDATE daily_stats
                 SET loss_ngn = loss_ngn + ?
-                WHERE day = ?
+                WHERE customer_id = ? AND day = ?
                 """,
-                (loss_ngn, day),
+                (loss_ngn, self.customer_id, day),
             )
 
     # --- start-of-day balance / daily limit flags (America/Toronto day) ---
@@ -1176,7 +1217,8 @@ class Ledger:
     def has_duplicate_lock(self, lock_key: str) -> bool:
         with self._conn() as conn:
             row = conn.execute(
-                "SELECT 1 FROM duplicate_locks WHERE lock_key = ?", (lock_key,)
+                "SELECT 1 FROM duplicate_locks WHERE customer_id = ? AND lock_key = ?",
+                (self.customer_id, lock_key),
             ).fetchone()
             return row is not None
 
@@ -1191,17 +1233,21 @@ class Ledger:
         """Return True if lock acquired, False if already locked."""
         with self._conn() as conn:
             existing = conn.execute(
-                "SELECT 1 FROM duplicate_locks WHERE lock_key = ?", (lock_key,)
+                "SELECT 1 FROM duplicate_locks "
+                "WHERE customer_id = ? AND lock_key = ?",
+                (self.customer_id, lock_key),
             ).fetchone()
             if existing:
                 return False
             conn.execute(
                 """
                 INSERT INTO duplicate_locks(
-                    lock_key, match_ids_json, start_time, created_at, ticket_id
-                ) VALUES (?, ?, ?, ?, ?)
+                    customer_id, lock_key, match_ids_json, start_time,
+                    created_at, ticket_id
+                ) VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    self.customer_id,
                     lock_key,
                     json.dumps(match_ids),
                     start_time,
@@ -1222,8 +1268,9 @@ class Ledger:
             return 0
         with self._conn() as conn:
             cur = conn.execute(
-                "DELETE FROM duplicate_locks WHERE ticket_id = ?",
-                (ticket_id,),
+                "DELETE FROM duplicate_locks "
+                "WHERE customer_id = ? AND ticket_id = ?",
+                (self.customer_id, ticket_id),
             )
             return int(cur.rowcount or 0)
 
@@ -1259,16 +1306,17 @@ class Ledger:
             conn.execute(
                 """
                 INSERT INTO leg_blocklist(
-                    session_date, match_key, reason, source, created_at, expires_at,
-                    bet_type
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(session_date, match_key, source) DO UPDATE SET
+                    customer_id, session_date, match_key, reason, source,
+                    created_at, expires_at, bet_type
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(customer_id, session_date, match_key, source) DO UPDATE SET
                     reason = excluded.reason,
                     expires_at = excluded.expires_at,
                     created_at = excluded.created_at,
                     bet_type = excluded.bet_type
                 """,
                 (
+                    self.customer_id,
                     session_date,
                     stored_key,
                     reason or source,
@@ -1293,8 +1341,8 @@ class Ledger:
         before rewriting from the current Bet History cards.
         """
         session_date = session_date or _today()
-        clauses = ["session_date = ?"]
-        params: list[Any] = [session_date]
+        clauses = ["customer_id = ?", "session_date = ?"]
+        params: list[Any] = [self.customer_id, session_date]
         if source:
             clauses.append("source = ?")
             params.append(str(source).strip())
@@ -1325,10 +1373,10 @@ class Ledger:
                 SELECT id, session_date, match_key, reason, source,
                        created_at, expires_at, bet_type
                 FROM leg_blocklist
-                WHERE session_date = ?
+                WHERE customer_id = ? AND session_date = ?
                 ORDER BY created_at DESC, id DESC
                 """,
-                (session_date,),
+                (self.customer_id, session_date),
             ).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
@@ -1410,12 +1458,20 @@ class Ledger:
         with self._conn() as conn:
             conn.execute(
                 """
-                INSERT INTO failed_combos(signature, session_date, reason, created_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(signature, session_date) DO UPDATE SET
+                INSERT INTO failed_combos(
+                    customer_id, signature, session_date, reason, created_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(customer_id, signature, session_date) DO UPDATE SET
                     reason = excluded.reason
                 """,
-                (signature, session_date, reason or "", _utc_now()),
+                (
+                    self.customer_id,
+                    signature,
+                    session_date,
+                    reason or "",
+                    _utc_now(),
+                ),
             )
 
     def is_failed_combo(
@@ -1429,9 +1485,9 @@ class Ledger:
             row = conn.execute(
                 """
                 SELECT 1 FROM failed_combos
-                WHERE signature = ? AND session_date = ?
+                WHERE customer_id = ? AND signature = ? AND session_date = ?
                 """,
-                (signature, session_date),
+                (self.customer_id, signature, session_date),
             ).fetchone()
             return row is not None
 
@@ -1442,9 +1498,10 @@ class Ledger:
         with self._conn() as conn:
             rows = conn.execute(
                 """
-                SELECT signature FROM failed_combos WHERE session_date = ?
+                SELECT signature FROM failed_combos
+                WHERE customer_id = ? AND session_date = ?
                 """,
-                (session_date,),
+                (self.customer_id, session_date),
             ).fetchall()
         return {str(r["signature"]) for r in rows}
 
@@ -1587,10 +1644,10 @@ class Ledger:
             conn.execute(
                 """
                 INSERT INTO leg_scorelines(
-                    match_id, player_a, player_b, winner, score_a, score_b,
+                    customer_id, match_id, player_a, player_b, winner, score_a, score_b,
                     session_date, settled_at, first_seen_at, match_order, match_time
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(match_id, session_date) DO UPDATE SET
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(customer_id, match_id, session_date) DO UPDATE SET
                     winner = excluded.winner,
                     score_a = excluded.score_a,
                     score_b = excluded.score_b,
@@ -1603,6 +1660,7 @@ class Ledger:
                     )
                 """,
                 (
+                    self.customer_id,
                     match_id,
                     player_a,
                     player_b,
@@ -1686,14 +1744,22 @@ class Ledger:
             conn.execute(
                 """
                 INSERT INTO player_session_flags(
-                    player, session_date, flag, reason, weight, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(player, session_date, flag) DO UPDATE SET
+                    customer_id, player, session_date, flag, reason, weight, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(customer_id, player, session_date, flag) DO UPDATE SET
                     reason = excluded.reason,
                     weight = excluded.weight,
                     created_at = excluded.created_at
                 """,
-                (player, session_date, flag, reason, weight, _utc_now()),
+                (
+                    self.customer_id,
+                    player,
+                    session_date,
+                    flag,
+                    reason,
+                    weight,
+                    _utc_now(),
+                ),
             )
 
     def get_player_flags(
@@ -1705,9 +1771,10 @@ class Ledger:
                 """
                 SELECT player, session_date, flag, reason, weight
                 FROM player_session_flags
-                WHERE lower(player) = lower(?) AND session_date = ?
+                WHERE customer_id = ? AND lower(player) = lower(?)
+                  AND session_date = ?
                 """,
-                (player, session_date),
+                (self.customer_id, player, session_date),
             ).fetchall()
             return [
                 PlayerSessionFlag(
@@ -1759,15 +1826,16 @@ class Ledger:
             conn.execute(
                 """
                 INSERT INTO same_day_form(
-                    player, session_date, wins, losses, status, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(player, session_date) DO UPDATE SET
+                    customer_id, player, session_date, wins, losses, status, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(customer_id, player, session_date) DO UPDATE SET
                     wins = excluded.wins,
                     losses = excluded.losses,
                     status = excluded.status,
                     updated_at = excluded.updated_at
                 """,
                 (
+                    self.customer_id,
                     player,
                     session_date,
                     int(wins),
@@ -1783,14 +1851,21 @@ class Ledger:
                 conn.execute(
                     """
                     INSERT INTO player_session_flags(
-                        player, session_date, flag, reason, weight, created_at
-                    ) VALUES (?, ?, 'same_day_form', ?, ?, ?)
-                    ON CONFLICT(player, session_date, flag) DO UPDATE SET
+                        customer_id, player, session_date, flag, reason, weight, created_at
+                    ) VALUES (?, ?, ?, 'same_day_form', ?, ?, ?)
+                    ON CONFLICT(customer_id, player, session_date, flag) DO UPDATE SET
                         reason = excluded.reason,
                         weight = excluded.weight,
                         created_at = excluded.created_at
                     """,
-                    (player, session_date, reason, float(net), _utc_now()),
+                    (
+                        self.customer_id,
+                        player,
+                        session_date,
+                        reason,
+                        float(net),
+                        _utc_now(),
+                    ),
                 )
 
     def get_same_day_form(
@@ -1802,9 +1877,10 @@ class Ledger:
                 """
                 SELECT player, wins, losses, status, session_date
                 FROM same_day_form
-                WHERE lower(player) = lower(?) AND session_date = ?
+                WHERE customer_id = ? AND lower(player) = lower(?)
+                  AND session_date = ?
                 """,
-                (player, session_date),
+                (self.customer_id, player, session_date),
             ).fetchone()
             if not row:
                 return None
@@ -1840,20 +1916,22 @@ class Ledger:
             row = conn.execute(
                 """
                 SELECT earliest_odds FROM prematch_odds
-                WHERE game_id = ? AND side_key = ? AND session_date = ?
+                WHERE customer_id = ? AND game_id = ? AND side_key = ?
+                  AND session_date = ?
                 """,
-                (game_id, side_key, session_date),
+                (self.customer_id, game_id, side_key, session_date),
             ).fetchone()
             if row is None:
                 conn.execute(
                     """
                     INSERT INTO prematch_odds(
-                        game_id, side_key, side_index, selection,
+                        customer_id, game_id, side_key, side_index, selection,
                         earliest_odds, latest_odds, session_date,
                         first_seen_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
+                        self.customer_id,
                         game_id,
                         side_key,
                         side_index,
@@ -1871,13 +1949,15 @@ class Ledger:
                 """
                 UPDATE prematch_odds
                 SET latest_odds = ?, side_index = ?, selection = ?, updated_at = ?
-                WHERE game_id = ? AND side_key = ? AND session_date = ?
+                WHERE customer_id = ? AND game_id = ? AND side_key = ?
+                  AND session_date = ?
                 """,
                 (
                     float(odds),
                     side_index,
                     selection,
                     now,
+                    self.customer_id,
                     game_id,
                     side_key,
                     session_date,
@@ -1897,9 +1977,10 @@ class Ledger:
             row = conn.execute(
                 """
                 SELECT earliest_odds FROM prematch_odds
-                WHERE game_id = ? AND side_key = ? AND session_date = ?
+                WHERE customer_id = ? AND game_id = ? AND side_key = ?
+                  AND session_date = ?
                 """,
-                (game_id, side_key, session_date),
+                (self.customer_id, game_id, side_key, session_date),
             ).fetchone()
             return float(row["earliest_odds"]) if row else None
 
@@ -1919,8 +2000,8 @@ class Ledger:
         keep_session_date = keep_session_date or _today()
         with self._conn() as conn:
             cur = conn.execute(
-                "DELETE FROM prematch_odds WHERE session_date != ?",
-                (keep_session_date,),
+                "DELETE FROM prematch_odds WHERE customer_id = ? AND session_date != ?",
+                (self.customer_id, keep_session_date),
             )
             deleted = int(cur.rowcount or 0)
             if keep_game_ids is not None:
@@ -1930,15 +2011,16 @@ class Ledger:
                     cur2 = conn.execute(
                         f"""
                         DELETE FROM prematch_odds
-                        WHERE session_date = ? AND game_id NOT IN ({placeholders})
+                        WHERE customer_id = ? AND session_date = ?
+                          AND game_id NOT IN ({placeholders})
                         """,
-                        (keep_session_date, *ids),
+                        (self.customer_id, keep_session_date, *ids),
                     )
                     deleted += int(cur2.rowcount or 0)
                 else:
                     cur2 = conn.execute(
-                        "DELETE FROM prematch_odds WHERE session_date = ?",
-                        (keep_session_date,),
+                        "DELETE FROM prematch_odds WHERE customer_id = ? AND session_date = ?",
+                        (self.customer_id, keep_session_date),
                     )
                     deleted += int(cur2.rowcount or 0)
             return deleted
@@ -1950,22 +2032,26 @@ class Ledger:
     ) -> Optional[str]:
         with self._conn() as conn:
             row = conn.execute(
-                "SELECT value FROM dashboard_settings WHERE key = ?", (key,)
+                "SELECT value FROM dashboard_settings "
+                "WHERE customer_id = ? AND key = ?",
+                (self.customer_id, key),
             ).fetchone()
             return row["value"] if row else default
 
     def set_dashboard_setting(self, key: str, value: str) -> None:
         with self._conn() as conn:
             conn.execute(
-                "INSERT INTO dashboard_settings(key, value) VALUES(?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (key, value),
+                "INSERT INTO dashboard_settings(customer_id, key, value) "
+                "VALUES(?, ?, ?) "
+                "ON CONFLICT(customer_id, key) DO UPDATE SET value = excluded.value",
+                (self.customer_id, key, value),
             )
 
     def get_all_dashboard_settings(self) -> dict[str, str]:
         with self._conn() as conn:
             rows = conn.execute(
-                "SELECT key, value FROM dashboard_settings"
+                "SELECT key, value FROM dashboard_settings WHERE customer_id = ?",
+                (self.customer_id,),
             ).fetchall()
             return {r["key"]: r["value"] for r in rows}
 
@@ -1981,9 +2067,9 @@ class Ledger:
                 SELECT session_date, alert_key, selection, last_odds,
                        active, last_sent_at
                 FROM clean_leg_alerts
-                WHERE session_date = ? AND alert_key = ?
+                WHERE customer_id = ? AND session_date = ? AND alert_key = ?
                 """,
-                (session_date, alert_key),
+                (self.customer_id, session_date, alert_key),
             ).fetchone()
             if not row:
                 return None
@@ -2000,8 +2086,8 @@ class Ledger:
         self, *, session_date: Optional[str] = None, active_only: bool = False
     ) -> list[dict[str, Any]]:
         session_date = session_date or _today()
-        clauses = ["session_date = ?"]
-        params: list[Any] = [session_date]
+        clauses = ["customer_id = ?", "session_date = ?"]
+        params: list[Any] = [self.customer_id, session_date]
         if active_only:
             clauses.append("active = 1")
         where = " AND ".join(clauses)
@@ -2043,19 +2129,20 @@ class Ledger:
             existing = conn.execute(
                 """
                 SELECT last_odds, last_sent_at FROM clean_leg_alerts
-                WHERE session_date = ? AND alert_key = ?
+                WHERE customer_id = ? AND session_date = ? AND alert_key = ?
                 """,
-                (session_date, alert_key),
+                (self.customer_id, session_date, alert_key),
             ).fetchone()
             if existing is None:
                 conn.execute(
                     """
                     INSERT INTO clean_leg_alerts(
-                        session_date, alert_key, selection, last_odds,
+                        customer_id, session_date, alert_key, selection, last_odds,
                         active, last_sent_at
-                    ) VALUES (?, ?, ?, ?, 1, ?)
+                    ) VALUES (?, ?, ?, ?, ?, 1, ?)
                     """,
                     (
+                        self.customer_id,
                         session_date,
                         alert_key,
                         selection or "",
@@ -2070,18 +2157,25 @@ class Ledger:
                     UPDATE clean_leg_alerts
                     SET selection = ?, last_odds = ?, active = 1,
                         last_sent_at = ?
-                    WHERE session_date = ? AND alert_key = ?
+                    WHERE customer_id = ? AND session_date = ? AND alert_key = ?
                     """,
-                    (selection or "", float(odds), now, session_date, alert_key),
+                    (
+                        selection or "",
+                        float(odds),
+                        now,
+                        self.customer_id,
+                        session_date,
+                        alert_key,
+                    ),
                 )
             else:
                 conn.execute(
                     """
                     UPDATE clean_leg_alerts
                     SET selection = ?, active = 1
-                    WHERE session_date = ? AND alert_key = ?
+                    WHERE customer_id = ? AND session_date = ? AND alert_key = ?
                     """,
-                    (selection or "", session_date, alert_key),
+                    (selection or "", self.customer_id, session_date, alert_key),
                 )
 
     def deactivate_clean_leg_alerts(
@@ -2097,9 +2191,9 @@ class Ledger:
             rows = conn.execute(
                 """
                 SELECT alert_key FROM clean_leg_alerts
-                WHERE session_date = ? AND active = 1
+                WHERE customer_id = ? AND session_date = ? AND active = 1
                 """,
-                (session_date,),
+                (self.customer_id, session_date),
             ).fetchall()
             dropped = [r["alert_key"] for r in rows if r["alert_key"] not in keep]
             if not dropped:
@@ -2108,9 +2202,10 @@ class Ledger:
             cur = conn.execute(
                 f"""
                 UPDATE clean_leg_alerts SET active = 0
-                WHERE session_date = ? AND alert_key IN ({placeholders})
+                WHERE customer_id = ? AND session_date = ?
+                  AND alert_key IN ({placeholders})
                 """,
-                (session_date, *dropped),
+                (self.customer_id, session_date, *dropped),
             )
             return int(cur.rowcount or 0)
 
@@ -2127,10 +2222,13 @@ class Ledger:
         with self._conn() as conn:
             conn.execute(
                 """
-                INSERT INTO activity_log(created_at, level, category, message, payload_json)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO activity_log(
+                    customer_id, created_at, level, category, message, payload_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    self.customer_id,
                     _utc_now(),
                     level,
                     category,
@@ -2145,10 +2243,11 @@ class Ledger:
                 """
                 SELECT id, created_at, level, category, message, payload_json
                 FROM activity_log
+                WHERE customer_id = ?
                 ORDER BY id DESC
                 LIMIT ?
                 """,
-                (limit,),
+                (self.customer_id, limit),
             ).fetchall()
             out: list[dict[str, Any]] = []
             for r in rows:
@@ -2196,11 +2295,12 @@ class Ledger:
             cur = conn.execute(
                 """
                 INSERT INTO scan_history(
-                    created_at, status, reason, booking_codes_json, tickets_json,
-                    watch_json, clean_json, rejected_json, source
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    customer_id, created_at, status, reason, booking_codes_json,
+                    tickets_json, watch_json, clean_json, rejected_json, source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    self.customer_id,
                     created_at,
                     status,
                     reason,
@@ -2284,7 +2384,7 @@ class Ledger:
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO scan_legs(
-                        scan_id, created_at, session_date, match_id, game_id,
+                        customer_id, scan_id, created_at, session_date, match_id, game_id,
                         player_a, player_b, selection, side_index, start_time,
                         scan_odds, status, rejection_reason, h2h_summary,
                         h2h_win_rate, h2h_meetings, same_day_wins,
@@ -2292,9 +2392,10 @@ class Ledger:
                         opp_same_day_wins, opp_same_day_losses, opp_same_day_net,
                         opp_same_day_status, fade_cold_opp,
                         tournament_id, tournament_name
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
+                        self.customer_id,
                         scan_id,
                         created_at,
                         session_date,
@@ -2354,8 +2455,8 @@ class Ledger:
         session_date: Optional[str] = None,
         unsettled_only: bool = False,
     ) -> list[dict[str, Any]]:
-        clauses = ["1=1"]
-        params: list[Any] = []
+        clauses = ["customer_id = ?"]
+        params: list[Any] = [self.customer_id]
         if session_date:
             clauses.append("session_date = ?")
             params.append(session_date)
@@ -2391,10 +2492,11 @@ class Ledger:
                 SELECT id, created_at, status, reason, booking_codes_json,
                        tickets_json, watch_json, clean_json, rejected_json, source
                 FROM scan_history
+                WHERE customer_id = ?
                 ORDER BY id DESC
                 LIMIT ?
                 """,
-                (limit,),
+                (self.customer_id, limit),
             ).fetchall()
             out: list[dict[str, Any]] = []
             for r in rows:
@@ -2432,10 +2534,11 @@ class Ledger:
                        bet_type, tournament_id, tournament_name,
                        sportybet_ticket_id
                 FROM tickets
+                WHERE customer_id = ?
                 ORDER BY placed_at DESC
                 LIMIT ?
                 """,
-                (limit,),
+                (self.customer_id, limit),
             ).fetchall()
             from tt_elite_bot.tournaments import (
                 TOURNAMENT_TT_ELITE,
@@ -2506,10 +2609,11 @@ class Ledger:
                 SELECT match_id, player_a, player_b, winner, score_a, score_b,
                        session_date, settled_at
                 FROM leg_scorelines
+                WHERE customer_id = ?
                 ORDER BY settled_at DESC
                 LIMIT ?
                 """,
-                (limit,),
+                (self.customer_id, limit),
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -2554,7 +2658,9 @@ class Ledger:
                 SELECT result, stake_ngn, total_odds, status, mode, bet_type,
                        tournament_id, tournament_name, legs_json
                 FROM tickets
-                """
+                WHERE customer_id = ?
+                """,
+                (self.customer_id,),
             ).fetchall()
         open_count = 0
         wins = 0
@@ -2745,9 +2851,9 @@ class Ledger:
                 """
                 UPDATE scan_legs
                 SET outcome = ?, final_score = ?, settled_at = ?
-                WHERE id = ?
+                WHERE customer_id = ? AND id = ?
                 """,
-                (outcome, final_score, _utc_now(), leg_id),
+                (outcome, final_score, _utc_now(), self.customer_id, leg_id),
             )
 
     def reopen_ticket(self, ticket_id: str) -> bool:
@@ -2761,9 +2867,9 @@ class Ledger:
                 UPDATE tickets
                 SET result = NULL, status = 'open', settled_at = NULL,
                     outcome = NULL
-                WHERE ticket_id = ? AND status = 'settled'
+                WHERE customer_id = ? AND ticket_id = ? AND status = 'settled'
                 """,
-                (ticket_id,),
+                (self.customer_id, ticket_id),
             )
             return int(cur.rowcount or 0) > 0
 
@@ -2785,9 +2891,9 @@ class Ledger:
                 SELECT ticket_id, booking_code, placed_at, settled_at, legs_json,
                        result, bet_type
                 FROM tickets
-                WHERE session_date = ? AND status = 'settled'
+                WHERE customer_id = ? AND session_date = ? AND status = 'settled'
                 """,
-                (session_date,),
+                (self.customer_id, session_date),
             ).fetchall()
         for row in rows:
             settled = _parse_iso_timestamp(str(row["settled_at"] or ""))
@@ -2936,13 +3042,14 @@ class Ledger:
                             outcome = ?, sportybet_ticket_id = COALESCE(
                                 sportybet_ticket_id, ?
                             )
-                        WHERE ticket_id = ? AND status = 'open'
+                        WHERE customer_id = ? AND ticket_id = ? AND status = 'open'
                         """,
                         (
                             result,
                             _utc_now(),
                             outcome_label,
                             sb_tid,
+                            self.customer_id,
                             ticket["ticket_id"],
                         ),
                     )
@@ -2952,12 +3059,13 @@ class Ledger:
                         UPDATE tickets
                         SET result = ?, status = 'settled', settled_at = ?,
                             outcome = ?
-                        WHERE ticket_id = ? AND status = 'open'
+                        WHERE customer_id = ? AND ticket_id = ? AND status = 'open'
                         """,
                         (
                             result,
                             _utc_now(),
                             outcome_label,
+                            self.customer_id,
                             ticket["ticket_id"],
                         ),
                     )
@@ -2976,10 +3084,10 @@ class Ledger:
                     rows = conn.execute(
                         """
                         SELECT id, selection, match_id, game_id FROM scan_legs
-                        WHERE session_date = ?
+                        WHERE customer_id = ? AND session_date = ?
                           AND (outcome IS NULL OR outcome = '')
                         """,
-                        (session_date,),
+                        (self.customer_id, session_date),
                     ).fetchall()
                     for row in rows:
                         row_gid = ""
@@ -3003,12 +3111,13 @@ class Ledger:
                             """
                             UPDATE scan_legs
                             SET outcome = ?, final_score = ?, settled_at = ?
-                            WHERE id = ?
+                            WHERE customer_id = ? AND id = ?
                             """,
                             (
                                 outcome,
                                 hleg.score,
                                 _utc_now(),
+                                self.customer_id,
                                 row["id"],
                             ),
                         )
@@ -3042,10 +3151,10 @@ class Ledger:
                 """
                 SELECT id, start_time, settled_at, outcome
                 FROM scan_legs
-                WHERE session_date = ?
+                WHERE customer_id = ? AND session_date = ?
                   AND outcome IS NOT NULL AND TRIM(outcome) != ''
                 """,
-                (session_date,),
+                (self.customer_id, session_date),
             ).fetchall()
             for row in rows:
                 settled = _parse_iso_timestamp(str(row["settled_at"] or ""))
@@ -3066,9 +3175,9 @@ class Ledger:
                         """
                         UPDATE scan_legs
                         SET outcome = NULL, final_score = NULL, settled_at = NULL
-                        WHERE id = ?
+                        WHERE customer_id = ? AND id = ?
                         """,
-                        (row["id"],),
+                        (self.customer_id, row["id"]),
                     )
                     reset += 1
         self.set_meta(_PREKICKOFF_SCAN_LEG_RESET_META, _utc_now())
@@ -3106,9 +3215,9 @@ class Ledger:
                        session_date, settled_at, first_seen_at, match_order,
                        match_time
                 FROM leg_scorelines
-                WHERE session_date = ?
+                WHERE customer_id = ? AND session_date = ?
                 """,
-                (session_date,),
+                (self.customer_id, session_date),
             ).fetchall()
             if not score_rows:
                 return {"scan_legs": 0, "tickets": 0}
@@ -3161,10 +3270,10 @@ class Ledger:
                 SELECT id, match_id, player_a, player_b, selection, created_at,
                        start_time
                 FROM scan_legs
-                WHERE session_date = ?
+                WHERE customer_id = ? AND session_date = ?
                   AND (outcome IS NULL OR outcome = '')
                 """,
-                (session_date,),
+                (self.customer_id, session_date),
             ).fetchall()
             for leg in unsettled:
                 start = (
@@ -3196,9 +3305,9 @@ class Ledger:
                     """
                     UPDATE scan_legs
                     SET outcome = ?, final_score = ?, settled_at = ?
-                    WHERE id = ?
+                    WHERE customer_id = ? AND id = ?
                     """,
-                    (outcome, final, _utc_now(), leg["id"]),
+                    (outcome, final, _utc_now(), self.customer_id, leg["id"]),
                 )
                 updated_legs += 1
 
@@ -3206,9 +3315,9 @@ class Ledger:
                 """
                 SELECT ticket_id, legs_json, stake_ngn, total_odds, placed_at
                 FROM tickets
-                WHERE session_date = ? AND status = 'open'
+                WHERE customer_id = ? AND session_date = ? AND status = 'open'
                 """,
-                (session_date,),
+                (self.customer_id, session_date),
             ).fetchall()
             for ticket in open_tickets:
                 legs = json.loads(ticket["legs_json"] or "[]")
@@ -3261,12 +3370,13 @@ class Ledger:
                     UPDATE tickets
                     SET result = ?, status = 'settled', settled_at = ?,
                         outcome = ?
-                    WHERE ticket_id = ?
+                    WHERE customer_id = ? AND ticket_id = ?
                     """,
                     (
                         result,
                         settled_at,
                         result.upper() if result != "void" else "VOID",
+                        self.customer_id,
                         ticket["ticket_id"],
                     ),
                 )
@@ -3321,8 +3431,8 @@ class Ledger:
         scan odds (1/odds), a simple flat-1u ROI on settled legs, plus
         ``by_fade_cold_opp`` and ``double_signal`` breakdowns.
         """
-        clauses = ["1=1"]
-        params: list[Any] = []
+        clauses = ["customer_id = ?"]
+        params: list[Any] = [self.customer_id]
         if session_date:
             clauses.append("session_date = ?")
             params.append(session_date)
@@ -3448,12 +3558,12 @@ class Ledger:
         event_type: str,
         message: str,
         *,
-        customer_id: str = "owner",
+        customer_id: Optional[str] = None,
         subject_key: Optional[str] = None,
         payload: Optional[Mapping[str, Any]] = None,
     ) -> int:
         """Append a customer-scoped audit row (idempotent schema; always inserts)."""
-        cid = (customer_id or "owner").strip() or "owner"
+        cid = (customer_id or "").strip() or self.customer_id
         with self._conn() as conn:
             cur = conn.execute(
                 """
@@ -3476,11 +3586,11 @@ class Ledger:
     def list_audit_events(
         self,
         *,
-        customer_id: str = "owner",
+        customer_id: Optional[str] = None,
         limit: int = 50,
         event_type: Optional[str] = None,
     ) -> list[dict[str, Any]]:
-        cid = (customer_id or "owner").strip() or "owner"
+        cid = (customer_id or "").strip() or self.customer_id
         clauses = ["customer_id = ?"]
         params: list[Any] = [cid]
         if event_type:
@@ -3523,7 +3633,7 @@ class Ledger:
     def record_reconciliation_mismatch(
         self,
         *,
-        customer_id: str = "owner",
+        customer_id: Optional[str] = None,
         match_tier: str,
         sportybet_ticket_id: str = "",
         booking_code: str = "",
@@ -3547,7 +3657,7 @@ class Ledger:
 
         if not open_bets_vs_history_disagree(open_bets_status, history_status):
             return {"recorded": False, "reason": "no_disagreement"}
-        cid = (customer_id or "owner").strip() or "owner"
+        cid = (customer_id or "").strip() or self.customer_id
         sb = normalize_sportybet_ticket_id(sportybet_ticket_id)
         booking = normalize_booking_code(booking_code)
         composite = (composite_key or "").strip()
@@ -3576,7 +3686,7 @@ class Ledger:
                         open_bets_payload_json = ?,
                         history_payload_json = ?,
                         updated_at = ?
-                    WHERE id = ?
+                    WHERE id = ? AND customer_id = ?
                     """,
                     (
                         match_tier,
@@ -3589,6 +3699,7 @@ class Ledger:
                         json.dumps(dict(history_payload or {}), default=str),
                         now,
                         existing["id"],
+                        cid,
                     ),
                 )
                 row_id = int(existing["id"])
@@ -3654,10 +3765,10 @@ class Ledger:
     def list_reconciliation_pending(
         self,
         *,
-        customer_id: str = "owner",
+        customer_id: Optional[str] = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
-        cid = (customer_id or "owner").strip() or "owner"
+        cid = (customer_id or "").strip() or self.customer_id
         with self._conn() as conn:
             rows = conn.execute(
                 """
@@ -3707,7 +3818,7 @@ class Ledger:
         return out
 
     def reconciliation_pending_ticket_ids(
-        self, *, customer_id: str = "owner"
+        self, *, customer_id: Optional[str] = None
     ) -> set[str]:
         """Local ticket ids currently marked reconciliation_pending."""
         ids: set[str] = set()
@@ -3720,7 +3831,7 @@ class Ledger:
     def tickets_treated_as_open_for_exclusion(
         self,
         *,
-        customer_id: str = "owner",
+        customer_id: Optional[str] = None,
         limit: int = 200,
     ) -> list[dict[str, Any]]:
         """
@@ -3787,7 +3898,7 @@ class Ledger:
     def apply_open_vs_history_reconciliation(
         self,
         *,
-        customer_id: str = "owner",
+        customer_id: Optional[str] = None,
         open_bets: Sequence[Mapping[str, Any]],
         history: Sequence[Mapping[str, Any]],
     ) -> dict[str, Any]:
@@ -3807,7 +3918,7 @@ class Ledger:
             ticket_match_keys,
         )
 
-        cid = (customer_id or "owner").strip() or "owner"
+        cid = (customer_id or "").strip() or self.customer_id
         recorded = 0
         checked = 0
 
