@@ -1,23 +1,19 @@
 """
-Local customer authentication for the dashboard API.
+Customer authentication for the dashboard API.
 
-Design (owner compatibility):
-- On first start, mint a random bearer token for ``owner`` and store it under
-  the data directory as ``.tt_elite_auth.json`` (gitignored; never logged).
-- Bundled dashboard HTML injects the owner token only for localhost page loads;
-  ``dashboard.js`` sends ``Authorization: Bearer …`` on all API calls.
-- Localhost **read-only GET** ``/api/status``, ``/api/summary``, ``/api/history``,
-  ``/api/leg-stats``, ``/api/activity``, ``/api/settings``, ``/api/scan/*`` may
-  run as ``owner`` without a bearer (curl-friendly audit). Writes always require
-  a valid bearer.
-- Telegram poller and auto-scan run in-process as ``owner`` (no HTTP).
-- ``customer_id`` in body/query is never trusted for auth; mismatch → 403.
+Supports:
+1. Local owner bearer tokens in ``.tt_elite_auth.json`` (gitignored).
+2. Wagerly short-lived signed JWTs (iss/aud/customer_id/role/exp/iat/jti).
+3. Optional localhost owner GET fallback (default ON for the owner install).
+
+``customer_id`` in body/query/headers is never trusted for authentication.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 import secrets
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,13 +27,21 @@ from tt_elite_bot.customer import (
     assert_customer_scope,
     validate_customer_id,
 )
+from tt_elite_bot.jwt_auth import (
+    ROLE_ADMIN,
+    TokenAuthError,
+    WagerlyTokenVerifier,
+    load_jwt_keys,
+    secrets_file_path,
+)
 
 logger = logging.getLogger(__name__)
 
 AUTH_FILENAME = ".tt_elite_auth.json"
 HEADER_CUSTOMER = "X-TT-Elite-Customer"
 
-# Localhost GET paths that may proceed as owner without a bearer token.
+# Localhost GET paths that may proceed as owner without a bearer token
+# when ``allow_localhost_owner_fallback`` is enabled.
 LOCALHOST_OWNER_READ_PREFIXES = (
     "/api/status",
     "/api/summary",
@@ -50,33 +54,62 @@ LOCALHOST_OWNER_READ_PREFIXES = (
 )
 
 
+class AuthStoreError(RuntimeError):
+    """Auth store unreadable or corrupt — refuse to silently recreate."""
+
+
 @dataclass(frozen=True)
 class CustomerContext:
     customer_id: str
-    via: str  # bearer | localhost_get | internal
+    via: str  # bearer | jwt | localhost_get | internal
     is_admin: bool = False
+    role: str = "customer"
 
 
 class AuthStore:
-    """File-backed bearer tokens keyed by customer_id."""
+    """File-backed local bearer tokens keyed by customer_id."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, allow_create: bool = True) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._data: dict[str, Any] = {"tokens": {}}
-        self._load()
-        self.ensure_owner_token()
+        self._loaded_ok = False
+        self._load(allow_create=allow_create)
+        if allow_create:
+            self.ensure_owner_token()
 
-    def _load(self) -> None:
+    def _load(self, *, allow_create: bool) -> None:
         if not self.path.is_file():
+            self._loaded_ok = True
             return
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            logger.warning("Auth store unreadable; recreating owner token file")
-            return
-        if isinstance(raw, dict) and isinstance(raw.get("tokens"), dict):
-            self._data = raw
+        except (OSError, json.JSONDecodeError) as exc:
+            # Fail loudly — never silently regenerate a corrupt store.
+            logger.error(
+                "Auth store unreadable at %s (%s). Refusing to recreate. "
+                "Restore from backup or delete the file intentionally after "
+                "rotating owner credentials.",
+                self.path.name,
+                type(exc).__name__,
+            )
+            raise AuthStoreError(
+                f"Auth store unreadable: {self.path}. "
+                "Restore a backup or remove the file deliberately; "
+                "the engine will not recreate it automatically."
+            ) from exc
+        if not isinstance(raw, dict) or not isinstance(raw.get("tokens"), dict):
+            logger.error(
+                "Auth store malformed at %s (expected object with tokens). "
+                "Refusing to recreate.",
+                self.path.name,
+            )
+            raise AuthStoreError(
+                f"Auth store malformed: {self.path}. "
+                "Restore a backup or fix the JSON manually."
+            )
+        self._data = raw
+        self._loaded_ok = True
 
     def _save(self) -> None:
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
@@ -91,6 +124,8 @@ class AuthStore:
             pass
 
     def ensure_owner_token(self) -> str:
+        if not self._loaded_ok:
+            raise AuthStoreError("Auth store not loaded")
         tokens = self._data.setdefault("tokens", {})
         existing = tokens.get(OWNER_CUSTOMER_ID)
         if isinstance(existing, str) and len(existing) >= 24:
@@ -99,7 +134,6 @@ class AuthStore:
         tokens[OWNER_CUSTOMER_ID] = token
         self._data["tokens"] = tokens
         self._save()
-        # Do not log the token value.
         logger.info("Ensured owner API token file at %s", self.path.name)
         return token
 
@@ -121,7 +155,7 @@ class AuthStore:
         return None
 
     def mint_token(self, customer_id: str) -> str:
-        """Create/rotate a token for a customer (tests / future signup)."""
+        """Create/rotate a local token for a customer (tests / owner)."""
         cid = validate_customer_id(customer_id)
         token = secrets.token_urlsafe(32)
         tokens = self._data.setdefault("tokens", {})
@@ -149,6 +183,21 @@ def _extract_bearer(authorization: Optional[str]) -> Optional[str]:
     return None
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def build_wagerly_verifier(sqlite_path: Path | str) -> WagerlyTokenVerifier:
+    secrets_path = secrets_file_path(sqlite_path)
+    keys = load_jwt_keys(secrets_path=secrets_path)
+    issuer = (os.environ.get("WAGERLY_JWT_ISSUER") or "wagerly").strip()
+    audience = (os.environ.get("WAGERLY_JWT_AUDIENCE") or "tt-elite-engine").strip()
+    return WagerlyTokenVerifier(keys=keys, issuer=issuer, audience=audience)
+
+
 def resolve_customer_context(
     request: Request,
     store: AuthStore,
@@ -156,56 +205,74 @@ def resolve_customer_context(
     authorization: Optional[str] = None,
     x_tt_elite_customer: Optional[str] = None,
     require_write_auth: bool = False,
+    jwt_verifier: Optional[WagerlyTokenVerifier] = None,
+    allow_localhost_owner_fallback: Optional[bool] = None,
 ) -> CustomerContext:
     """
     Resolve authenticated customer for an API request.
 
     Never trusts body/query ``customer_id``. Optional header
     ``X-TT-Elite-Customer`` must match the token's customer when present.
+    Admin JWTs may set ``is_admin``; local owner bearer is never admin.
     """
     method = (request.method or "GET").upper()
     path = request.url.path or ""
     bearer = _extract_bearer(authorization)
     is_local = _client_is_localhost(request)
     is_read = method in {"GET", "HEAD", "OPTIONS"}
-
-    # Reject spoofing via query string early (body checked by callers if needed).
     q_cid = request.query_params.get("customer_id")
-    if q_cid is not None and str(q_cid).strip() != "":
-        # Query claim must match resolved auth below; stash for check.
-        pass
+
+    if allow_localhost_owner_fallback is None:
+        allow_localhost_owner_fallback = _env_bool(
+            "ALLOW_LOCALHOST_OWNER_FALLBACK", True
+        )
+
+    verifier = jwt_verifier
+    if verifier is None:
+        verifier = getattr(request.app.state, "jwt_verifier", None)
 
     if bearer:
+        # Prefer local opaque owner/customer tokens first (dashboard inject).
         cid = store.customer_for_token(bearer)
+        via = "bearer"
+        is_admin = False
+        role = "customer"
+        if not cid and verifier is not None and verifier.enabled:
+            try:
+                verified = verifier.verify(bearer)
+            except TokenAuthError as exc:
+                raise HTTPException(status_code=401, detail=str(exc)) from exc
+            cid = verified.customer_id
+            via = "jwt"
+            is_admin = verified.role == ROLE_ADMIN
+            role = verified.role
         if not cid:
             raise HTTPException(status_code=401, detail="invalid or unknown token")
         try:
+            # Never trust header/query to elevate — must match token identity.
+            # Admins acting for themselves still match their customer_id claim.
             if x_tt_elite_customer:
                 assert_customer_scope(cid, x_tt_elite_customer)
             if q_cid is not None and str(q_cid).strip() != "":
                 assert_customer_scope(cid, q_cid)
         except CustomerIdentityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
-        return CustomerContext(customer_id=cid, via="bearer")
+        return CustomerContext(
+            customer_id=cid, via=via, is_admin=is_admin, role=role
+        )
 
-    # No bearer: localhost read-only GET as owner (audit curl / page boot).
+    # No bearer: optional localhost read-only GET as owner.
     allow_local_read = (
-        is_local
+        allow_localhost_owner_fallback
+        and is_local
         and is_read
         and not require_write_auth
-        and any(path == p or path.startswith(p + "/") for p in LOCALHOST_OWNER_READ_PREFIXES)
+        and not path.startswith("/api/admin")
+        and any(
+            path == p or path.startswith(p + "/") for p in LOCALHOST_OWNER_READ_PREFIXES
+        )
     )
-    # Also allow GET / exactly and static — not API writes.
-    if allow_local_read or (is_local and is_read and path.startswith("/api/") and path in {
-        "/api/status",
-        "/api/summary",
-        "/api/history",
-        "/api/leg-stats",
-        "/api/activity",
-        "/api/settings",
-        "/api/scan/status",
-        "/api/scan/result",
-    }):
+    if allow_local_read:
         try:
             if x_tt_elite_customer:
                 assert_customer_scope(OWNER_CUSTOMER_ID, x_tt_elite_customer)
@@ -213,7 +280,9 @@ def resolve_customer_context(
                 assert_customer_scope(OWNER_CUSTOMER_ID, q_cid)
         except CustomerIdentityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
-        return CustomerContext(customer_id=OWNER_CUSTOMER_ID, via="localhost_get")
+        return CustomerContext(
+            customer_id=OWNER_CUSTOMER_ID, via="localhost_get", role="customer"
+        )
 
     if method in {"POST", "PUT", "PATCH", "DELETE"} or require_write_auth:
         raise HTTPException(
@@ -221,11 +290,15 @@ def resolve_customer_context(
             detail="Authorization Bearer token required for write operations",
         )
 
-    # Non-local unauthenticated API read
     if path.startswith("/api/"):
         raise HTTPException(status_code=401, detail="Authorization required")
 
-    return CustomerContext(customer_id=OWNER_CUSTOMER_ID, via="localhost_get")
+    if allow_localhost_owner_fallback and is_local and is_read:
+        return CustomerContext(
+            customer_id=OWNER_CUSTOMER_ID, via="localhost_get", role="customer"
+        )
+
+    raise HTTPException(status_code=401, detail="Authorization required")
 
 
 def require_customer(
@@ -236,12 +309,36 @@ def require_customer(
     store: AuthStore = request.app.state.auth_store
     method = (request.method or "GET").upper()
     require_write = method in {"POST", "PUT", "PATCH", "DELETE"}
+    allow_fallback = getattr(
+        request.app.state, "allow_localhost_owner_fallback", True
+    )
     ctx = resolve_customer_context(
         request,
         store,
         authorization=authorization,
         x_tt_elite_customer=x_tt_elite_customer,
         require_write_auth=require_write,
+        jwt_verifier=getattr(request.app.state, "jwt_verifier", None),
+        allow_localhost_owner_fallback=bool(allow_fallback),
     )
+    # Customers must not hit admin namespace.
+    path = request.url.path or ""
+    if path.startswith("/api/admin") and not ctx.is_admin:
+        raise HTTPException(status_code=403, detail="admin role required")
     request.state.customer = ctx
+    return ctx
+
+
+def require_admin(
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+    x_tt_elite_customer: Optional[str] = Header(default=None),
+) -> CustomerContext:
+    ctx = require_customer(
+        request,
+        authorization=authorization,
+        x_tt_elite_customer=x_tt_elite_customer,
+    )
+    if not ctx.is_admin:
+        raise HTTPException(status_code=403, detail="admin role required")
     return ctx

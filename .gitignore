@@ -37,6 +37,11 @@ data/*.backup-*.db
 data/.tt_elite_auth.json
 data/.tt_elite_auth.json.tmp
 .tt_elite_auth.json
+data/.tt_elite_secrets.json
+data/.tt_elite_secrets.json.tmp
+.tt_elite_secrets.json
+**/.tt_elite_auth.json
+**/.tt_elite_secrets.json
 artifacts/
 *.png
 *.jpg
