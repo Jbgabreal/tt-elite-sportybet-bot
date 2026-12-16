@@ -286,7 +286,14 @@ class StatusOut(BaseModel):
     # Time the engine last successfully observed a readable SportyBet balance
     # (ISO 8601 UTC Z). Not a guarantee or settlement time.
     balance_observed_at: Optional[str] = None
+    balance_freshness: str = "unavailable"
+    balance_data_label: str = "unavailable"  # observed / observed_aging / …
     next_stake_ngn: Optional[float] = None
+    # Fail-closed placement gate (live NEW placement only).
+    placement_blocked: bool = False
+    balance_block_code: Optional[str] = None
+    balance_block_customer_reason: str = ""
+    balance_block_admin_reason: str = ""
     leg_blocklist: list[LegBlockOut] = Field(default_factory=list)
     auto_place_paused: bool = False
     auto_place_pause_reason: str = ""
@@ -328,6 +335,13 @@ class SummaryOut(BaseModel):
     balance_observed_at: Optional[str] = None
     balance_freshness: str = "unavailable"  # fresh | aging | stale | unavailable
     balance_age_seconds: Optional[float] = None
+    # Never "current"/"verified" when aging/stale/unavailable.
+    balance_data_label: str = "unavailable"
+    # Fail-closed placement gate (live NEW placement only).
+    placement_blocked: bool = False
+    balance_block_code: Optional[str] = None
+    balance_block_customer_reason: str = ""
+    balance_block_admin_reason: str = ""
     open_tickets: list[SummaryTicketOut] = Field(default_factory=list)
     recent_settlements: list[SummaryTicketOut] = Field(default_factory=list)
     pnl: SummaryPnlOut = Field(default_factory=SummaryPnlOut)

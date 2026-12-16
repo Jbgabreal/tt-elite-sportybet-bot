@@ -8,6 +8,12 @@ import uuid
 from dataclasses import dataclass
 from typing import Optional
 
+from tt_elite_bot.balance_guard import (
+    CUSTOMER_BALANCE_BLOCK_REASON,
+    classify_snapshot_issue,
+    evaluate_balance_for_placement,
+    freshness_from_observed_at,
+)
 from tt_elite_bot.config import Settings
 from tt_elite_bot.guardrails import Guardrails
 from tt_elite_bot.h2h import H2HClient
@@ -124,10 +130,118 @@ class Runner:
                     )
 
                 for ticket in result.tickets:
+                    place_balance = float(balance.available_ngn or 0.0)
+                    if not dry_run:
+                        # Fail-closed: never size live stakes from a masked /
+                        # stale / unverified balance (display last-known only).
+                        observed = self.ledger.get_meta("balance_observed_at")
+                        freshness, _ = freshness_from_observed_at(
+                            observed,
+                            fresh_minutes=float(
+                                getattr(
+                                    self.settings, "balance_fresh_minutes", 30.0
+                                )
+                                or 30.0
+                            ),
+                            stale_minutes=float(
+                                getattr(
+                                    self.settings, "balance_stale_minutes", 60.0
+                                )
+                                or 60.0
+                            ),
+                        )
+                        last_known = self.ledger.get_meta("balance_ngn_last")
+                        display = None
+                        try:
+                            display = (
+                                float(last_known) if last_known else None
+                            )
+                        except (TypeError, ValueError):
+                            display = None
+                        issue = classify_snapshot_issue(balance)
+                        if issue is None and bool(
+                            getattr(balance, "readable", True)
+                        ):
+                            # Persist successful observation like the dashboard.
+                            from datetime import datetime, timezone
+
+                            now = datetime.now(timezone.utc).strftime(
+                                "%Y-%m-%dT%H:%M:%SZ"
+                            )
+                            self.ledger.set_meta("balance_observed_at", now)
+                            self.ledger.set_meta(
+                                "balance_ngn_last",
+                                f"{float(balance.available_ngn):.4f}",
+                            )
+                            freshness = "fresh"
+                            display = float(balance.available_ngn)
+                        gate = evaluate_balance_for_placement(
+                            freshness=freshness,
+                            display_balance_ngn=display,
+                            snapshot=balance,
+                            snapshot_issue=issue,
+                        )
+                        if gate.needs_refresh:
+                            try:
+                                balance = driver.read_balance_and_bets()
+                            except SessionWallError as exc:
+                                self.notifier.alert_session_wall(
+                                    exc.kind, str(exc)
+                                )
+                                return RunReport(
+                                    status="ABORT_SESSION",
+                                    strategy=result,
+                                    messages=messages + [str(exc)],
+                                    booking_codes=booking_codes,
+                                )
+                            issue = classify_snapshot_issue(balance)
+                            if issue is None and bool(
+                                getattr(balance, "readable", True)
+                            ):
+                                from datetime import datetime, timezone
+
+                                now = datetime.now(timezone.utc).strftime(
+                                    "%Y-%m-%dT%H:%M:%SZ"
+                                )
+                                self.ledger.set_meta(
+                                    "balance_observed_at", now
+                                )
+                                self.ledger.set_meta(
+                                    "balance_ngn_last",
+                                    f"{float(balance.available_ngn):.4f}",
+                                )
+                                freshness = "fresh"
+                                display = float(balance.available_ngn)
+                                gate = evaluate_balance_for_placement(
+                                    freshness=freshness,
+                                    display_balance_ngn=display,
+                                    snapshot=balance,
+                                    snapshot_issue=None,
+                                )
+                            else:
+                                gate = evaluate_balance_for_placement(
+                                    freshness=freshness,
+                                    display_balance_ngn=display,
+                                    snapshot=balance,
+                                    snapshot_issue=issue,
+                                )
+                        if (
+                            not gate.allowed
+                            or gate.verified_balance_ngn is None
+                        ):
+                            msg = (
+                                f"{CUSTOMER_BALANCE_BLOCK_REASON} "
+                                f"[{gate.code}] {gate.admin_reason}"
+                            )
+                            messages.append(msg)
+                            logger.warning(msg)
+                            # Do not blind-retry placement; continue scan path.
+                            break
+                        place_balance = float(gate.verified_balance_ngn)
                     report = self._handle_ticket(
                         driver=driver,
                         ticket=ticket,
-                        balance_ngn=balance.available_ngn,
+                        balance_ngn=place_balance,
                         dry_run=dry_run,
                         mode_label=mode_label,
                     )

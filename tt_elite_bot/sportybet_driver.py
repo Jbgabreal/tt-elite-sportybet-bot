@@ -299,6 +299,12 @@ class BalanceSnapshot:
     # False when the SportyBet "show balance" eye is off / text is masked
     # or otherwise unparseable. Callers must not treat available_ngn as real.
     readable: bool = True
+    # Fail-closed placement gate: only True after a complete, unambiguous read.
+    verified: bool = True
+    partial: bool = False
+    ambiguous_account: bool = False
+    # Machine cause when the read itself failed (BALANCE_READ_FAILED, …).
+    read_error: Optional[str] = None
 
 
 @dataclass
