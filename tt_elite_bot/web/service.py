@@ -1638,6 +1638,7 @@ class DashboardService:
         ticket: AccaTicket,
         *,
         booking_code: str = "",
+        ticket_id: Optional[str] = None,
         source: str = "placed_acca",
         conflict_bucket: Optional[set[str]] = None,
     ) -> None:
@@ -1645,8 +1646,12 @@ class DashboardService:
         Persist per-leg acca blocks so a fixture in an open/unsettled acca
         cannot enter another acca on a later scan (singles stay eligible).
         """
+        from tt_elite_bot.bet_history import ticket_display_label
+
         settings = self.effective_settings()
-        code = (booking_code or "").strip() or "unknown"
+        code = ticket_display_label(
+            {"booking_code": booking_code, "ticket_id": ticket_id}
+        )
         for leg in ticket.legs:
             if conflict_bucket is not None:
                 conflict_bucket.add(leg.match_key)
@@ -2687,6 +2692,7 @@ class DashboardService:
                 self._block_acca_legs(
                     ticket,
                     booking_code=acca_out.booking_code or "",
+                    ticket_id=getattr(acca_out, "ticket_id", None),
                     source="placed_acca",
                     conflict_bucket=acca_conflicts,
                 )
@@ -3105,6 +3111,7 @@ class DashboardService:
                             self._block_acca_legs(
                                 ticket,
                                 booking_code=acca_out.booking_code or "",
+                                ticket_id=getattr(acca_out, "ticket_id", None),
                                 source="placed_acca",
                                 conflict_bucket=acca_exclude,
                             )
