@@ -58,8 +58,7 @@ def test_toronto_summer_shows_edt() -> None:
 
 
 def test_activity_api_returns_site_local_clock(tmp_path, monkeypatch) -> None:
-    from fastapi.testclient import TestClient
-
+    from tests.conftest import authed_client
     from tt_elite_bot.config import load_settings
     from tt_elite_bot.web.app import create_app
 
@@ -75,13 +74,18 @@ def test_activity_api_returns_site_local_clock(tmp_path, monkeypatch) -> None:
         telegram_chat_id="",
     )
     service = DashboardService(settings)
-    client = TestClient(create_app(settings, service=service))
+    client = authed_client(create_app(settings, service=service))
     # Persist a known UTC instant, then read through /api/activity.
     service.ledger.log_activity("tz probe", category="test")
     with service.ledger._conn() as conn:
         conn.execute(
-            "UPDATE activity_log SET created_at = ? WHERE message = ?",
-            ("2026-12-15T10:53:30+00:00", "tz probe"),
+            "UPDATE activity_log SET created_at = ? "
+            "WHERE customer_id = ? AND message = ?",
+            (
+                "2026-12-15T10:53:30+00:00",
+                service.ledger.customer_id,
+                "tz probe",
+            ),
         )
     act = client.get("/api/activity").json()
     row = next(i for i in act["items"] if i["message"] == "tz probe")

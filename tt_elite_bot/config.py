@@ -171,6 +171,10 @@ class Settings(BaseSettings):
     balance_fresh_minutes: float = 30.0
     balance_stale_minutes: float = 60.0
 
+    # Single-owner customer id used on new multi-user-ready tables until
+    # real multi-tenant dispatch lands. Does not change live betting.
+    customer_id: str = "owner"
+
     interval_minutes: int = 30
     headed: bool = False
     user_data_dir: Path = Path(".browser_profile")

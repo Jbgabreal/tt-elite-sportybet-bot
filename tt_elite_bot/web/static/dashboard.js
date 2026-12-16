@@ -55,9 +55,20 @@
     return "muted";
   }
 
+  function authHeaders() {
+    const headers = { "Content-Type": "application/json" };
+    const tokEl = document.querySelector('meta[name="tt-elite-token"]');
+    const custEl = document.querySelector('meta[name="tt-elite-customer"]');
+    const token = tokEl && tokEl.getAttribute("content");
+    const customer = custEl && custEl.getAttribute("content");
+    if (token) headers["Authorization"] = `Bearer ${token}`;
+    if (customer) headers["X-TT-Elite-Customer"] = customer;
+    return headers;
+  }
+
   async function api(path, opts = {}) {
     const res = await fetch(path, {
-      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+      headers: { ...authHeaders(), ...(opts.headers || {}) },
       ...opts,
     });
     const text = await res.text();

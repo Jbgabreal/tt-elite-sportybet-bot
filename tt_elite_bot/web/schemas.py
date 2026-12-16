@@ -324,6 +324,23 @@ class SummaryPnlOut(BaseModel):
     paper: dict[str, Any] = Field(default_factory=dict)
 
 
+class ReconciliationPendingOut(BaseModel):
+    """Open-bets vs history mismatch; never silently resolved."""
+
+    id: int
+    customer_id: str = "owner"
+    match_tier: str = ""
+    sportybet_ticket_id: Optional[str] = None
+    booking_code: Optional[str] = None
+    composite_key: str = ""
+    local_ticket_id: Optional[str] = None
+    state: str = "reconciliation_pending"
+    open_bets_status: Optional[str] = None
+    history_status: Optional[str] = None
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
 class SummaryOut(BaseModel):
     """Atomic read-only snapshot for operators / external monitors."""
 
@@ -337,7 +354,7 @@ class SummaryOut(BaseModel):
     balance_age_seconds: Optional[float] = None
     # Never "current"/"verified" when aging/stale/unavailable.
     balance_data_label: str = "unavailable"
-    # Fail-closed placement gate (live NEW placement only).
+    # Fail-closed placement gate (live NEW placement only) — from #45.
     placement_blocked: bool = False
     balance_block_code: Optional[str] = None
     balance_block_customer_reason: str = ""
@@ -346,6 +363,11 @@ class SummaryOut(BaseModel):
     recent_settlements: list[SummaryTicketOut] = Field(default_factory=list)
     pnl: SummaryPnlOut = Field(default_factory=SummaryPnlOut)
     last_history_read_at: Optional[str] = None
+    reconciliation_pending: list[ReconciliationPendingOut] = Field(
+        default_factory=list
+    )
+    customer_id: str = "owner"
+    api_compatibility: str = "customer_v1"
     site_timezone: str = "America/Toronto"
     site_timezone_abbr: str = "EST"
 

@@ -4,12 +4,27 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
 
 from tt_elite_bot.config import Settings, load_settings
 from tt_elite_bot.ledger import Ledger
 from tt_elite_bot.strategy import MatchCandidate
+
+
+def authed_client(app: Any) -> TestClient:
+    """
+    TestClient with owner Bearer so write routes succeed.
+
+    Mirrors the localhost dashboard HTML injecting the owner token.
+    """
+    store = app.state.auth_store
+    token = store.ensure_owner_token()
+    return TestClient(
+        app, headers={"Authorization": f"Bearer {token}"}
+    )
 
 
 def _default_test_kickoff() -> str:

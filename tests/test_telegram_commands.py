@@ -284,9 +284,9 @@ def test_scan_calls_same_start_scan_as_api(
 
     # API path
     app = create_app(settings, service=service)
-    from fastapi.testclient import TestClient
+    from tests.conftest import authed_client
 
-    client = TestClient(app)
+    client = authed_client(app)
     res = client.post("/api/scan")
     assert res.status_code == 200
     assert calls == [{"background": True}]

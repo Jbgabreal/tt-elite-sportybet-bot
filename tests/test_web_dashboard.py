@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.conftest import authed_client
+
 from tt_elite_bot.config import load_settings
 from tt_elite_bot.ledger import Ledger
 from tt_elite_bot.strategy import AccaTicket, CleanLeg, MatchCandidate, evaluate_window
@@ -46,7 +48,7 @@ def web_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     )
     service = DashboardService(settings)
     app = create_app(settings, service=service)
-    client = TestClient(app)
+    client = authed_client(app)
     return client, service, settings
 
 

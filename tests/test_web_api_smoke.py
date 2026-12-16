@@ -9,6 +9,8 @@ from typing import Any, Optional
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.conftest import authed_client
+
 from tt_elite_bot.config import load_settings
 from tt_elite_bot.sportybet_driver import (
     BalanceSnapshot,
@@ -184,7 +186,7 @@ def api_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     service = DashboardService(settings, driver_factory=factory)
     app = create_app(settings, service=service)
-    client = TestClient(app)
+    client = authed_client(app)
     return client, service, settings, state
 
 
