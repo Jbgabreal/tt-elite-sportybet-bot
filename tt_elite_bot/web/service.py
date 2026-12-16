@@ -10,6 +10,15 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
+from tt_elite_bot.balance_guard import (
+    BALANCE_AGING_REFRESH_FAILED,
+    BALANCE_READ_FAILED,
+    CUSTOMER_BALANCE_BLOCK_REASON,
+    BalancePlacementDecision,
+    classify_snapshot_issue,
+    decision_after_failed_aging_refresh,
+    evaluate_balance_for_placement,
+)
 from tt_elite_bot.config import ExecutionMode, Settings, load_settings
 from tt_elite_bot.guardrails import Guardrails
 from tt_elite_bot.h2h import H2HClient
@@ -93,6 +102,9 @@ from tt_elite_bot.web.schemas import (
     SessionStatusOut,
     StatusOut,
     StrategySettingsOut,
+    SummaryOut,
+    SummaryPnlOut,
+    SummaryTicketOut,
     TelegramStatusOut,
     TestSingleRequest,
     TestSingleResponse,
@@ -151,7 +163,26 @@ class DashboardService:
         self._browser_lock = threading.Lock()
 
         self._session = SessionStatusOut(status="Unknown", detail="Not checked yet")
+        # Persisted in ledger meta so balance + observed_at survive restart.
+        # Updated only on a successful readable SportyBet balance read (not
+        # masked/hidden). observed_at is the time the engine observed the
+        # balance — not a guarantee or settlement time.
+        self._balance_observed_at: Optional[str] = self.ledger.get_meta(
+            "balance_observed_at"
+        )
         self._balance_ngn: Optional[float] = None
+        raw_bal = self.ledger.get_meta("balance_ngn_last")
+        if raw_bal is not None:
+            try:
+                self._balance_ngn = float(raw_bal)
+                self._session = self._session.model_copy(
+                    update={
+                        "balance_ngn": self._balance_ngn,
+                        "balance_observed_at": self._balance_observed_at,
+                    }
+                )
+            except (TypeError, ValueError):
+                pass
         self._scan = ScanStatusOut(running=False, phase="idle", message="Ready")
         self._last_result = ScanResultOut(status="IDLE", reason="No scan yet")
         # Raw legs from the latest scan — used by manual Test Single placement.
@@ -656,6 +687,292 @@ class DashboardService:
         plan = guards.size_stake(balance, share=1.0)
         return plan.stake_ngn
 
+    def _ledger_open_ticket_count(self) -> int:
+        return sum(
+            1
+            for t in self.ledger.list_tickets(limit=500)
+            if str(t.get("status") or "") == "open"
+        )
+
+    def _session_for_status(self) -> SessionStatusOut:
+        """Session payload with ledger open-ticket count + observed-at."""
+        return self._session.model_copy(
+            update={
+                "balance_ngn": self._balance_ngn,
+                "balance_observed_at": self._balance_observed_at,
+                "next_stake_ngn": self._next_stake(self._balance_ngn),
+                "open_bets": self._ledger_open_ticket_count(),
+            }
+        )
+
+    def _record_balance_observation(
+        self,
+        bal: Any,
+        *,
+        settings: Optional[Settings] = None,
+        detail: str = "",
+    ) -> bool:
+        """
+        Apply a BalanceSnapshot only when readable.
+
+        Masked / unparseable SportyBet balance text must not update
+        ``balance_observed_at``, ``_balance_ngn``, or start-of-day balance.
+        Returns True when the observation was accepted.
+        """
+        settings = settings or self.effective_settings()
+        readable = bool(getattr(bal, "readable", True))
+        raw = str(getattr(bal, "raw_text", "") or "")
+        if not readable:
+            self.ledger.log_activity(
+                "Balance read ignored (masked/unparseable"
+                f"{': ' + raw[:80] if raw else ''}) — "
+                "balance_observed_at not updated",
+                level="warning",
+                category="session",
+            )
+            return False
+        try:
+            value = float(bal.available_ngn)
+        except (TypeError, ValueError):
+            return False
+        observed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with self._lock:
+            self._balance_ngn = value
+            self._balance_observed_at = observed_at
+            self._session = self._session.model_copy(
+                update={
+                    "balance_ngn": value,
+                    "balance_observed_at": observed_at,
+                    "next_stake_ngn": self._next_stake(value),
+                    "open_bets": self._ledger_open_ticket_count(),
+                    "detail": detail or self._session.detail,
+                }
+            )
+        self.ledger.set_meta("balance_observed_at", observed_at)
+        self.ledger.set_meta("balance_ngn_last", f"{value:.4f}")
+        self._note_start_of_day_balance(value, settings=settings)
+        return True
+
+    def _mark_history_read(self) -> None:
+        """Record last successful SportyBet Bet History read (UTC Z)."""
+        when = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.ledger.set_meta("last_bet_history_read_at", when)
+
+    def _balance_freshness(
+        self, *, settings: Optional[Settings] = None
+    ) -> tuple[str, Optional[float]]:
+        """
+        Return (fresh|aging|stale|unavailable, age_seconds).
+
+        Defaults: fresh < 30m, aging 30–60m, stale > 60m.
+        """
+        settings = settings or self.effective_settings()
+        observed = self._balance_observed_at or self.ledger.get_meta(
+            "balance_observed_at"
+        )
+        if not observed:
+            return "unavailable", None
+        try:
+            raw = str(observed).replace("Z", "+00:00")
+            when = datetime.fromisoformat(raw)
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return "unavailable", None
+        age = (datetime.now(timezone.utc) - when.astimezone(timezone.utc)).total_seconds()
+        fresh_m = float(getattr(settings, "balance_fresh_minutes", 30.0) or 30.0)
+        stale_m = float(getattr(settings, "balance_stale_minutes", 60.0) or 60.0)
+        if age < fresh_m * 60.0:
+            return "fresh", age
+        if age < stale_m * 60.0:
+            return "aging", age
+        return "stale", age
+
+    @staticmethod
+    def _balance_data_label(freshness: str) -> str:
+        if freshness == "fresh":
+            return "observed"
+        if freshness in {"aging", "stale"}:
+            return f"observed_{freshness}"
+        return "unavailable"
+
+    def _placement_block_public(self) -> dict[str, Any]:
+        raw = self.ledger.get_meta("placement_balance_block_json") or ""
+        if not raw:
+            return {
+                "placement_blocked": False,
+                "balance_block_code": None,
+                "balance_block_customer_reason": "",
+                "balance_block_admin_reason": "",
+            }
+        try:
+            data = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            data = {}
+        blocked = bool(data.get("blocked"))
+        return {
+            "placement_blocked": blocked,
+            "balance_block_code": (str(data.get("code") or "").strip() or None),
+            "balance_block_customer_reason": (
+                str(data.get("customer_reason") or CUSTOMER_BALANCE_BLOCK_REASON)
+                if blocked
+                else ""
+            ),
+            "balance_block_admin_reason": (
+                str(data.get("admin_reason") or "") if blocked else ""
+            ),
+        }
+
+    def _persist_placement_block(
+        self, decision: BalancePlacementDecision
+    ) -> None:
+        payload = {
+            "blocked": not decision.allowed,
+            "code": decision.code or "",
+            "customer_reason": decision.customer_reason
+            if not decision.allowed
+            else "",
+            "admin_reason": decision.admin_reason if not decision.allowed else "",
+            "freshness": decision.freshness,
+            "updated_at": datetime.now(timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            ),
+        }
+        self.ledger.set_meta(
+            "placement_balance_block_json", json.dumps(payload)
+        )
+        if not decision.allowed:
+            self.ledger.log_activity(
+                (
+                    f"Placement blocked [{decision.code}]: "
+                    f"{decision.admin_reason}"
+                ),
+                level="warning",
+                category="place",
+            )
+
+    def _clear_placement_block(self) -> None:
+        self.ledger.set_meta(
+            "placement_balance_block_json",
+            json.dumps(
+                {
+                    "blocked": False,
+                    "code": "",
+                    "customer_reason": "",
+                    "admin_reason": "",
+                    "updated_at": datetime.now(timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"
+                    ),
+                }
+            ),
+        )
+
+    def _ensure_verified_balance_for_placement(
+        self,
+        *,
+        settings: Optional[Settings] = None,
+        driver: Any = None,
+        snapshot: Any = None,
+        allow_refresh: bool = True,
+    ) -> BalancePlacementDecision:
+        """
+        Strict fail-closed gate for NEW live placement.
+
+        Last-known balance is never used for stake sizing when the current
+        read is bad, stale, unavailable, or an aging refresh fails.
+        Scanning / alerts / settlement are unaffected by this gate.
+        """
+        settings = settings or self.effective_settings()
+        display = self._balance_ngn
+        freshness, _age = self._balance_freshness(settings=settings)
+
+        # Prefer classifying the latest snapshot when provided.
+        snap = snapshot
+        snap_issue = classify_snapshot_issue(snap) if snap is not None else None
+
+        if snap is not None and snap_issue is None:
+            # Successful readable snapshot — record so freshness becomes fresh.
+            self._record_balance_observation(snap, settings=settings)
+            freshness, _age = self._balance_freshness(settings=settings)
+            display = self._balance_ngn
+
+        decision = evaluate_balance_for_placement(
+            freshness=freshness,
+            display_balance_ngn=display,
+            snapshot=snap,
+            snapshot_issue=snap_issue,
+        )
+
+        if decision.allowed:
+            self._clear_placement_block()
+            return decision
+
+        if decision.needs_refresh and allow_refresh and driver is not None:
+            self.ledger.log_activity(
+                decision.warning
+                or "Aging balance — refreshing before placement",
+                level="warning",
+                category="place",
+            )
+            try:
+                refreshed = driver.read_balance_and_bets(navigate=False)
+            except Exception as exc:
+                logger.warning("Aging balance refresh failed: %s", exc)
+                blocked = decision_after_failed_aging_refresh(
+                    freshness=freshness,
+                    display_balance_ngn=display,
+                    refresh_issue=BALANCE_READ_FAILED,
+                )
+                self._persist_placement_block(blocked)
+                return blocked
+            refresh_issue = classify_snapshot_issue(refreshed)
+            if refresh_issue is not None:
+                blocked = decision_after_failed_aging_refresh(
+                    freshness=freshness,
+                    display_balance_ngn=display,
+                    refresh_issue=refresh_issue,
+                )
+                self._persist_placement_block(blocked)
+                return blocked
+            if not self._record_balance_observation(refreshed, settings=settings):
+                blocked = decision_after_failed_aging_refresh(
+                    freshness=freshness,
+                    display_balance_ngn=display,
+                    refresh_issue=BALANCE_AGING_REFRESH_FAILED,
+                )
+                self._persist_placement_block(blocked)
+                return blocked
+            freshness2, _ = self._balance_freshness(settings=settings)
+            decision2 = evaluate_balance_for_placement(
+                freshness=freshness2,
+                display_balance_ngn=self._balance_ngn,
+                snapshot=refreshed,
+                snapshot_issue=None,
+            )
+            if decision2.allowed:
+                self._clear_placement_block()
+                return decision2
+            blocked = decision_after_failed_aging_refresh(
+                freshness=freshness2,
+                display_balance_ngn=self._balance_ngn,
+                refresh_issue=decision2.code or BALANCE_AGING_REFRESH_FAILED,
+            )
+            self._persist_placement_block(blocked)
+            return blocked
+
+        if decision.needs_refresh and not allow_refresh:
+            # Caller must refresh; surface as block until refresh runs.
+            blocked = decision_after_failed_aging_refresh(
+                freshness=freshness,
+                display_balance_ngn=display,
+                refresh_issue=BALANCE_AGING_REFRESH_FAILED,
+            )
+            self._persist_placement_block(blocked)
+            return blocked
+
+        self._persist_placement_block(decision)
+        return decision
+
     def get_status(self) -> StatusOut:
         with self._lock:
             settings = self.get_settings()
@@ -708,8 +1025,11 @@ class DashboardService:
             progress = self.ledger.daily_progress(
                 balance_ngn=self._balance_ngn, settings=eff
             )
+            session = self._session_for_status()
+            freshness, _age = self._balance_freshness(settings=eff)
+            block = self._placement_block_public()
             return StatusOut(
-                session=self._session,
+                session=session,
                 kill_switch=KillSwitchOut(
                     active=ks_active,
                     streak=streak,
@@ -727,7 +1047,18 @@ class DashboardService:
                 auto_scan_next_at=_site_iso(self._auto_scan_next_at, settings=eff)
                 or _iso(self._auto_scan_next_at),
                 balance_ngn=self._balance_ngn,
+                balance_observed_at=self._balance_observed_at,
+                balance_freshness=freshness,
+                balance_data_label=self._balance_data_label(freshness),
                 next_stake_ngn=self._next_stake(self._balance_ngn),
+                placement_blocked=bool(block["placement_blocked"]),
+                balance_block_code=block["balance_block_code"],
+                balance_block_customer_reason=str(
+                    block["balance_block_customer_reason"] or ""
+                ),
+                balance_block_admin_reason=str(
+                    block["balance_block_admin_reason"] or ""
+                ),
                 leg_blocklist=blocks,
                 auto_place_paused=self.ledger.is_auto_place_paused(),
                 auto_place_pause_reason=self.ledger.get_auto_place_pause_reason(),
@@ -772,17 +1103,25 @@ class DashboardService:
                     try:
                         bal = driver.read_balance_and_bets(navigate=False)
                         with self._lock:
-                            self._balance_ngn = bal.available_ngn
                             self._session = SessionStatusOut(
                                 status="Signed In",
-                                balance_ngn=bal.available_ngn,
-                                next_stake_ngn=self._next_stake(bal.available_ngn),
-                                open_bets=bal.open_bets,
                                 detail="Session saved to persistent Chromium profile",
                             )
-                        self._note_start_of_day_balance(
-                            bal.available_ngn, settings=settings
-                        )
+                        if not self._record_balance_observation(
+                            bal,
+                            settings=settings,
+                            detail="Session saved to persistent Chromium profile",
+                        ):
+                            with self._lock:
+                                self._session = self._session.model_copy(
+                                    update={
+                                        "status": "Signed In",
+                                        "detail": (
+                                            "Session saved; balance masked/unreadable"
+                                        ),
+                                        "open_bets": self._ledger_open_ticket_count(),
+                                    }
+                                )
                     except SessionWallError as exc:
                         with self._lock:
                             self._session = SessionStatusOut(
@@ -833,6 +1172,7 @@ class DashboardService:
                 try:
                     streak = driver.sync_loss_streak_from_history(navigate=True)
                     self._apply_history_streak(streak, source="refresh")
+                    self._mark_history_read()
                     # Return to tournament page after history navigation
                     driver.goto_tournament()
                 except Exception as exc:
@@ -842,25 +1182,43 @@ class DashboardService:
                         level="warning",
                         category="risk",
                     )
-                sess = SessionStatusOut(
-                    status="Signed In",
-                    balance_ngn=bal.available_ngn,
-                    next_stake_ngn=self._next_stake(bal.available_ngn),
-                    open_bets=bal.open_bets,
-                    detail=(
-                        f"Balance refreshed; loss streak="
-                        f"{self.ledger.get_consecutive_losses()}"
-                    ),
+                detail = (
+                    f"Balance refreshed; loss streak="
+                    f"{self.ledger.get_consecutive_losses()}"
                 )
                 with self._lock:
-                    self._session = sess
-                    self._balance_ngn = bal.available_ngn
-                self._note_start_of_day_balance(bal.available_ngn, settings=settings)
-                self.ledger.log_activity(
-                    f"Balance refreshed: ₦{bal.available_ngn:,.2f}",
-                    category="session",
-                )
-                return sess
+                    self._session = SessionStatusOut(
+                        status="Signed In",
+                        detail=detail,
+                        open_bets=self._ledger_open_ticket_count(),
+                    )
+                if self._record_balance_observation(
+                    bal, settings=settings, detail=detail
+                ):
+                    self.ledger.log_activity(
+                        f"Balance refreshed: ₦{float(bal.available_ngn):,.2f}",
+                        category="session",
+                    )
+                else:
+                    with self._lock:
+                        self._session = self._session.model_copy(
+                            update={
+                                "status": "Signed In",
+                                "detail": (
+                                    "Balance masked/unreadable; "
+                                    "previous observation kept; "
+                                    f"loss streak="
+                                    f"{self.ledger.get_consecutive_losses()}"
+                                ),
+                            }
+                        )
+                    self.ledger.log_activity(
+                        "Balance refresh skipped — masked/unparseable balance text",
+                        level="warning",
+                        category="session",
+                    )
+                with self._lock:
+                    return self._session_for_status()
         except SessionWallError as exc:
             sess = SessionStatusOut(
                 status="Signed Out" if exc.kind == "signed_out" else "Unknown",
@@ -1704,16 +2062,38 @@ class DashboardService:
         status = "PASS"
         placed_any = False
 
-        def _refresh_balance() -> float:
+        def _refresh_balance_for_place() -> Optional[float]:
+            """
+            Re-read balance before each live bet (fail-closed).
+
+            Returns verified balance for sizing, or None to stop placement
+            (masked/stale/failed — never fall back to last-known for sizing).
+            Does not blind-retry; caller exits the place loop.
+            """
             nonlocal balance_ngn
+            from tt_elite_bot.sportybet_driver import BalanceSnapshot
+
             try:
                 bal = driver.read_balance_and_bets(navigate=False)
-                balance_ngn = float(bal.available_ngn or balance_ngn)
-                with self._lock:
-                    self._balance_ngn = balance_ngn
-                self._note_start_of_day_balance(balance_ngn, settings=settings)
             except Exception as exc:
                 logger.warning("Balance re-read before place failed: %s", exc)
+                bal = BalanceSnapshot(
+                    available_ngn=0.0,
+                    open_bets=0,
+                    raw_text="",
+                    readable=False,
+                    verified=False,
+                    read_error=BALANCE_READ_FAILED,
+                )
+            decision = self._ensure_verified_balance_for_placement(
+                settings=settings,
+                driver=driver,
+                snapshot=bal,
+                allow_refresh=True,
+            )
+            if not decision.allowed or decision.verified_balance_ngn is None:
+                return None
+            balance_ngn = float(decision.verified_balance_ngn)
             return balance_ngn
 
         def _handle_failure(
@@ -1888,7 +2268,15 @@ class DashboardService:
                         )
                     )
                     break
-                bal = _refresh_balance()
+                bal = _refresh_balance_for_place()
+                if bal is None:
+                    block = self._placement_block_public()
+                    last_reason = (
+                        str(block.get("balance_block_admin_reason") or "")
+                        or CUSTOMER_BALANCE_BLOCK_REASON
+                    )
+                    status = "PASS"
+                    break
                 self.ledger.log_activity(
                     (
                         f"Live single: {ticket.label} "
@@ -1956,7 +2344,15 @@ class DashboardService:
                     )
                 break
             ticket = tickets[0]
-            bal = _refresh_balance()
+            bal = _refresh_balance_for_place()
+            if bal is None:
+                block = self._placement_block_public()
+                last_reason = (
+                    str(block.get("balance_block_admin_reason") or "")
+                    or CUSTOMER_BALANCE_BLOCK_REASON
+                )
+                status = "PASS"
+                break
             self.ledger.log_activity(
                 (
                     f"Live acca: {ticket.label} "
@@ -2067,6 +2463,7 @@ class DashboardService:
                 try:
                     streak = driver.sync_loss_streak_from_history(navigate=True)
                     self._apply_history_streak(streak, source="scan")
+                    self._mark_history_read()
                     driver.goto_tournament()
                 except Exception as exc:
                     logger.warning("Bet history streak sync on scan failed: %s", exc)
@@ -2076,20 +2473,31 @@ class DashboardService:
                         category="risk",
                     )
 
+                detail = (
+                    f"OK; loss streak={self.ledger.get_consecutive_losses()}"
+                )
                 with self._lock:
-                    self._balance_ngn = bal.available_ngn
                     self._session = SessionStatusOut(
                         status="Signed In",
-                        balance_ngn=bal.available_ngn,
-                        next_stake_ngn=self._next_stake(bal.available_ngn),
-                        open_bets=bal.open_bets,
-                        detail=(
-                            f"OK; loss streak={self.ledger.get_consecutive_losses()}"
-                        ),
+                        detail=detail,
+                        open_bets=self._ledger_open_ticket_count(),
                     )
-                self._note_start_of_day_balance(
-                    bal.available_ngn, settings=settings
-                )
+                if not self._record_balance_observation(
+                    bal, settings=settings, detail=detail
+                ):
+                    with self._lock:
+                        self._session = self._session.model_copy(
+                            update={
+                                "status": "Signed In",
+                                "detail": (
+                                    "Balance masked/unreadable; "
+                                    "previous observation kept; "
+                                    f"loss streak="
+                                    f"{self.ledger.get_consecutive_losses()}"
+                                ),
+                                "open_bets": self._ledger_open_ticket_count(),
+                            }
+                        )
 
                 # Re-check kill switch after history sync (may have tripped).
                 # Still only enforced when execution_mode is live.
@@ -2260,18 +2668,38 @@ class DashboardService:
                 elif live_auto and result.clean_legs:
                     phase_msg = "Live Auto-Place: rebuild & place (up to 3 attempts)…"
                     self._set_scan(phase="book", message=phase_msg)
-                    accas, pending, stakes, booking_codes, status, reason = (
-                        self._live_rebuild_place_loop(
-                            driver=driver,
-                            guards=guards,
-                            settings=settings,
-                            clean_legs=result.clean_legs,
-                            balance_ngn=bal.available_ngn,
-                            open_bet_keys=open_bet_keys,
-                            booking_codes=booking_codes,
-                            open_single_keys=open_single_keys,
-                        )
+                    # Fail-closed: never size/place from last-known when the
+                    # current read is masked/stale/unavailable. Scan/alerts continue.
+                    gate = self._ensure_verified_balance_for_placement(
+                        settings=settings,
+                        driver=driver,
+                        snapshot=bal,
+                        allow_refresh=True,
                     )
+                    if not gate.allowed or gate.verified_balance_ngn is None:
+                        status = "PASS"
+                        reason = (
+                            gate.admin_reason
+                            or CUSTOMER_BALANCE_BLOCK_REASON
+                        )
+                        self.ledger.log_activity(
+                            reason, level="warning", category="place"
+                        )
+                        accas, pending, stakes = [], {}, {}
+                    else:
+                        place_balance = float(gate.verified_balance_ngn)
+                        accas, pending, stakes, booking_codes, status, reason = (
+                            self._live_rebuild_place_loop(
+                                driver=driver,
+                                guards=guards,
+                                settings=settings,
+                                clean_legs=result.clean_legs,
+                                balance_ngn=place_balance,
+                                open_bet_keys=open_bet_keys,
+                                booking_codes=booking_codes,
+                                open_single_keys=open_single_keys,
+                            )
+                        )
                     with self._lock:
                         self._pending_accas = pending
                         self._pending_stakes = stakes
@@ -2316,7 +2744,11 @@ class DashboardService:
                         bet_type=BET_TYPE_ACCA,
                     )
                     dry_tickets.extend(acca_tickets)
-                    balance_now = float(bal.available_ngn)
+                    balance_now = (
+                        float(bal.available_ngn)
+                        if getattr(bal, "readable", True)
+                        else float(self._balance_ngn or 0.0)
+                    )
                     for ticket in dry_tickets:
                         bet_type_peek = getattr(ticket, "bet_type", None) or (
                             "single" if len(ticket.legs) == 1 else "acca"
@@ -2331,9 +2763,10 @@ class DashboardService:
                             continue
                         try:
                             snap = driver.read_balance_and_bets(navigate=False)
-                            balance_now = float(
-                                snap.available_ngn or balance_now
-                            )
+                            if self._record_balance_observation(
+                                snap, settings=settings
+                            ):
+                                balance_now = float(snap.available_ngn)
                         except Exception:
                             pass
                         acca_out, _meta = self._process_qualify_ticket(
@@ -3020,8 +3453,32 @@ class DashboardService:
                 )
 
         ticket_id = str(uuid.uuid4())
+        # Live placement: fail-closed balance gate before sizing/preflight.
+        # Dry-run booking codes still use last-known for paper stake display.
+        verified_balance = self._balance_ngn or 0.0
+        if live_mode:
+            # Defer the verified read to the browser section below so we can
+            # refresh under the browser lock; pre-check aging/stale/missing now.
+            prelim = self._ensure_verified_balance_for_placement(
+                settings=settings,
+                snapshot=None,
+                allow_refresh=False,
+            )
+            if (
+                not prelim.allowed
+                and not prelim.needs_refresh
+            ):
+                return PlaceBetResponse(
+                    ok=False,
+                    dry_run=True,
+                    message=(
+                        f"{CUSTOMER_BALANCE_BLOCK_REASON} "
+                        f"[{prelim.code}] {prelim.admin_reason}"
+                    ),
+                )
+
         pre = guards.preflight(
-            balance_ngn=self._balance_ngn or 0.0,
+            balance_ngn=verified_balance,
             ticket=ticket,
             confirm_live=confirm_live,
             ticket_id=ticket_id,
@@ -3042,6 +3499,54 @@ class DashboardService:
             )
         try:
             with self._driver_factory(settings, headed=True) as driver:
+                if live_mode:
+                    try:
+                        snap = driver.read_balance_and_bets(navigate=True)
+                    except Exception as exc:
+                        from tt_elite_bot.sportybet_driver import BalanceSnapshot
+
+                        logger.warning(
+                            "Balance read before manual place failed: %s", exc
+                        )
+                        snap = BalanceSnapshot(
+                            available_ngn=0.0,
+                            open_bets=0,
+                            raw_text="",
+                            readable=False,
+                            verified=False,
+                            read_error=BALANCE_READ_FAILED,
+                        )
+                    gate = self._ensure_verified_balance_for_placement(
+                        settings=settings,
+                        driver=driver,
+                        snapshot=snap,
+                        allow_refresh=True,
+                    )
+                    if not gate.allowed or gate.verified_balance_ngn is None:
+                        return PlaceBetResponse(
+                            ok=False,
+                            dry_run=True,
+                            message=(
+                                f"{CUSTOMER_BALANCE_BLOCK_REASON} "
+                                f"[{gate.code}] {gate.admin_reason}"
+                            ),
+                        )
+                    verified_balance = float(gate.verified_balance_ngn)
+                    # Re-size stake from the verified balance (never last-known).
+                    re_pre = guards.preflight(
+                        balance_ngn=verified_balance,
+                        ticket=ticket,
+                        confirm_live=True,
+                        ticket_id=ticket_id,
+                        require_live=True,
+                        acquire_lock=False,
+                    )
+                    if not re_pre.allowed or re_pre.stake is None:
+                        msg = "; ".join(re_pre.reasons) or "preflight denied"
+                        return PlaceBetResponse(
+                            ok=False, dry_run=True, message=msg
+                        )
+                    stake = re_pre.stake.stake_ngn
                 if dry_run:
                     # Dry-Run only: Book Bet → capture code — never Place Bet.
                     book = driver.generate_booking_code(
@@ -3291,6 +3796,83 @@ class DashboardService:
             leg_stats=self.ledger.logged_leg_stats(),
         )
 
+    @staticmethod
+    def _summary_ticket(row: dict[str, Any]) -> SummaryTicketOut:
+        return SummaryTicketOut(
+            ticket_id=str(row.get("ticket_id") or ""),
+            booking_code=row.get("booking_code"),
+            sportybet_ticket_id=row.get("sportybet_ticket_id"),
+            status=str(row.get("status") or ""),
+            result=row.get("result"),
+            stake_ngn=float(row.get("stake_ngn") or 0),
+            total_odds=float(row.get("total_odds") or 0),
+            mode=str(row.get("mode") or ""),
+            bet_type=str(row.get("bet_type") or ""),
+            placed_at=row.get("placed_at"),
+            settled_at=row.get("settled_at"),
+        )
+
+    def get_summary(self) -> SummaryOut:
+        """
+        One atomic, read-only operator snapshot under the service lock.
+
+        Built from a single consistent read — not several API calls stitched
+        at different moments. Never includes credentials, cookies, tokens,
+        session files, or Telegram secrets.
+        """
+        with self._lock:
+            eff = self.effective_settings()
+            data_source_at = datetime.now(timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
+            freshness, age = self._balance_freshness(settings=eff)
+            block = self._placement_block_public()
+            tickets = list(self.ledger.list_tickets(limit=200))
+            open_tickets = [
+                self._summary_ticket(t)
+                for t in tickets
+                if str(t.get("status") or "") == "open"
+            ]
+            recent_settlements = [
+                self._summary_ticket(t)
+                for t in tickets
+                if str(t.get("status") or "") == "settled"
+            ][:20]
+            split = self.ledger.pnl_summary_split()
+            session = self._session_for_status()
+            return SummaryOut(
+                data_source_at=data_source_at,
+                session=session,
+                balance_ngn=self._balance_ngn,
+                balance_observed_at=self._balance_observed_at,
+                balance_freshness=freshness,
+                balance_age_seconds=age,
+                balance_data_label=self._balance_data_label(freshness),
+                placement_blocked=bool(block["placement_blocked"]),
+                balance_block_code=block["balance_block_code"],
+                balance_block_customer_reason=str(
+                    block["balance_block_customer_reason"] or ""
+                ),
+                balance_block_admin_reason=str(
+                    block["balance_block_admin_reason"] or ""
+                ),
+                open_tickets=open_tickets,
+                recent_settlements=recent_settlements,
+                pnl=SummaryPnlOut(
+                    actual=dict(split.get("actual") or {}),
+                    paper=dict(split.get("paper") or {}),
+                ),
+                last_history_read_at=self.ledger.get_meta(
+                    "last_bet_history_read_at"
+                ),
+                site_timezone=(
+                    str(getattr(eff, "site_timezone", "") or "").strip()
+                    or getattr(site_tz_from_settings(eff), "key", "")
+                    or "America/Toronto"
+                ),
+                site_timezone_abbr=site_timezone_abbr(settings=eff),
+            )
+
     def get_leg_stats(self) -> dict[str, Any]:
         return self.ledger.logged_leg_stats()
 
@@ -3419,6 +4001,9 @@ class DashboardService:
                         category="settle",
                     )
                 hist_n = len(hist) if hist else 0
+                if hist is not None and callable(reader):
+                    # Successful history scrape (even empty) counts as a read.
+                    self._mark_history_read()
                 if hist:
                     sporty = self.ledger.settle_tickets_from_sportybet(
                         hist, settings=settings
