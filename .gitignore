@@ -33,6 +33,10 @@ ms-playwright/
 data/*.db
 data/*.sqlite
 data/*.sqlite3
+data/*.backup-*.db
+data/.tt_elite_auth.json
+data/.tt_elite_auth.json.tmp
+.tt_elite_auth.json
 artifacts/
 *.png
 *.jpg
