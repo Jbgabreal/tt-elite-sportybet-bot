@@ -377,6 +377,7 @@ def register_connection_routes(app: FastAPI, svc: Any) -> ConnectionService:
         if body.live and (body.live_confirm_phrase or "").strip() != LIVE_CONFIRM_PHRASE:
             raise HTTPException(status_code=400, detail="live requires the confirmation phrase")
         with customer_scope(cid):
+            prev_stake = float(svc.get_settings().strategy.stake_pct)
             strat = svc.get_settings().strategy.model_copy(
                 update={"stake_pct": float(body.stake_pct)}
             )
@@ -390,7 +391,8 @@ def register_connection_routes(app: FastAPI, svc: Any) -> ConnectionService:
                 telegram_clean_leg_alerts=False,
             )
             svc.update_settings(patch)
-            svc._lifecycle.set_flags(cid, stake_reviewed=False)
+            if abs(float(body.stake_pct) - prev_stake) > 1e-9:
+                svc._lifecycle.set_flags(cid, stake_reviewed=False)
             conn._audit(
                 cid,
                 "connection.automation_updated",

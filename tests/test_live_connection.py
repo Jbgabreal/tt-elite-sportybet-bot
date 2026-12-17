@@ -315,3 +315,30 @@ def test_remote_allowlist_has_connection_routes_and_tunnel_works(bundle) -> None
     # Owner bearer through the tunnel stays forbidden.
     r2 = client.get("/api/connection", headers={**_h(secret, OWNER_CUSTOMER_ID), "X-Forwarded-For": "203.0.113.9"})
     assert r2.status_code == 403
+
+
+def test_automation_preserves_stake_reviewed_when_stake_pct_unchanged(bundle) -> None:
+    client, svc, secret, _s = bundle
+    client.post("/api/connection/login", json={"phone": PHONE, "password": PASSWORD}, headers=_h(secret, "cust_f"))
+    # Set stake_pct=0.05 first, then mark stake_reviewed=True (as after review/activation).
+    body = {
+        "auto_scan_enabled": True,
+        "stake_pct": 0.05,
+        "interval_minutes": 20,
+        "live": True,
+        "live_confirm_phrase": LIVE_CONFIRM_PHRASE,
+    }
+    r1 = client.post("/api/connection/automation", json=body, headers=_h(secret, "cust_f"))
+    assert r1.status_code == 200
+    svc._lifecycle.set_flags("cust_f", stake_reviewed=True, guard_reviewed=True, admin_activated=True)
+
+    # Re-saving automation with the SAME stake_pct keeps stake_reviewed=True.
+    r2 = client.post("/api/connection/automation", json=body, headers=_h(secret, "cust_f"))
+    assert r2.status_code == 200
+    assert r2.json()["lifecycle"]["stake_reviewed"] is True
+
+    # Changing stake_pct clears stake_reviewed=False so the new stake must be reviewed.
+    body_changed = {**body, "stake_pct": 0.03}
+    r3 = client.post("/api/connection/automation", json=body_changed, headers=_h(secret, "cust_f"))
+    assert r3.status_code == 200
+    assert r3.json()["lifecycle"]["stake_reviewed"] is False
