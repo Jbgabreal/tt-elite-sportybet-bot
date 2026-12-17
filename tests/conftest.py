@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
+from tt_elite_bot.clock import hhmm_after, now as clock_now
 from tt_elite_bot.config import Settings, load_settings
 from tt_elite_bot.ledger import Ledger
 from tt_elite_bot.strategy import MatchCandidate
@@ -27,22 +27,18 @@ def authed_client(app: Any) -> TestClient:
     )
 
 
-def _default_test_kickoff() -> str:
+def _default_test_kickoff(*, minutes_ahead: float = 30.0) -> str:
     """
-    Kickoff ~3h ahead of local wall clock, staying on today's calendar day.
+    Kickoff HH:MM relative to the injectable clock (default: now + 30 min).
 
-    Site-tz midnight rollover treats clocks >12h ahead as "yesterday", and
-    ``session_date`` pinning treats a post-midnight HH:MM as already past.
-    Prefer same-day 23:50 when ``now + 3h`` would cross midnight.
+    Always clears the production 2-minute placement buffer. Near midnight
+    prefers a safe same-day clock when possible; otherwise uses next-day
+    HH:MM and relies on the ±12h kickoff rollover (see ``hhmm_after``).
+
+    Optional suite freeze: set ``TT_ELITE_FAKE_NOW`` (ISO-8601) — read by
+    ``clock.now()`` without changing the OS clock.
     """
-    now = datetime.now().astimezone()
-    target = now + timedelta(hours=3)
-    if target.date() != now.date():
-        end = now.replace(hour=23, minute=50, second=0, microsecond=0)
-        target = end if end > now + timedelta(minutes=20) else now + timedelta(minutes=20)
-        if target.date() != now.date():
-            target = end
-    return target.strftime("%H:%M")
+    return hhmm_after(minutes_ahead, when=clock_now(), prefer_same_day=True)
 
 
 @pytest.fixture
@@ -87,7 +83,7 @@ def make_match(
     selection: str,
     odds: float,
     *,
-    # Default stays inside the site-tz ±12h rollover window (see _default_test_kickoff).
+    # Default stays clear of the 2-minute placement buffer (see _default_test_kickoff).
     start: str | None = None,
     mid: str | None = None,
     game_id: str | None = None,

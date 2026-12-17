@@ -178,11 +178,11 @@ class TestH2HSeparationWeighting:
     def test_lopsided_h2h_vs_cold_form_stays_clean_not_watchlist(
         self, tmp_settings: Settings, ledger: Ledger
     ) -> None:
-        from datetime import date
+        from tt_elite_bot.clock import now as clock_now
 
         ledger.upsert_player_flag(
             player="A1",
-            session_date=date.today().isoformat(),
+            session_date=clock_now().date().isoformat(),
             flag="cold",
             reason="looked shaky",
             weight=1.5,
@@ -217,9 +217,9 @@ class TestNoSameDayStreakChase:
         self, tmp_settings: Settings, ledger: Ledger
     ) -> None:
         """Without chasing, plain sweet-spot legs still qualify (hot not needed)."""
-        from datetime import date
+        from tt_elite_bot.clock import now as clock_now
 
-        today = date.today().isoformat()
+        today = clock_now().date().isoformat()
         ledger.upsert_player_flag(
             player="A1",
             session_date=today,

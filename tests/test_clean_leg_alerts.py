@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
+from tt_elite_bot.clock import hhmm_after, now as clock_now
 from tt_elite_bot.config import Settings
 from tt_elite_bot.ledger import Ledger
 from tt_elite_bot.notifier import (
@@ -117,7 +118,7 @@ def test_no_send_when_only_started_matches(
 ) -> None:
     captured: list[dict] = []
     notifier = _notifier(tmp_settings, captured)
-    now = datetime.now(LAGOS_TZ)
+    now = clock_now().astimezone(LAGOS_TZ)
     started = (now - timedelta(minutes=5)).strftime("%H:%M")
     result = StrategyResult(
         status="PASS",
@@ -136,7 +137,7 @@ def test_pass_still_sends_clean_legs(
     notifier = _notifier(tmp_settings, captured)
     # Keep silent_on_pass True — clean-leg alerts are independent.
     tmp_settings.silent_on_pass = True
-    future = (datetime.now(LAGOS_TZ) + timedelta(hours=2)).strftime("%H:%M")
+    future = hhmm_after(120, when=clock_now().astimezone(LAGOS_TZ))
     leg = _leg(start=future)
     result = StrategyResult(
         status="PASS",
@@ -157,7 +158,7 @@ def test_dedupe_across_scans(
 ) -> None:
     captured: list[dict] = []
     notifier = _notifier(tmp_settings, captured)
-    future = (datetime.now(LAGOS_TZ) + timedelta(hours=3)).strftime("%H:%M")
+    future = hhmm_after(180, when=clock_now().astimezone(LAGOS_TZ))
     leg = _leg(odds=1.70, start=future)
     result = StrategyResult(
         status="PASS",
@@ -184,7 +185,7 @@ def test_resend_on_odds_move(
 ) -> None:
     captured: list[dict] = []
     notifier = _notifier(tmp_settings, captured)
-    future = (datetime.now(LAGOS_TZ) + timedelta(hours=3)).strftime("%H:%M")
+    future = hhmm_after(180, when=clock_now().astimezone(LAGOS_TZ))
     first = _leg(odds=1.70, start=future)
     result = StrategyResult(
         status="PASS",
@@ -221,7 +222,7 @@ def test_resend_after_drop_out_of_clean(
 ) -> None:
     captured: list[dict] = []
     notifier = _notifier(tmp_settings, captured)
-    future = (datetime.now(LAGOS_TZ) + timedelta(hours=3)).strftime("%H:%M")
+    future = hhmm_after(180, when=clock_now().astimezone(LAGOS_TZ))
     leg = _leg(start=future)
     result = StrategyResult(
         status="PASS",
@@ -254,7 +255,7 @@ def test_failed_send_does_not_break_or_mark_sent(
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
     notifier = TelegramNotifier(tmp_settings, client=client)
-    future = (datetime.now(LAGOS_TZ) + timedelta(hours=3)).strftime("%H:%M")
+    future = hhmm_after(180, when=clock_now().astimezone(LAGOS_TZ))
     leg = _leg(start=future)
     result = StrategyResult(
         status="PASS",
@@ -272,7 +273,7 @@ def test_setting_off_skips_send(
     captured: list[dict] = []
     notifier = _notifier(tmp_settings, captured)
     tmp_settings.telegram_clean_leg_alerts = False
-    future = (datetime.now(LAGOS_TZ) + timedelta(hours=3)).strftime("%H:%M")
+    future = hhmm_after(180, when=clock_now().astimezone(LAGOS_TZ))
     result = StrategyResult(
         status="PASS",
         reason="Fewer than 2 clean legs qualify",
@@ -288,7 +289,7 @@ def test_qualify_note_mentions_booking_codes(
 ) -> None:
     captured: list[dict] = []
     notifier = _notifier(tmp_settings, captured)
-    future = (datetime.now(LAGOS_TZ) + timedelta(hours=3)).strftime("%H:%M")
+    future = hhmm_after(180, when=clock_now().astimezone(LAGOS_TZ))
     legs = [
         _leg(a="A1", b="B1", mid="m1", game_id="1", start=future, odds=1.70),
         _leg(a="A2", b="B2", mid="m2", game_id="2", start=future, odds=1.80),
@@ -309,7 +310,7 @@ def test_qualify_note_mentions_booking_codes(
 
 
 def test_select_uses_game_id_key(ledger: Ledger) -> None:
-    future = (datetime.now(LAGOS_TZ) + timedelta(hours=2)).strftime("%H:%M")
+    future = hhmm_after(120, when=clock_now().astimezone(LAGOS_TZ))
     leg = _leg(mid="different-match-id", game_id="555", start=future)
     assert clean_leg_alert_key(leg).startswith("id:555|")
     chosen = select_clean_legs_to_alert([leg], ledger)

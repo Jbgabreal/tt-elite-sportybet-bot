@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 
+from tt_elite_bot.clock import now as clock_now, now_utc
 from tt_elite_bot.config import Settings
 from tt_elite_bot.ledger import Ledger, acca_block_expires_at
 from tt_elite_bot.sportybet_driver import OpenBetLeg, SportyBetDriver
@@ -20,25 +21,16 @@ from tests.conftest import make_match
 
 def _future_hhmm(hours: float = 3.0) -> str:
     """
-    HH:MM kickoff safely ahead of now without midnight-wrap ambiguity.
+    Kickoff relative to the injectable clock (clears the 2-min buffer).
 
-    SportyBet start times are date-less HH:MM. When ``session_date`` pins the
-    calendar day, a clock that crossed local midnight (e.g. 01:25 after 22:00)
-    is treated as *past* and falsely settles. Stay on today's local calendar
-    day whenever possible; near midnight, clamp to 23:50 the same day.
+    Same calendar day → ``HH:MM``. Across midnight → absolute ISO so
+    ``session_date`` pinning cannot treat a next-day clock as earlier today.
     """
-    now = datetime.now().astimezone()
-    target = now + timedelta(hours=float(hours))
-    if target.date() != now.date():
-        end = now.replace(hour=23, minute=50, second=0, microsecond=0)
-        if end <= now + timedelta(minutes=20):
-            # Extremely late local evening: keep a small same-day lead.
-            target = now + timedelta(minutes=20)
-            if target.date() != now.date():
-                target = end
-        else:
-            target = end
-    return target.strftime("%H:%M")
+    current = clock_now()
+    target = current + timedelta(hours=float(hours))
+    if target.date() == current.date():
+        return target.strftime("%H:%M")
+    return target.isoformat()
 
 
 def _leg(
@@ -161,14 +153,12 @@ def test_open_bet_sync_acca_blocks_reject_later_different_acca(
 def test_acca_block_expires_after_kickoff_buffer(
     tmp_settings: Settings, ledger: Ledger
 ) -> None:
-    past = (datetime.now().astimezone() - timedelta(hours=1)).strftime("%H:%M")
+    past = (clock_now() - timedelta(hours=1)).strftime("%H:%M")
     key = "id:99901"
     expires = acca_block_expires_at(past, buffer_minutes=20, settings=tmp_settings)
     assert expires is not None
     # Force an already-expired timestamp.
-    expired_iso = (
-        datetime.now(timezone.utc) - timedelta(minutes=1)
-    ).isoformat()
+    expired_iso = (now_utc() - timedelta(minutes=1)).isoformat()
     ledger.add_leg_block(
         key,
         reason="Open acca OLD: X",
@@ -349,7 +339,7 @@ def test_earlier_same_pair_scorelines_ignored_and_premature_reopened(
                 settled_at=?
             WHERE ticket_id='t-premature'
             """,
-            ((datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(),),
+            ((now_utc() - timedelta(minutes=5)).isoformat(),),
         )
     ledger.record_leg_scoreline(
         match_id="pongdata:eve-frank-early",

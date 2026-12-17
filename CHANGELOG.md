@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Fixed — kickoff fixture clock near midnight
+
+- Tests no longer clamp sample kickoffs to a fixed `23:50` wall string (that
+  tripped the live 2-minute placement buffer around 23:49 local).
+- Injectable `tt_elite_bot.clock` seam (`now` / `freeze_time` /
+  `TT_ELITE_FAKE_NOW`); kickoff guards and ledger/session “now” helpers use it
+  when a clock is not passed explicitly. Default remains the real wall clock.
+  Placement buffer threshold unchanged.
+- Sample kickoffs are relative to the injected clock (`hhmm_after`, typically
+  +30 min). Suite is stable under faked 23:49 / 23:59 / 00:01 without changing
+  the OS clock.
+
 ### Added — customer self-pause (`POST /api/lifecycle/pause`)
 
 - Authenticated customer (Wagerly JWT `role=customer`, owner bearer, or admin

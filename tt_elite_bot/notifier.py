@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
+from tt_elite_bot.clock import now as clock_now
 from tt_elite_bot.config import Settings
 from tt_elite_bot.ledger import Ledger
 from tt_elite_bot.strategy import AccaTicket, CleanLeg, StrategyResult
@@ -164,7 +165,7 @@ def site_session_date(
     bot day resets at local midnight on Bukola's machine, not UTC.
     """
     tz = site_tz_from_settings(settings)
-    now = when or datetime.now(timezone.utc)
+    now = when or clock_now().astimezone(timezone.utc)
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
     return now.astimezone(tz).date().isoformat()
@@ -219,7 +220,7 @@ def site_timezone_abbr(
     site = tz or site_tz_from_settings(settings)
     moment = at
     if moment is None:
-        moment = datetime.now(timezone.utc)
+        moment = clock_now().astimezone(timezone.utc)
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
     local = moment.astimezone(site)
@@ -357,7 +358,7 @@ def kickoff_in_site_tz(
         return None
     hour, minute = parsed
     site = _resolve_kickoff_tz(tz, now, settings)
-    current = now.astimezone(site) if now is not None else datetime.now(site)
+    current = now.astimezone(site) if now is not None else clock_now().astimezone(site)
     day = on_date or current.date()
     kickoff = datetime(day.year, day.month, day.day, hour, minute, tzinfo=site)
     if on_date is not None:
@@ -398,7 +399,7 @@ def match_has_started(
     )
     if kickoff is None:
         return False
-    current = now.astimezone(site) if now is not None else datetime.now(site)
+    current = now.astimezone(site) if now is not None else clock_now().astimezone(site)
     return current >= kickoff
 
 
@@ -416,7 +417,7 @@ def minutes_until_kickoff(
     )
     if kickoff is None:
         return None
-    current = now.astimezone(site) if now is not None else datetime.now(site)
+    current = now.astimezone(site) if now is not None else clock_now().astimezone(site)
     return (kickoff - current).total_seconds() / 60.0
 
 
@@ -656,7 +657,7 @@ def format_booking_alert_message(
         lines.append("Tournament: <b>Mixed</b>")
 
     time_line = format_site_timestamp(
-        now or datetime.now(timezone.utc),
+        now or clock_now().astimezone(timezone.utc),
         settings=settings,
         tz=tz,
         with_date=True,

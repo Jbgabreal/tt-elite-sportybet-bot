@@ -278,12 +278,12 @@ class TestSettleOutcomesNameFormats:
     def test_distinct_rematches_prefer_scoreline_after_scan(
         self, ledger: Ledger
     ) -> None:
-        from datetime import date as date_cls
+        from tt_elite_bot.clock import now as clock_now, now_utc
 
-        session_date = date_cls.today().isoformat()
-        early = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
-        mid = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
-        late = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        session_date = clock_now().date().isoformat()
+        early = (now_utc() - timedelta(hours=3)).isoformat()
+        mid = (now_utc() - timedelta(hours=2)).isoformat()
+        late = (now_utc() - timedelta(hours=1)).isoformat()
 
         with ledger._conn() as conn:
             conn.execute(
