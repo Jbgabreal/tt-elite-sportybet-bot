@@ -292,7 +292,7 @@ def test_remote_customer_jwt_non_allowlisted_404(app_bundle):
 
 
 def test_remote_pause_path_allowlisted_even_if_unimplemented(app_bundle):
-    """POST /api/lifecycle/pause is on the default allowlist; missing route → 404/405 after gate."""
+    """POST /api/lifecycle/pause is on the default allowlist (gate before auth)."""
     app, _, _, secret, _ = app_bundle
     client = TestClient(app)
     tok = _jwt(secret, role=ROLE_CUSTOMER, customer_id="cust_a")
@@ -301,10 +301,11 @@ def test_remote_pause_path_allowlisted_even_if_unimplemented(app_bundle):
         headers={**_remote_headers(), "Authorization": f"Bearer {tok}"},
         json={},
     )
-    # Allowlist lets the request through; FastAPI returns 404/405 until the
-    # customer-pause endpoint PR lands. Must NOT be 429/403 from our gates
-    # before routing (401 would mean auth ran — also fine if route exists).
-    assert r.status_code in {404, 405, 401}
+    # Allowlist lets the request through. Endpoint may return 400 (confirm
+    # required), 401/404/405 depending on auth/route presence — but never a
+    # remote-gate block (403 local-bearer / 429) before routing.
+    assert r.status_code in {200, 400, 401, 404, 405}
+    assert r.status_code not in {403, 429}
     # Crucially: not blocked as non-allowlisted before auth with a generic 404
     # that we can't distinguish — so check a path that IS blocked:
     blocked = client.post(

@@ -72,6 +72,30 @@ class TestKickoffPlacementBuffer:
         assert match_has_started("16:00", now=now) is True
         assert match_too_close_to_start("16:00", min_minutes=2, now=now) is True
 
+    def test_injected_clock_keeps_two_minute_guard(self) -> None:
+        """Production 2-min rule still rejects inside / accepts outside via clock seam."""
+        from zoneinfo import ZoneInfo
+
+        from tt_elite_bot.clock import freeze_time, hhmm_after
+
+        toronto = ZoneInfo("America/Toronto")
+        frozen = datetime(2026, 12, 17, 23, 49, tzinfo=toronto)
+        with freeze_time(frozen):
+            # Inside the buffer relative to the frozen clock.
+            assert match_too_close_to_start(
+                "23:50", min_minutes=2
+            ) is True
+            # Outside the buffer (relative helper, not a fixed wall string).
+            safe = hhmm_after(30)
+            assert match_too_close_to_start(safe, min_minutes=2) is False
+            # Exactly at the boundary: remaining == 2 → blocked.
+            assert match_too_close_to_start(
+                "23:51", min_minutes=2
+            ) is True
+            assert match_too_close_to_start(
+                "23:52", min_minutes=2
+            ) is False
+
     def test_unknown_kickoff_not_blocked(self) -> None:
         now = datetime(2026, 12, 14, 16, 0, tzinfo=LAGOS_TZ)
         assert match_too_close_to_start(None, min_minutes=2, now=now) is False

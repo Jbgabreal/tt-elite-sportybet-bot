@@ -27,11 +27,15 @@ _PREKICKOFF_SCAN_LEG_RESET_META = "scan_legs_prekickoff_reset_2026_12_15"
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    from tt_elite_bot.clock import now_utc
+
+    return now_utc().isoformat()
 
 
 def _today() -> str:
-    return date.today().isoformat()
+    from tt_elite_bot.clock import now as clock_now
+
+    return clock_now().date().isoformat()
 
 
 def _site_day(settings: Any = None) -> str:

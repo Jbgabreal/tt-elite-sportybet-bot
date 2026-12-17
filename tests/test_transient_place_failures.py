@@ -27,7 +27,9 @@ from tests.conftest import make_match
 
 
 def _future(hours: float = 3.0) -> str:
-    return (datetime.now().astimezone() + timedelta(hours=hours)).strftime("%H:%M")
+    from tt_elite_bot.clock import hhmm_after, now as clock_now
+
+    return hhmm_after(float(hours) * 60.0, when=clock_now(), prefer_same_day=True)
 
 
 def _ticket(*sels: tuple[str, str, str, float, str]) -> AccaTicket:

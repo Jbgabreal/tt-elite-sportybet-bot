@@ -144,11 +144,11 @@ class TestCleanNotOnWatchlist:
     def test_strong_cold_leg_not_duplicated_on_watch(
         self, tmp_settings, ledger
     ) -> None:
-        from datetime import date
+        from tt_elite_bot.clock import now as clock_now
 
         ledger.upsert_player_flag(
             player="Lukaszewski, Mikolaj",
-            session_date=date.today().isoformat(),
+            session_date=clock_now().date().isoformat(),
             flag="cold",
             reason="stale flag",
             weight=1.5,

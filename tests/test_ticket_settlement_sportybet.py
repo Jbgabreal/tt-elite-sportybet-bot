@@ -38,11 +38,13 @@ def _load(name: str) -> str:
 
 
 def _site_now(settings: Settings | None = None) -> datetime:
+    from tt_elite_bot.clock import now as clock_now
+
     tz_name = (settings.site_timezone if settings else None) or "America/Toronto"
     try:
-        return datetime.now(ZoneInfo(tz_name))
+        return clock_now().astimezone(ZoneInfo(tz_name))
     except Exception:
-        return datetime.now().astimezone()
+        return clock_now()
 
 
 def _past(hours: float = 2.0, settings: Settings | None = None) -> str:
