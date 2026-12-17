@@ -442,12 +442,28 @@ class LifecycleOut(BaseModel):
     admin_activated: bool = False
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
+    # Present on POST /api/lifecycle/pause (audit event id); omitted on GET.
+    audit_reference: Optional[int] = None
 
 
 class ActivateCustomerRequest(BaseModel):
     """Admin activation — requires explicit confirm=true."""
 
     confirm: bool = False
+
+
+class CustomerPauseRequest(BaseModel):
+    """Customer self-pause — requires explicit confirm=true."""
+
+    confirm: bool = False
+    reason: Optional[str] = Field(default=None, max_length=200)
+
+    @field_validator("reason")
+    @classmethod
+    def _sanitize_reason(cls, value: Optional[str]) -> Optional[str]:
+        from tt_elite_bot.customer_lifecycle import sanitize_pause_reason
+
+        return sanitize_pause_reason(value)
 
 
 class CustomerReviewsRequest(BaseModel):

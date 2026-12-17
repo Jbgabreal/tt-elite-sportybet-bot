@@ -29,12 +29,14 @@ from tt_elite_bot.customer import OWNER_CUSTOMER_ID
 from tt_elite_bot.customer_lifecycle import (
     STATE_PAUSED,
     connection_status_public,
+    sanitize_pause_reason,
 )
 from tt_elite_bot.customer_runtime import customer_scope
 from tt_elite_bot.secrets_redact import redact_secrets, refuse_secret_leak
 from tt_elite_bot.web.schemas import (
     ActivateCustomerRequest,
     ActivityOut,
+    CustomerPauseRequest,
     CustomerReviewsRequest,
     DashboardSettingsOut,
     DashboardSettingsUpdate,
@@ -447,6 +449,62 @@ def create_app(
         _guard_payload(payload, svc, store)
         return LifecycleOut(**payload)
 
+    @app.post("/api/lifecycle/pause", response_model=LifecycleOut)
+    def api_lifecycle_pause(
+        body: CustomerPauseRequest,
+        request: Request,
+        ctx: CustomerContext = Depends(require_customer),
+    ) -> LifecycleOut:
+        """
+        Authenticated customer pauses **own** automation only.
+
+        ``customer_id`` comes from the token (JWT / owner bearer) — never from
+        body, query, or headers. Auditor → 403. No customer resume; admin
+        ``/activate`` only. Same lifecycle transition as admin pause (#51).
+        """
+        request.state.customer = ctx
+        if not bool(body.confirm):
+            raise HTTPException(
+                status_code=400,
+                detail="confirm=true required to pause",
+            )
+        cid = ctx.customer_id
+        safe_reason = sanitize_pause_reason(body.reason)
+        with _with_customer(ctx):
+            _row, changed = svc._lifecycle.pause_customer(
+                cid,
+                reason=safe_reason,
+                idempotent=True,
+            )
+            snapshot = svc.lifecycle_snapshot(cid)
+            audit_payload = redact_secrets(
+                {
+                    "actor": "customer",
+                    "customer_id": cid,
+                    "jti": ctx.jti,
+                    "role": ctx.role,
+                    "confirm": True,
+                    "reason": safe_reason,
+                    "changed": bool(changed),
+                    "lifecycle_state": snapshot.get("lifecycle_state"),
+                    "outcome": "paused" if changed else "unchanged",
+                }
+            )
+            audit_id = svc.ledger.record_audit_event(
+                "customer.pause",
+                (
+                    f"Customer paused automation for {cid}"
+                    if changed
+                    else f"Customer pause no-op for {cid}"
+                ),
+                customer_id=cid,
+                subject_key=cid,
+                payload=audit_payload if isinstance(audit_payload, dict) else {},
+            )
+        snapshot["audit_reference"] = int(audit_id)
+        _guard_payload(snapshot, svc, store)
+        return LifecycleOut(**snapshot)
+
     # ------------------------------------------------------------------ admin
 
     @app.get("/api/admin/customers")
@@ -497,10 +555,15 @@ def create_app(
         ctx: CustomerContext = Depends(require_admin),
     ) -> dict[str, Any]:
         request.state.customer = ctx
-        row = svc._lifecycle.set_state(
-            customer_id, STATE_PAUSED, reason="paused by admin"
+        # Same lifecycle transition as customer self-pause (state=paused,
+        # admin_activated cleared). Admin is not idempotent on disabled/
+        # disconnected — those still move to paused. Auto-scan off is
+        # admin-only; customer self-pause may leave scanning on (no place).
+        row, _changed = svc._lifecycle.pause_customer(
+            customer_id,
+            reason="paused by admin",
+            idempotent=False,
         )
-        # Also flip in-memory auto-scan off for that customer if loaded.
         with customer_scope(customer_id):
             try:
                 svc.update_settings(

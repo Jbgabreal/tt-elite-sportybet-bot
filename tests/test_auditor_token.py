@@ -102,6 +102,7 @@ AUDITOR_DENY: list[tuple[str, str, dict | None]] = [
     ("POST", "/api/admin/customers/owner/pause", None),
     ("POST", "/api/admin/customers/owner/reviews", {"stake_reviewed": True}),
     ("POST", "/api/admin/customers/owner/activate", {"confirm": True}),
+    ("POST", "/api/lifecycle/pause", {"confirm": True}),
     ("GET", "/api/admin/audit", None),
 ]
 

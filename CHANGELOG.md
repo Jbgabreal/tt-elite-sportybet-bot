@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added — customer self-pause (`POST /api/lifecycle/pause`)
+
+- Authenticated customer (Wagerly JWT `role=customer`, owner bearer, or admin
+  JWT on its own claim) pauses **own** automation only; auditor → 403.
+- Body `{confirm: true, reason?}` (reason ≤200, sanitised). Without confirm →
+  400 and no change. `customer_id` never taken from body/query/headers.
+- Same lifecycle transition as admin pause (`paused`, `admin_activated`
+  cleared). Idempotent for already paused/disabled/disconnected.
+- Response: lifecycle snapshot + `audit_reference`; audit `actor=customer`
+  + `jti` (never the raw token). No customer resume — admin `/activate` only.
+- Placement paths continue to re-read lifecycle from the DB before each
+  ticket (dashboard auto-place, auto-scan place loop, manual/test-single,
+  CLI Runner). Docs: `API_CONTRACT.md`, `AUTH_ADMIN.md`.
+
 ### Added — auditor JWT for scheduled settle / reads
 
 - `role=auditor` in the Wagerly HS256 scheme: owner-scoped GET reads
