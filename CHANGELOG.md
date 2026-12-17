@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### Fixed — false SMS verification prompt on customer login; headed customer login browser
+
+- Cause: customer login (`habibat-test`, 2026-12-17 ~15:18 ET) showed
+  "Enter the verification code SportyBet sent by SMS" right after submitting
+  phone + password. The OTP selectors included `input[placeholder*='code' i]`
+  and `input[name*='code' i]`, which match SportyBet's desktop betslip
+  **Booking Code** input (`data-op="desktop-booking-code-input"`), visible on
+  every page.
+- `tt_elite_bot/credential_login.py`: OTP detection now only accepts inputs
+  explicitly marked as OTP / SMS / verification code (including
+  `autocomplete='one-time-code'`). The Booking Code box, any input whose
+  placeholder/name/id/aria-label/data-op contains "booking", and inputs inside
+  betslip containers are excluded. `fill_otp` uses the same filtered lookup.
+- `wait_for_outcome` requires `otp_required` / `invalid_otp` on two consecutive
+  polls before returning it, so a page still transitioning after login submit
+  is not reported as an SMS challenge. Signed-in, invalid-credentials and
+  blocked results still return immediately. Timeouts and fail-closed behaviour
+  unchanged; no phone, password or code is logged.
+- A safe log line records the matched OTP selector (a constant) when an OTP
+  step is reported.
+- Customer login browser (`web/connection.py`) now launches **headed** by
+  default so the sign-in can be watched on the engine PC. Set
+  `TT_ELITE_CUSTOMER_LOGIN_HEADLESS=1` to force headless. Owner browser settings
+  are unchanged.
+- Tests: `tests/test_otp_detector_headed_login.py`.
+
 ### Fixed — unmask a hidden SportyBet balance (eye off) before staking
 
 - Cause: from 06:35 ET on 2026-12-17 the live bot placed nothing because the
