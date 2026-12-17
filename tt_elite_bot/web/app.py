@@ -389,7 +389,28 @@ def create_app(
     ) -> MessageOut:
         request.state.customer = ctx
         with _with_customer(ctx):
-            return svc.settle_outcomes()
+            result = svc.settle_outcomes()
+        # Auditor settle: record actor + jti only (never the raw token).
+        if ctx.is_auditor:
+            with customer_scope(ctx.customer_id):
+                safe_payload = redact_secrets(
+                    {
+                        "actor": "auditor",
+                        "role": ctx.role,
+                        "jti": ctx.jti,
+                        "customer_id": ctx.customer_id,
+                        "outcome": "ok" if result.ok else "error",
+                        "message": result.message,
+                    }
+                )
+                svc.ledger.record_audit_event(
+                    "auditor.outcomes_settle",
+                    "Auditor settlement pass",
+                    customer_id=ctx.customer_id,
+                    subject_key=ctx.customer_id,
+                    payload=safe_payload if isinstance(safe_payload, dict) else {},
+                )
+        return result
 
     @app.get("/api/activity", response_model=ActivityOut)
     def api_activity(

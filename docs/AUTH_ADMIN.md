@@ -13,6 +13,9 @@ JWT claims required: `iss`, `aud`, `customer_id`, `role`, `exp`, `iat`, `jti`.
   and replayed (`jti`) tokens are rejected with **401**.
 - Scope violations return **403**.
 - Admin role (`role=admin`) unlocks `/api/admin/*` only.
+- Auditor role (`role=auditor`) is a tightly scoped local mint for the
+  scheduled settle/read routine (owner data only). See **Auditor token**
+  below.
 
 ### Token lifetime
 
@@ -89,6 +92,68 @@ purpose after rotating the owner token.
 
 Never log or commit signing secrets. API responses and logs run through a
 recursive redactor (tokens, cookies, passwords, profile paths).
+
+## Auditor token (scheduled settle / reads)
+
+Local CLI mint for Bukola’s PC audit routine. Uses the **same** engine HMAC
+keys (`WAGERLY_JWT_KEYS` / `.tt_elite_secrets.json`). Does **not** reopen any
+unauthenticated route.
+
+| Claim | Value |
+|---|---|
+| `role` | `auditor` |
+| `customer_id` | `owner` only |
+| TTL | **5 minutes** (`exp − iat` ≤ 300; also within the global max TTL) |
+| `jti` | unique per mint; **single-use** (replay → 401) |
+
+### Allowed endpoints
+
+| Method | Path |
+|---|---|
+| GET | `/api/status`, `/api/summary`, `/api/history`, `/api/activity`, `/api/lifecycle`, `/api/leg-stats` |
+| POST | `/api/outcomes/settle` |
+
+Everything else (placement, scans, settings, kill switch, admin, activation,
+pause, reviews, ticket settle, telegram, login/refresh) → **403**.
+
+`POST /api/outcomes/settle` behaves like the owner settle path (fail-closed;
+no placement). An audit event `auditor.outcomes_settle` records
+`actor=auditor` and the `jti` — never the raw JWT.
+
+### Mint CLI
+
+```bat
+python -m tt_elite_bot.auditor_token
+```
+
+Writes the raw JWT to **stdout only** (never logs it, never writes it to the
+activity log). Errors go to stderr.
+
+### Windows `curl.exe` sequence (one fresh token per request)
+
+`jti` is single-use — mint again for every HTTP call.
+
+```bat
+python -m tt_elite_bot.auditor_token > "%TEMP%\tt_elite_auditor.jwt"
+set /p AUDITOR_JWT=<"%TEMP%\tt_elite_auditor.jwt"
+del "%TEMP%\tt_elite_auditor.jwt"
+curl.exe -sS -X POST "http://127.0.0.1:8000/api/outcomes/settle" -H "Authorization: Bearer %AUDITOR_JWT%"
+set "AUDITOR_JWT="
+```
+
+Read example (mint a new token first):
+
+```bat
+python -m tt_elite_bot.auditor_token > "%TEMP%\tt_elite_auditor.jwt"
+set /p AUDITOR_JWT=<"%TEMP%\tt_elite_auditor.jwt"
+del "%TEMP%\tt_elite_auditor.jwt"
+curl.exe -sS "http://127.0.0.1:8000/api/status" -H "Authorization: Bearer %AUDITOR_JWT%"
+set "AUDITOR_JWT="
+```
+
+Localhost owner GET fallback is **unchanged** (still no bearer for those GETs).
+Settle still requires a bearer — the auditor JWT is the supported path for the
+scheduled job.
 
 ## Customer lifecycle
 
