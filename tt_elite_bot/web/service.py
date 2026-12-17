@@ -21,7 +21,7 @@ from tt_elite_bot.balance_guard import (
     evaluate_balance_for_placement,
 )
 from tt_elite_bot.config import ExecutionMode, Settings, load_settings
-from tt_elite_bot.customer import OWNER_CUSTOMER_ID
+from tt_elite_bot.customer import OWNER_CUSTOMER_ID, validate_customer_id
 from tt_elite_bot.customer_runtime import (
     CustomerRuntimeRegistry,
     customer_scope,
@@ -669,6 +669,18 @@ class DashboardService:
                     "interval_minutes": self._auto_scan_interval,
                     "telegram_clean_leg_alerts": self._telegram_clean_leg_alerts,
                     "telegram_forward_chat_ids": self._resolved_forward_chat_ids(),
+                    # D10: non-owner customers never use the owner's Telegram
+                    # bot/chat/group (no customer bets in Bukola's group).
+                    **(
+                        {}
+                        if self.customer_id == OWNER_CUSTOMER_ID
+                        else {
+                            "telegram_bot_token": "",
+                            "telegram_chat_id": "",
+                            "telegram_forward_chat_ids": [],
+                            "telegram_clean_leg_alerts": False,
+                        }
+                    ),
                 }
             )
 
@@ -903,7 +915,10 @@ class DashboardService:
                     "auto_scan_enabled", "1" if self._auto_scan_enabled else "0"
                 )
                 if self._auto_scan_enabled:
-                    self._ensure_auto_scan_thread()
+                    if self.customer_id == OWNER_CUSTOMER_ID:
+                        self._ensure_auto_scan_thread()
+                    else:
+                        self._ensure_customer_auto_scan_thread(self.customer_id)
                     self._schedule_next_auto_scan()
                     self.ledger.log_activity(
                         f"Auto-scan ON every {self._auto_scan_interval} min",
@@ -4798,6 +4813,48 @@ class DashboardService:
         )
         self._auto_thread.start()
 
+    def _ensure_customer_auto_scan_thread(self, customer_id: str) -> None:
+        """D10: per-customer auto-scan loop for a non-owner Wagerly customer.
+
+        Runs entirely inside that customer's scope (own ledger, settings,
+        browser profile + lock). Never touches the owner thread or session.
+        Placement inside the scan still requires lifecycle ``active`` +
+        live dual-confirm + fresh balance (``evaluate_placement_allowed``).
+        """
+        cid = validate_customer_id(customer_id)
+        if cid == OWNER_CUSTOMER_ID:
+            raise ValueError("owner uses the owner auto-scan thread")
+        threads = self.__dict__.setdefault("_customer_auto_threads", {})
+        existing = threads.get(cid)
+        if existing is not None and existing.is_alive():
+            return
+        self._auto_stop.clear()
+
+        def _loop() -> None:
+            with customer_scope(cid):
+                while not self._auto_stop.is_set():
+                    if not self._auto_scan_enabled:
+                        self._auto_stop.wait(2.0)
+                        continue
+                    next_at = self._auto_scan_next_at
+                    if next_at is None:
+                        self._schedule_next_auto_scan()
+                        continue
+                    if _utc_now() >= next_at:
+                        if not self._scan.running:
+                            self.ledger.log_activity(
+                                "Auto-scan triggered (customer)", category="scan"
+                            )
+                            self.start_scan(background=True)
+                        self._schedule_next_auto_scan()
+                    self._auto_stop.wait(2.0)
+
+        t = threading.Thread(
+            target=_loop, name=f"tt-auto-scan-{cid}", daemon=True
+        )
+        threads[cid] = t
+        t.start()
+
     def start_background_tasks(self) -> None:
         with customer_scope(OWNER_CUSTOMER_ID):
             if self._auto_scan_enabled:
@@ -4805,6 +4862,27 @@ class DashboardService:
                 if self._auto_scan_next_at is None:
                     self._schedule_next_auto_scan()
             self._ensure_telegram_commands()
+        # D10: resume persisted auto-scan for connected non-owner customers.
+        try:
+            rows = self._lifecycle.list_customers()
+        except Exception:
+            rows = []
+        for row in rows:
+            cid = str(row.get("customer_id") or "")
+            if not cid or cid == OWNER_CUSTOMER_ID:
+                continue
+            if row.get("state") in ("disabled", "disconnected"):
+                continue
+            if not row.get("connection_ready"):
+                continue
+            try:
+                with customer_scope(cid):
+                    if self._auto_scan_enabled:
+                        self._ensure_customer_auto_scan_thread(cid)
+                        if self._auto_scan_next_at is None:
+                            self._schedule_next_auto_scan()
+            except Exception:
+                logger.exception("Customer auto-scan resume failed for %s", cid)
 
     def _ensure_telegram_commands(self) -> None:
         """Start (or no-op restart) the Telegram getUpdates long-poller."""

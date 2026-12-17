@@ -829,4 +829,9 @@ def create_app(
         )
         return payload
 
+    # D10: Wagerly live SportyBet connection (non-owner customers only).
+    from tt_elite_bot.web.connection import register_connection_routes
+
+    register_connection_routes(app, svc)
+
     return app
