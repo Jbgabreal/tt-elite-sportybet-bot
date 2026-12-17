@@ -19,6 +19,7 @@ Security rules:
 from __future__ import annotations
 
 import logging
+import os
 import queue
 import re
 import threading
@@ -69,13 +70,35 @@ SUBMIT_CANDIDATES = (
     "button:has-text('Login')",
     "button[type='submit']",
 )
+# Only inputs that are explicitly an OTP / SMS / verification-code field.
+# The old broad ``input[placeholder*='code' i]`` / ``input[name*='code' i]``
+# matched SportyBet's desktop betslip "Booking Code" box, which is visible on
+# every page, so a normal login was reported as ``otp_required``.
 OTP_INPUT_CANDIDATES = (
     "input[autocomplete='one-time-code']",
-    "input[name*='code' i]",
     "input[name*='otp' i]",
-    "input[placeholder*='code' i]",
-    "input[placeholder*='OTP' i]",
+    "input[id*='otp' i]",
+    "input[placeholder*='otp' i]",
+    "input[aria-label*='otp' i]",
+    "input[name*='verification' i]",
+    "input[id*='verification' i]",
+    "input[placeholder*='verification' i]",
+    "input[aria-label*='verification' i]",
+    "input[placeholder*='sms' i]",
+    "input[aria-label*='sms' i]",
+    "input[name*='sms' i]",
 )
+# Never treat these as an OTP field, whatever selector matched.
+BOOKING_CODE_EXCLUSION_SELECTOR = (
+    "[data-op='desktop-booking-code-input'], "
+    "[placeholder*='booking' i], [name*='booking' i], [id*='booking' i], "
+    "[aria-label*='booking' i], "
+    "[class*='betslip' i] input, [id*='betslip' i] input, "
+    "[data-op*='betslip' i] input, [data-op*='booking-code' i]"
+)
+OTP_CONFIRM_POLLS = 2  # consecutive OTP classifications required
+
+CUSTOMER_LOGIN_HEADLESS_ENV = "TT_ELITE_CUSTOMER_LOGIN_HEADLESS"
 OTP_SUBMIT_CANDIDATES = (
     "button:has-text('Verify')",
     "button:has-text('Confirm')",
@@ -154,6 +177,73 @@ def _first_visible(page: Any, candidates: tuple[str, ...]) -> Any:
     return None
 
 
+def customer_login_headed(env: Optional[dict[str, str]] = None) -> bool:
+    """Customer login browser is headed unless TT_ELITE_CUSTOMER_LOGIN_HEADLESS is truthy."""
+    source = os.environ if env is None else env
+    raw = str(source.get(CUSTOMER_LOGIN_HEADLESS_ENV, "") or "").strip().lower()
+    return raw not in ("1", "true", "yes", "on")
+
+
+def _is_booking_code_input(el: Any) -> bool:
+    """True for SportyBet's betslip Booking Code box (never an OTP field)."""
+    try:
+        return bool(
+            el.evaluate(
+                """(e, sel) => {
+                    try { if (e.matches(sel)) return true; } catch (_) {}
+                    const vals = ['placeholder', 'name', 'id', 'aria-label', 'data-op']
+                        .map(a => (e.getAttribute(a) || '').toLowerCase());
+                    if (vals.some(v => v.includes('booking'))) return true;
+                    return !!e.closest(
+                        '[class*="betslip" i], [id*="betslip" i], [data-op*="betslip" i], '
+                        + '.m-betslip-search, [data-op*="booking-code" i]'
+                    );
+                }""",
+                BOOKING_CODE_EXCLUSION_SELECTOR,
+            )
+        )
+    except Exception:
+        # Fall back to attribute reads when evaluate is unavailable.
+        for attr in ("placeholder", "name", "id", "aria-label", "data-op"):
+            try:
+                val = el.get_attribute(attr)
+            except Exception:
+                val = None
+            if val and "booking" in str(val).lower():
+                return True
+        try:
+            data_op = el.get_attribute("data-op")
+            if data_op and str(data_op) == "desktop-booking-code-input":
+                return True
+        except Exception:
+            pass
+        return False
+
+
+def _first_visible_otp(page: Any) -> tuple[Any, Optional[str]]:
+    """First visible genuine OTP input, skipping booking-code / betslip inputs.
+
+    Returns ``(element, selector)``; selector is a constant, never page data.
+    """
+    for sel in OTP_INPUT_CANDIDATES:
+        try:
+            loc = page.locator(sel)
+            n = int(loc.count())
+        except Exception:
+            continue
+        for i in range(max(n, 0)):
+            try:
+                el = loc.nth(i) if hasattr(loc, "nth") else loc.first
+                if not el.is_visible():
+                    continue
+            except Exception:
+                continue
+            if _is_booking_code_input(el):
+                continue
+            return el, sel
+    return None, None
+
+
 def _page_text(page: Any) -> str:
     try:
         return str(page.locator("body").inner_text(timeout=3000) or "")
@@ -169,7 +259,7 @@ def classify_page(driver: Any) -> str:
             return STATE_SIGNED_IN
     except Exception:
         pass
-    if _first_visible(page, OTP_INPUT_CANDIDATES) is not None:
+    if _first_visible_otp(page)[0] is not None:
         text = _page_text(page)
         if INVALID_OTP_RE.search(text):
             return STATE_INVALID_OTP
@@ -183,14 +273,32 @@ def classify_page(driver: Any) -> str:
 
 
 def wait_for_outcome(driver: Any, *, timeout_s: float = 20.0, poll_s: float = 0.5) -> str:
+    """Poll until the login result settles.
+
+    ``otp_required`` / ``invalid_otp`` must be seen on OTP_CONFIRM_POLLS
+    consecutive polls before it is returned, so a page still transitioning
+    after the login submit is not reported as an SMS challenge. Signed-in,
+    invalid-credentials and blocked results return immediately.
+    """
     deadline = time.monotonic() + timeout_s
     last = classify_page(driver)
-    while last == STATE_ERROR and time.monotonic() < deadline:
+    otp_streak = 1 if last in (STATE_OTP_REQUIRED, STATE_INVALID_OTP) else 0
+    while time.monotonic() < deadline:
+        if last in (STATE_SIGNED_IN, STATE_INVALID_CREDENTIALS, STATE_BLOCKED):
+            return last
+        if last in (STATE_OTP_REQUIRED, STATE_INVALID_OTP) and otp_streak >= OTP_CONFIRM_POLLS:
+            return last
+        if last not in (STATE_ERROR, STATE_OTP_REQUIRED, STATE_INVALID_OTP):
+            return last
         try:
             driver.page.wait_for_timeout(int(poll_s * 1000))
         except Exception:
             time.sleep(poll_s)
         last = classify_page(driver)
+        if last in (STATE_OTP_REQUIRED, STATE_INVALID_OTP):
+            otp_streak += 1
+        else:
+            otp_streak = 0
     return last
 
 
@@ -218,7 +326,7 @@ def fill_credentials(driver: Any, phone_digits: str, password: str) -> None:
 
 def fill_otp(driver: Any, code: str) -> None:
     page = driver.page
-    el = _first_visible(page, OTP_INPUT_CANDIDATES)
+    el = _first_visible_otp(page)[0]
     if el is None:
         raise RuntimeError("SportyBet verification-code field not found")
     el.fill(code, timeout=5000)
@@ -420,6 +528,14 @@ class CustomerLoginManager:
                     password = ""  # drop the reference as soon as it is typed
                 state = wait_for_outcome(driver, timeout_s=self._outcome_timeout)
                 self._on_event(cid, "connection.login_submitted", state)
+                if state in (STATE_OTP_REQUIRED, STATE_INVALID_OTP):
+                    try:
+                        matched = _first_visible_otp(driver.page)[1]
+                    except Exception:
+                        matched = None
+                    logger.info(
+                        "Customer login %s: %s (otp selector %s)", cid, state, matched
+                    )
                 while True:
                     if state == STATE_SIGNED_IN:
                         self._emit(p, self._on_signed_in(cid, driver))

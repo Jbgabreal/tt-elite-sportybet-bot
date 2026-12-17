@@ -35,6 +35,7 @@ from tt_elite_bot.credential_login import (
     CredentialLoginRefused,
     CustomerLoginManager,
     LoginOutcome,
+    customer_login_headed,
 )
 from tt_elite_bot.customer import OWNER_CUSTOMER_ID
 from tt_elite_bot.customer_lifecycle import (
@@ -139,7 +140,9 @@ class ConnectionService:
                 assert Path(settings.user_data_dir).resolve() != Path(
                     self.svc.base_settings.user_data_dir
                 ).resolve(), "customer profile must never be the owner profile"
-                with self.svc._driver_factory(settings, headed=settings.headed) as driver:
+                with self.svc._driver_factory(
+                        settings, headed=customer_login_headed()
+                    ) as driver:
                     yield driver
             finally:
                 lock.release()
