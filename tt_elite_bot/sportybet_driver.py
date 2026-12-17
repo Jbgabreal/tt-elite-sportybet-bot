@@ -4151,7 +4151,7 @@ class SportyBetDriver:
                         return m.group(1)
         except Exception:
             pass
-        # Prefer text inside a visible booking modal.
+        # Prefer text inside a visible booking modal (label-anchored only).
         try:
             modal = self.selectors.locate_booking_modal(self.page)
             for i in range(min(modal.count(), 4)):
@@ -4161,9 +4161,9 @@ class SportyBetDriver:
                     text = modal.nth(i).inner_text(timeout=1500) or ""
                 except Exception:
                     continue
-                for m in re.finditer(r"\b([A-Z0-9]{6})\b", text.upper()):
-                    if _is_valid_booking_code(m.group(1)):
-                        return m.group(1)
+                code = extract_booking_code_from_modal_text(text)
+                if code:
+                    return code
         except Exception:
             pass
         # Fallback: scan page text near configurable booking-code labels
@@ -4172,7 +4172,7 @@ class SportyBetDriver:
             labels = self.selectors.booking_code_labels or DEFAULT_SELECTORS.booking_code_labels
             label_alt = "|".join(
                 re.escape(lbl) for lbl in labels if str(lbl).strip()
-            ) or r"Booking\s*Code|Book\s*Code|Code"
+            ) or r"Booking\s*Code|Book\s*Code|Share\s*Code"
             near = re.search(
                 rf"(?:{label_alt})[^A-Z0-9]{{0,40}}([A-Z0-9]{{6}})",
                 body,
@@ -4180,14 +4180,10 @@ class SportyBetDriver:
             )
             if near and _is_valid_booking_code(near.group(1)):
                 return near.group(1).upper()
-            # Legacy near-'booking' probe
-            near2 = re.search(
-                r"booking(?:\s*code)?[^A-Z0-9]{0,20}([A-Z0-9]{6})",
-                body,
-                flags=re.I,
-            )
-            if near2 and _is_valid_booking_code(near2.group(1)):
-                return near2.group(1).upper()
+            # Shared label-anchored extractor (Booking Code / Share Code / …).
+            code = extract_booking_code_from_modal_text(body)
+            if code:
+                return code
             # Do NOT take the first bare 6-char token on the page — that matched
             # LOGOUT during false session-wall screenshots.
         except Exception:

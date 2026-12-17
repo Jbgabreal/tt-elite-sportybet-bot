@@ -25,6 +25,8 @@ logger = logging.getLogger(__name__)
 # Default wait for the success modal + code read (owner: 15–20s).
 DEFAULT_POST_PLACE_CODE_TIMEOUT_S = 18.0
 
+# UI / chrome tokens that are also 6-char [A-Z0-9] — never treat as codes.
+# SportyBet issues all-letter codes (e.g. RYSCZY), so digit presence is not required.
 _INVALID_BOOKING_CODES = frozenset(
     {
         "LOGOUT",
@@ -49,6 +51,25 @@ _INVALID_BOOKING_CODES = frozenset(
         "BUTTON",
         "DIALOG",
         "MODALS",
+        "TICKET",
+        "SINGLE",
+        "MULTIP",
+        "RETURN",
+        "AMOUNT",
+        "SELECT",
+        "FILTER",
+        "SETTLE",
+        "STATUS",
+        "DETAIL",
+        "WINNER",
+        "MARKET",
+        "SEARCH",
+        "HEADER",
+        "FOOTER",
+        "WALLET",
+        "ACTIVE",
+        "RESULT",
+        "CASHOU",
     }
 )
 
@@ -58,8 +79,6 @@ def is_valid_booking_code(code: str) -> bool:
     if not re.fullmatch(r"[A-Z0-9]{6}", text):
         return False
     if text in _INVALID_BOOKING_CODES:
-        return False
-    if not re.search(r"\d", text):
         return False
     return True
 
@@ -79,13 +98,13 @@ _LABELED_AMOUNT_RE = re.compile(
     r"(?:NGN\s*)?[\d,]+(?:\.\d+)?"
 )
 
-# Patterns for extracting a 6-char code near success-modal labels.
+# Only accept a 6-char token immediately after a booking/share-code label.
+# Do not scan bare page tokens — UI words (SPORTS, etc.) must never win.
 _CODE_NEAR_LABEL_RE = re.compile(
-    r"(?is)(?:Bet\s*Successful|Booking\s*Code|Book(?:ing)?\s*Code|"
-    r"Share(?:\s*Code)?|Your\s*Code|Code)"
+    r"(?is)(?:Booking\s*Code|Book\s*Code|"
+    r"Share(?:\s*Code)?|Your\s*Code)"
     r"[^A-Z0-9]{0,64}([A-Z0-9]{6})"
 )
-_BARE_CODE_RE = re.compile(r"\b([A-Z0-9]{6})\b")
 
 
 def redact_placement_modal_text(text: str) -> str:
@@ -100,8 +119,8 @@ def extract_booking_code_from_modal_text(text: str) -> Optional[str]:
     """
     Pull a validated 6-char booking/share code from success-modal text.
 
-    Prefers codes near known labels; falls back to any valid 6-char token.
-    Never returns sentinel words (LOGOUT, CANCEL, …).
+    Requires a Booking Code / Share Code (etc.) label; never returns a bare
+    unanchored token or sentinel word (LOGOUT, SPORTS, CANCEL, …).
     """
     body = text or ""
     if not body.strip():
@@ -110,10 +129,6 @@ def extract_booking_code_from_modal_text(text: str) -> Optional[str]:
     near = _CODE_NEAR_LABEL_RE.search(upper)
     if near:
         code = sanitize_booking_code(near.group(1))
-        if code:
-            return code
-    for m in _BARE_CODE_RE.finditer(upper):
-        code = sanitize_booking_code(m.group(1))
         if code:
             return code
     return None

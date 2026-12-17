@@ -12,6 +12,7 @@ from tt_elite_bot.booking_code_capture import (
     DEFAULT_POST_PLACE_CODE_TIMEOUT_S,
     booking_code_missing_log_line,
     extract_booking_code_from_modal_text,
+    is_valid_booking_code,
     match_history_for_ticket_id,
     missing_booking_code,
     needs_ticket_id_backfill,
@@ -63,6 +64,16 @@ def _driver(tmp_path, page) -> SportyBetDriver:
     return driver
 
 
+_REAL_ALL_LETTER_CODES = (
+    "RYSCZY",
+    "VNLXEZ",
+    "MECJGR",
+    "GNUKHN",
+    "SJRYLF",
+    "HXNVAD",
+)
+
+
 class TestExtractAndRedact:
     def test_extract_near_label(self) -> None:
         text = "Bet Successful\nBooking Code\nPL7K2Q\nStake NGN 600"
@@ -74,6 +85,44 @@ class TestExtractAndRedact:
 
     def test_extract_rejects_sentinel(self) -> None:
         text = "Bet Successful\nLOGOUT\nCANCEL"
+        assert extract_booking_code_from_modal_text(text) is None
+
+    @pytest.mark.parametrize("code", _REAL_ALL_LETTER_CODES)
+    def test_all_letter_codes_are_valid(self, code: str) -> None:
+        assert is_valid_booking_code(code) is True
+        assert sanitize_booking_code(code) == code
+
+    @pytest.mark.parametrize("code", _REAL_ALL_LETTER_CODES)
+    def test_extract_real_all_letter_codes_from_modal(self, code: str) -> None:
+        text = (
+            "Submission Successful Total Stake 10,700.00 Potential Win "
+            f"15,836.00 Booking Code {code} OK Rebet Check Bet History"
+        )
+        assert extract_booking_code_from_modal_text(text) == code
+
+    def test_mixed_alphanumeric_still_passes(self) -> None:
+        assert is_valid_booking_code("PL7K2Q") is True
+        assert is_valid_booking_code("ABC123") is True
+        assert extract_booking_code_from_modal_text(
+            "Booking Code PL7K2Q"
+        ) == "PL7K2Q"
+
+    def test_blocklisted_label_token_rejected(self) -> None:
+        assert is_valid_booking_code("SPORTS") is False
+        assert is_valid_booking_code("LOGOUT") is False
+        assert (
+            extract_booking_code_from_modal_text("Booking Code SPORTS") is None
+        )
+
+    def test_unanchored_words_rejected(self) -> None:
+        text = "SPORTS REBET CASHOUT HISTORY SINGLE BUTTON"
+        assert extract_booking_code_from_modal_text(text) is None
+
+    def test_no_booking_code_label_returns_none(self) -> None:
+        text = (
+            "Submission Successful Total Stake 10,700.00 "
+            "Potential Win 15,836.00 RYSCZY OK Rebet Check Bet History"
+        )
         assert extract_booking_code_from_modal_text(text) is None
 
     def test_redact_amounts(self) -> None:
