@@ -668,9 +668,39 @@ class Ledger:
             )
 
             apply_customer_isolation_v1(conn, self.db_path)
-            from tt_elite_bot.customer_lifecycle import apply_customer_lifecycle_v1
+            from tt_elite_bot.customer_lifecycle import (
+                apply_customer_lifecycle_v1,
+                apply_owner_review_flags_v1,
+            )
 
             apply_customer_lifecycle_v1(conn, self.db_path)
+            owner_flags = apply_owner_review_flags_v1(conn, self.db_path)
+            if owner_flags:
+                # Same-connection audit — avoid nested _conn during _init_db.
+                # Never logs secrets; customer_id + flag values only.
+                try:
+                    cid = str(owner_flags.get("customer_id") or "owner")
+                    conn.execute(
+                        """
+                        INSERT INTO audit_events(
+                            customer_id, event_type, subject_key, message,
+                            payload_json, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            cid,
+                            "system.owner_review_flags_migration",
+                            cid,
+                            "Backfilled owner stake_reviewed/guard_reviewed "
+                            "for active install",
+                            json.dumps(dict(owner_flags), default=str),
+                            _utc_now(),
+                        ),
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed to record owner review-flags migration audit"
+                    )
             self._backfill_tournament_tags(conn)
             self._backfill_scoreline_first_seen(conn)
             self._clear_sportybet_ticket_ids_matching_leg_game_ids(conn)

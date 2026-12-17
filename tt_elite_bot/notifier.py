@@ -329,16 +329,30 @@ def kickoff_in_site_tz(
     settings: Optional[Settings] = None,
 ) -> Optional[datetime]:
     """
-    Interpret SportyBet HH:MM as a kickoff in the site/browser timezone.
+    Interpret SportyBet HH:MM or a full ISO datetime as a kickoff.
 
     SportyBet shows start times in the headed browser's local zone (e.g.
     America/Toronto on Bukola's PC), not Africa/Lagos.
 
-    When ``on_date`` is omitted, rolls the clock across midnight: if the
-    candidate is more than ~12h in the past relative to ``now``, treat it as
-    tomorrow; if more than ~12h in the future, treat it as yesterday.
+    Full ISO / offset timestamps are returned as-is (aware). Clock-only
+    ``HH:MM`` uses ``on_date`` when provided; otherwise rolls across midnight:
+    if the candidate is more than ~12h in the past relative to ``now``, treat
+    it as tomorrow; if more than ~12h in the future, treat it as yesterday.
     """
-    parsed = _parse_hhmm(start_time)
+    text = (start_time or "").strip()
+    if not text:
+        return None
+    # Absolute datetimes first — never scrape HH:MM out of an ISO string.
+    if not _HHMM_RE.match(text):
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                site = _resolve_kickoff_tz(tz, now, settings)
+                dt = dt.replace(tzinfo=site)
+            return dt
+        except ValueError:
+            pass
+    parsed = _parse_hhmm(text)
     if parsed is None:
         return None
     hour, minute = parsed

@@ -123,14 +123,20 @@ already-applied migration does not back up again.
 
 ### `placement_allowed` (lifecycle response)
 
-`false` unless **all** of these hold:
+Shares `DashboardService.evaluate_placement_allowed` with live place /
+auto-place. `false` unless **all** of these hold:
 
-1. Lifecycle state is `active` with connection + stake + Guard + admin flags set.
-2. No persisted fail-closed balance placement block (`#45`).
-3. A readable balance observation exists and freshness is not `stale` /
-   `unavailable`.
+1. Lifecycle state is `active` with connection + stake + Guard + admin flags set
+   (missing customer row → fail closed).
+2. Live dual-confirm: `execution_mode=live` and `live_confirmed`.
+3. Kill switch / 5R halt is not active.
+4. No persisted fail-closed balance placement block (`#45`).
+5. A readable balance observation exists and freshness is **`fresh`**
+   (`aging` / `stale` / `unavailable` → false; never refreshes SportyBet).
 
-Reading lifecycle never refreshes SportyBet or places a bet.
+Reading lifecycle never refreshes SportyBet or places a bet. Remaining
+differences vs every place-path check are listed in
+`docs/architecture/API_CONTRACT.md`.
 
 ## Customer lifecycle API
 

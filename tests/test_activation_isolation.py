@@ -6,14 +6,19 @@ No live SportyBet connection, bets, or writes — mocks/fixtures only.
 from __future__ import annotations
 
 import json
+import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
 
 from tt_elite_bot.auth import AuthStore, auth_store_path
-from tt_elite_bot.config import Settings, load_settings
+from tt_elite_bot.config import ExecutionMode, Settings, load_settings
+from tt_elite_bot.customer import OWNER_CUSTOMER_ID
 from tt_elite_bot.customer_lifecycle import (
+    OWNER_REVIEW_FLAGS_MIGRATION_ID,
     REJECT_ALREADY_ACTIVE,
     REJECT_CONFIRM_REQUIRED,
     REJECT_CONNECTION_INCOMPLETE,
@@ -32,13 +37,16 @@ from tt_elite_bot.customer_lifecycle import (
     SYNC_DISABLED,
     SYNC_DISCONNECTED,
     CustomerLifecycleStore,
+    apply_customer_lifecycle_v1,
+    apply_owner_review_flags_v1,
     derive_sync_state,
 )
 from tt_elite_bot.customer_runtime import customer_scope
 from tt_elite_bot.jwt_auth import ROLE_ADMIN, ROLE_CUSTOMER, mint_test_token
 from tt_elite_bot.runner import Runner
+from tt_elite_bot.strategy import CleanLeg, MatchCandidate
 from tt_elite_bot.web.app import create_app
-from tt_elite_bot.web.schemas import PlaceBetRequest
+from tt_elite_bot.web.schemas import AccaOut, PlaceBetRequest
 from tt_elite_bot.web.service import DashboardService
 
 
@@ -410,6 +418,10 @@ class TestNonOwnerIsolation:
         assert "cust-a-event" in texts
         assert "owner-only-event" not in texts
 
+        status = client.get("/api/status", headers=_auth(secret, "cust_a"))
+        assert status.status_code == 200
+        assert status.headers.get("X-TT-Elite-Customer") == "cust_a"
+
         # Spoof header to owner → 403
         r = client.get(
             "/api/summary",
@@ -474,6 +486,22 @@ class TestNonOwnerIsolation:
             json={"auto_scan_enabled": True},
         )
         assert r.status_code == 403
+
+        # Place / settle with spoofed customer header → 403
+        for path, body in (
+            ("/api/accas/fake/place", {"confirmed": True}),
+            ("/api/outcomes/settle", None),
+            ("/api/tickets/cust-b-ticket/settle", {"result": "won"}),
+        ):
+            headers = {
+                **_auth(secret, "cust_a"),
+                "X-TT-Elite-Customer": "cust_b",
+            }
+            if body is None:
+                r = client.post(path, headers=headers)
+            else:
+                r = client.post(path, headers=headers, json=body)
+            assert r.status_code == 403, path
 
         # Place for another customer is impossible: place uses token scope.
         # Ensure cust_b stays pending/not activated by cust_a.
@@ -559,3 +587,474 @@ class TestPausedDisabledBlockAllPaths:
         with customer_scope("no_scan"):
             after = svc.get_scan_status().phase
         assert before == after
+
+    def test_reviews_after_pause_does_not_reactivate(
+        self, app_bundle
+    ) -> None:
+        """HIGH regression: reviews must not undo an admin pause."""
+        app, _store, svc, secret, _settings = app_bundle
+        life = svc._lifecycle
+        cid = "pause_rev"
+        _seed_ready(life, cid)
+        client = TestClient(app)
+
+        act = client.post(
+            f"/api/admin/customers/{cid}/activate",
+            headers=_auth(secret, "admin_op", role=ROLE_ADMIN),
+            json={"confirm": True},
+        )
+        assert act.status_code == 200
+        assert act.json()["state"] == STATE_ACTIVE
+        assert act.json()["admin_activated"] is True
+
+        paused = client.post(
+            f"/api/admin/customers/{cid}/pause",
+            headers=_auth(secret, "admin_op", role=ROLE_ADMIN),
+        )
+        assert paused.status_code == 200
+        assert paused.json()["state"] == STATE_PAUSED
+        assert paused.json()["admin_activated"] is False
+
+        rev = client.post(
+            f"/api/admin/customers/{cid}/reviews",
+            headers=_auth(secret, "admin_op", role=ROLE_ADMIN),
+            json={"stake_reviewed": True, "guard_reviewed": True},
+        )
+        assert rev.status_code == 200
+        body = rev.json()
+        assert body["state"] == STATE_PAUSED
+        assert body["admin_activated"] is False
+        row = life.get(cid)
+        assert row is not None
+        assert row["state"] == STATE_PAUSED
+        assert int(row["admin_activated"]) == 0
+
+        with customer_scope(cid):
+            ok, reasons = svc.evaluate_placement_allowed(cid)
+            assert ok is False
+            assert any("paused" in r.lower() for r in reasons)
+            assert svc._is_live_auto_place() is False
+
+        # No fresh activate audit from the reviews call.
+        audit = client.get(
+            "/api/admin/audit?limit=50",
+            headers=_auth(secret, "admin_op", role=ROLE_ADMIN),
+        )
+        assert audit.status_code == 200
+        activate_after_reviews = [
+            e
+            for e in audit.json()["events"]
+            if e.get("event_type") == "admin.activate_customer"
+            and (e.get("payload") or {}).get("outcome") == "activated"
+            and (e.get("subject_key") == cid or e.get("customer_id") == cid)
+        ]
+        # Only the initial activate — reviews must not mint another.
+        assert len(activate_after_reviews) == 1
+
+        # Fresh confirmed activate clears pause reason and resumes.
+        again = client.post(
+            f"/api/admin/customers/{cid}/activate",
+            headers=_auth(secret, "admin_op", role=ROLE_ADMIN),
+            json={"confirm": True},
+        )
+        assert again.status_code == 200
+        assert again.json()["state"] == STATE_ACTIVE
+        assert again.json()["admin_activated"] is True
+        row2 = life.get(cid)
+        assert row2 is not None
+        assert row2.get("paused_reason") in (None, "")
+
+    def test_disabled_blocks_dashboard_auto_place(
+        self, app_bundle
+    ) -> None:
+        app, _store, svc, _secret, _settings = app_bundle
+        life = svc._lifecycle
+        life.ensure_customer("cust_d", state=STATE_DISABLED)
+        with customer_scope("cust_d"):
+            svc._confirm_live = True
+            svc.ledger.set_dashboard_setting("execution_mode", "live")
+            svc.ledger.set_dashboard_setting("live_confirmed", "1")
+            assert svc._is_live_auto_place() is False
+            ok, reasons = svc.evaluate_placement_allowed(
+                "cust_d", include_balance=False
+            )
+            assert ok is False
+            assert any("disabled" in r.lower() for r in reasons)
+
+    def test_auto_place_loop_stops_on_mid_scan_pause(
+        self, app_bundle, monkeypatch
+    ) -> None:
+        """Pause mid-loop must stop further tickets; no re-click of placed."""
+        from tt_elite_bot.balance_guard import BalancePlacementDecision
+        from tt_elite_bot.strategy import AccaTicket, BET_TYPE_SINGLE
+
+        app, _store, svc, _secret, _settings = app_bundle
+        life = svc._lifecycle
+        life.ensure_customer(OWNER_CUSTOMER_ID, state=STATE_ACTIVE)
+        life.set_flags(
+            OWNER_CUSTOMER_ID,
+            connection_ready=True,
+            stake_reviewed=True,
+            guard_reviewed=True,
+            admin_activated=True,
+        )
+
+        def _ticket(i: int) -> AccaTicket:
+            match = MatchCandidate(
+                match_id=f"m{i}",
+                player_a=f"A{i}",
+                player_b=f"B{i}",
+                selection=f"A{i}",
+                odds=1.55,
+                start_time=(
+                    datetime.now(timezone.utc) + timedelta(hours=3)
+                ).isoformat(),
+                game_id=f"g{i}",
+            )
+            leg = CleanLeg(match=match, reason="test", h2h_strong=True)
+            return AccaTicket(
+                legs=[leg],
+                total_odds=1.55,
+                stake_share=1.0,
+                label=f"single-{i}",
+            )
+
+        singles = [_ticket(1), _ticket(2)]
+        place_calls: list[str] = []
+
+        def fake_rebuild(
+            clean_legs, settings, *, exclude_keys, failed_combo_sigs=None,
+            now=None, bet_type=None,
+        ):
+            if (bet_type or "").strip().lower() == BET_TYPE_SINGLE:
+                left = [
+                    t
+                    for t in singles
+                    if t.label not in place_calls
+                    and all(
+                        leg.match_key not in exclude_keys for leg in t.legs
+                    )
+                ]
+                return left, list(clean_legs), exclude_keys
+            return [], list(clean_legs), exclude_keys
+
+        def fake_process(*, ticket, **_kwargs):
+            place_calls.append(ticket.label)
+            # After the first successful place, admin-pause the customer so
+            # the mid-loop lifecycle recheck stops further tickets.
+            if len(place_calls) == 1:
+                life.set_state(
+                    OWNER_CUSTOMER_ID,
+                    STATE_PAUSED,
+                    reason="paused mid-scan",
+                )
+            out = AccaOut(
+                id=f"id-{ticket.label}",
+                label=ticket.label,
+                total_odds=ticket.total_odds,
+                stake_ngn=100.0,
+                stake_share=1.0,
+                legs=[],
+                bet_type="single",
+                placed=True,
+                ticket_id=f"t-{ticket.label}",
+                place_mode="live",
+                place_message="ok",
+            )
+            return out, {}
+
+        monkeypatch.setattr(
+            "tt_elite_bot.web.service.rebuild_tickets", fake_rebuild
+        )
+        monkeypatch.setattr(svc, "_process_qualify_ticket", fake_process)
+        monkeypatch.setattr(
+            svc,
+            "_ensure_verified_balance_for_placement",
+            lambda **_k: BalancePlacementDecision(
+                allowed=True,
+                needs_refresh=False,
+                code="",
+                customer_reason="",
+                admin_reason="",
+                freshness="fresh",
+                display_balance_ngn=10_000.0,
+                verified_balance_ngn=10_000.0,
+            ),
+        )
+
+        with customer_scope(OWNER_CUSTOMER_ID):
+            svc._confirm_live = True
+            svc.ledger.set_dashboard_setting("execution_mode", "live")
+            svc.ledger.set_dashboard_setting("live_confirmed", "1")
+            driver = MagicMock()
+            driver.read_balance_and_bets.return_value = MagicMock(
+                available_ngn=10_000.0,
+                open_bets=0,
+                raw_text="10000",
+                readable=True,
+                verified=True,
+                read_error=None,
+            )
+            # Kill-switch check must allow (enforce=True in mid-loop).
+            guards = MagicMock()
+            guards.check_kill_switch.return_value = MagicMock(
+                allowed=True, reasons=[]
+            )
+            settings = svc.effective_settings().model_copy(
+                update={"place_clean_singles": True, "min_acca_odds": 99.0}
+            )
+            _accas, _pending, _stakes, _codes, status, reason = (
+                svc._live_rebuild_place_loop(
+                    driver=driver,
+                    guards=guards,
+                    settings=settings,
+                    clean_legs=[singles[0].legs[0], singles[1].legs[0]],
+                    balance_ngn=10_000.0,
+                    open_bet_keys=set(),
+                    booking_codes=[],
+                )
+            )
+            assert place_calls == ["single-1"]
+            assert "paused" in reason.lower()
+            assert status == "QUALIFY"
+
+
+class TestOwnerReviewFlagsMigration:
+    def test_backfills_owner_only_and_is_idempotent(
+        self, tmp_path: Path
+    ) -> None:
+        db = tmp_path / "owner_flags.db"
+        conn = sqlite3.connect(db)
+        conn.row_factory = sqlite3.Row
+        apply_customer_lifecycle_v1(conn, db)
+        # Force owner into the unsafe live shape: active + admin, reviews off.
+        conn.execute(
+            """
+            UPDATE customers
+            SET state = ?, connection_ready = 1, stake_reviewed = 0,
+                guard_reviewed = 0, admin_activated = 1
+            WHERE customer_id = ?
+            """,
+            (STATE_ACTIVE, OWNER_CUSTOMER_ID),
+        )
+        # Non-owner with same shape must never be touched.
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            """
+            INSERT INTO customers(
+                customer_id, state, connection_ready, stake_reviewed,
+                guard_reviewed, admin_activated, paused_reason,
+                created_at, updated_at
+            ) VALUES (?, ?, 1, 0, 0, 1, NULL, ?, ?)
+            """,
+            ("cust_other", STATE_ACTIVE, now, now),
+        )
+        conn.commit()
+
+        # Clear migration marker so apply runs (lifecycle_v1 already applied).
+        conn.execute(
+            "DELETE FROM schema_migrations WHERE id = ?",
+            (OWNER_REVIEW_FLAGS_MIGRATION_ID,),
+        )
+        conn.commit()
+
+        result = apply_owner_review_flags_v1(conn, db)
+        assert result is not None
+        assert result["customer_id"] == OWNER_CUSTOMER_ID
+        assert result["before"]["stake_reviewed"] == 0
+        assert result["after"]["stake_reviewed"] == 1
+        owner = dict(
+            conn.execute(
+                "SELECT * FROM customers WHERE customer_id = ?",
+                (OWNER_CUSTOMER_ID,),
+            ).fetchone()
+        )
+        assert int(owner["stake_reviewed"]) == 1
+        assert int(owner["guard_reviewed"]) == 1
+        other = dict(
+            conn.execute(
+                "SELECT * FROM customers WHERE customer_id = ?",
+                ("cust_other",),
+            ).fetchone()
+        )
+        assert int(other["stake_reviewed"]) == 0
+        assert int(other["guard_reviewed"]) == 0
+        backups = list(tmp_path.glob("*.backup-owner-flags-*"))
+        assert backups
+
+        # Idempotent — second call is a no-op.
+        assert apply_owner_review_flags_v1(conn, db) is None
+        conn.close()
+
+    def test_ledger_init_records_system_audit(
+        self, tmp_path: Path
+    ) -> None:
+        from tt_elite_bot.ledger import Ledger
+
+        db = tmp_path / "audit_flags.db"
+        # Pre-create DB with customers table + unsafe owner row, then open Ledger.
+        conn = sqlite3.connect(db)
+        apply_customer_lifecycle_v1(conn, db)
+        conn.execute(
+            """
+            UPDATE customers
+            SET state = ?, connection_ready = 1, stake_reviewed = 0,
+                guard_reviewed = 0, admin_activated = 1
+            WHERE customer_id = ?
+            """,
+            (STATE_ACTIVE, OWNER_CUSTOMER_ID),
+        )
+        conn.execute(
+            "DELETE FROM schema_migrations WHERE id = ?",
+            (OWNER_REVIEW_FLAGS_MIGRATION_ID,),
+        )
+        conn.commit()
+        conn.close()
+
+        ledger = Ledger(db)
+        events = ledger.list_audit_events(
+            customer_id=OWNER_CUSTOMER_ID, limit=20
+        )
+        types = {e.get("event_type") for e in events}
+        assert "system.owner_review_flags_migration" in types
+        for e in events:
+            if e.get("event_type") != "system.owner_review_flags_migration":
+                continue
+            dump = json.dumps(e).lower()
+            assert "password" not in dump
+            assert "cookie" not in dump
+            payload = e.get("payload") or {}
+            assert payload.get("customer_id") == OWNER_CUSTOMER_ID
+
+
+class TestAdminUnknownCustomer404:
+    def test_reviews_and_lifecycle_404(self, app_bundle) -> None:
+        app, _store, svc, secret, _settings = app_bundle
+        client = TestClient(app)
+        r = client.get(
+            "/api/admin/customers/no_such_cust/lifecycle",
+            headers=_auth(secret, "admin_op", role=ROLE_ADMIN),
+        )
+        assert r.status_code == 404
+        r2 = client.post(
+            "/api/admin/customers/no_such_cust/reviews",
+            headers=_auth(secret, "admin_op", role=ROLE_ADMIN),
+            json={"stake_reviewed": True},
+        )
+        assert r2.status_code == 404
+        # Must not have created a pending row.
+        assert svc._lifecycle.get("no_such_cust") is None
+
+
+class TestPlacementAllowedGate:
+    def test_aging_balance_and_kill_switch_block(
+        self, app_bundle
+    ) -> None:
+        app, _store, svc, _secret, _settings = app_bundle
+        life = svc._lifecycle
+        life.set_state(OWNER_CUSTOMER_ID, STATE_ACTIVE)
+        life.set_flags(
+            OWNER_CUSTOMER_ID,
+            connection_ready=True,
+            stake_reviewed=True,
+            guard_reviewed=True,
+            admin_activated=True,
+        )
+        with customer_scope(OWNER_CUSTOMER_ID):
+            svc._confirm_live = True
+            svc.ledger.set_dashboard_setting("execution_mode", "live")
+            svc.ledger.set_dashboard_setting("live_confirmed", "1")
+            # Aging observation (45 minutes old).
+            aged = (
+                datetime.now(timezone.utc) - timedelta(minutes=45)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            svc._balance_ngn = 5000.0
+            svc._balance_observed_at = aged
+            svc.ledger.set_meta("balance_observed_at", aged)
+            ok, reasons = svc.evaluate_placement_allowed(OWNER_CUSTOMER_ID)
+            assert ok is False
+            assert any("aging" in r.lower() for r in reasons)
+
+            # Fresh balance but kill switch on.
+            fresh = datetime.now(timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
+            svc._balance_observed_at = fresh
+            svc.ledger.set_meta("balance_observed_at", fresh)
+            svc.ledger.activate_kill_switch("5 consecutive losses")
+            ok2, reasons2 = svc.evaluate_placement_allowed(OWNER_CUSTOMER_ID)
+            assert ok2 is False
+            assert any("kill" in r.lower() for r in reasons2)
+
+    def test_missing_customer_fail_closed(self, app_bundle) -> None:
+        _app, _store, svc, _secret, _settings = app_bundle
+        ok, reasons = svc.evaluate_placement_allowed("ghost_cust")
+        assert ok is False
+        assert reasons
+
+    def test_dry_run_mode_blocks_placement_allowed(
+        self, app_bundle
+    ) -> None:
+        _app, _store, svc, _secret, _settings = app_bundle
+        life = svc._lifecycle
+        life.set_state(OWNER_CUSTOMER_ID, STATE_ACTIVE)
+        life.set_flags(
+            OWNER_CUSTOMER_ID,
+            connection_ready=True,
+            stake_reviewed=True,
+            guard_reviewed=True,
+            admin_activated=True,
+        )
+        with customer_scope(OWNER_CUSTOMER_ID):
+            fresh = datetime.now(timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
+            svc._balance_ngn = 5000.0
+            svc._balance_observed_at = fresh
+            svc.ledger.set_meta("balance_observed_at", fresh)
+            svc.ledger.set_dashboard_setting("execution_mode", "dry_run")
+            svc.ledger.set_dashboard_setting("live_confirmed", "0")
+            ok, reasons = svc.evaluate_placement_allowed(OWNER_CUSTOMER_ID)
+            assert ok is False
+            assert any("live" in r.lower() for r in reasons)
+
+
+class TestRunnerRunOnceMocks:
+    def test_run_once_halts_when_paused_no_live_calls(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        settings = load_settings(
+            sqlite_path=tmp_path / "run2.db",
+            user_data_dir=tmp_path / ".browser_profile",
+            artifacts_dir=tmp_path / "artifacts",
+            mode=ExecutionMode.LIVE,
+            customer_id="cust_cli",
+            telegram_bot_token="",
+            telegram_commands_enabled=False,
+            site_timezone="America/Toronto",
+        )
+        life = CustomerLifecycleStore(settings.sqlite_path)
+        life.ensure_customer("cust_cli", state=STATE_PAUSED)
+        life.set_state("cust_cli", STATE_PAUSED, reason="test pause")
+
+        opened = {"driver": False}
+
+        class BoomDriver:
+            def __init__(self, *a, **k):
+                opened["driver"] = True
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        monkeypatch.setattr(
+            "tt_elite_bot.runner.SportyBetDriver", BoomDriver
+        )
+        runner = Runner(settings, confirm_live=True)
+        report = runner.run_once()
+        assert report.status == "HALT"
+        assert report.messages
+        assert "paused" in report.messages[0].lower()
+        assert opened["driver"] is False

@@ -454,9 +454,11 @@ def create_app(
         ctx: CustomerContext = Depends(require_admin),
     ) -> dict[str, Any]:
         request.state.customer = ctx
-        row = svc._lifecycle.get(customer_id) or svc._lifecycle.ensure_customer(
-            customer_id
-        )
+        row = svc._lifecycle.get(customer_id)
+        if row is None:
+            raise HTTPException(
+                status_code=404, detail=f"customer '{customer_id}' not found"
+            )
         payload = connection_status_public(row)
         _guard_payload(payload, svc, store)
         _audit_admin(
@@ -508,6 +510,10 @@ def create_app(
     ) -> dict[str, Any]:
         """Admin read of any customer's lifecycle snapshot."""
         request.state.customer = ctx
+        if svc._lifecycle.get(customer_id) is None:
+            raise HTTPException(
+                status_code=404, detail=f"customer '{customer_id}' not found"
+            )
         payload = svc.lifecycle_snapshot(customer_id)
         _guard_payload(payload, svc, store)
         _audit_admin(
@@ -529,7 +535,8 @@ def create_app(
         Admin-only review flag updates (connection / stake / Guard).
 
         Never sets ``admin_activated`` — that requires ``/activate``.
-        Never starts a scan or places a bet.
+        Never changes lifecycle state (paused stays paused).
+        Never starts a scan or places a bet. Unknown customer → 404.
         """
         request.state.customer = ctx
         if (
@@ -541,9 +548,11 @@ def create_app(
                 status_code=400,
                 detail="at least one review flag must be provided",
             )
-        before = svc._lifecycle.get(customer_id) or svc._lifecycle.ensure_customer(
-            customer_id
-        )
+        before = svc._lifecycle.get(customer_id)
+        if before is None:
+            raise HTTPException(
+                status_code=404, detail=f"customer '{customer_id}' not found"
+            )
         row = svc._lifecycle.set_flags(
             customer_id,
             connection_ready=body.connection_ready,

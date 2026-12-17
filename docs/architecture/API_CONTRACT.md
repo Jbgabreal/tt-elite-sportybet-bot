@@ -122,6 +122,35 @@ query / header never select another customer. **401** invalid/missing token;
 See `docs/AUTH_ADMIN.md` — distinguishes connection pending, connected+paused,
 connected+active, disconnected, disabled, and data unavailable.
 
+### `placement_allowed` (shared gate)
+
+`GET /api/lifecycle` and admin lifecycle use
+`DashboardService.evaluate_placement_allowed` — the same helper consulted by
+live auto-place entry / mid-ticket rechecks (without a SportyBet refresh).
+
+**Included (must all pass):**
+
+| Check | Fail-closed behavior |
+|---|---|
+| Lifecycle | Missing row, non-`active`, or incomplete activation flags → false |
+| Live mode | Requires `execution_mode=live` + `live_confirmed` |
+| Kill switch / 5R | Active kill switch → false |
+| Balance | Persisted balance block, missing observation, or freshness ≠ `fresh` (`aging` included) → false |
+
+**Not included (still enforced only on the place path):**
+
+- Daily stake / loss caps and profit-target halt (`Guardrails.check_daily_caps` / preflight)
+- SportyBet account / daily bet limit fingerprint
+- Duplicate locks, open-bet conflicts, kickoff buffer / too-close
+- Auto-place infrastructure pause (`auto_place_paused`)
+- Driver balance refresh under the browser lock (lifecycle is advisory on
+  **cached** freshness only — an aging observation stays false until a
+  successful refresh updates the cache)
+- Manual dry-run booking-code paths that intentionally skip the live gate
+
+Admin `GET/POST …/customers/{id}` for an unknown id returns **404** (reviews
+never insert a pending row; lifecycle GET never returns null-shaped 200).
+
 ---
 
 ## Migration notes (API consumers)

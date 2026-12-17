@@ -18,6 +18,7 @@ from tt_elite_bot.customer import OWNER_CUSTOMER_ID, validate_customer_id
 logger = logging.getLogger(__name__)
 
 MIGRATION_ID = "customer_lifecycle_v1"
+OWNER_REVIEW_FLAGS_MIGRATION_ID = "owner_review_flags_v1"
 
 STATE_PENDING = "pending"
 STATE_ACTIVE = "active"
@@ -216,6 +217,118 @@ def apply_customer_lifecycle_v1(conn: sqlite3.Connection, db_path: Path) -> bool
     return True
 
 
+def _owner_review_flags_migration_applied(conn: sqlite3.Connection) -> bool:
+    if not _table_exists(conn, "schema_migrations"):
+        return False
+    row = conn.execute(
+        "SELECT 1 FROM schema_migrations WHERE id = ?",
+        (OWNER_REVIEW_FLAGS_MIGRATION_ID,),
+    ).fetchone()
+    return row is not None
+
+
+def apply_owner_review_flags_v1(
+    conn: sqlite3.Connection, db_path: Path
+) -> Optional[dict[str, Any]]:
+    """
+    Idempotent: for the owner row only, if ``state=active`` and
+    ``admin_activated=1``, set ``stake_reviewed`` / ``guard_reviewed`` to 1
+    when they are 0 so live owner placement is not blocked by the new
+    prerequisite check.
+
+    Takes a ``.backup-owner-flags-*`` copy when it will mutate. Never touches
+    non-owner customers. Returns a small audit dict when flags changed, else
+    None. Logs only customer_id and flag values (no secrets).
+    """
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            id TEXT PRIMARY KEY,
+            applied_at TEXT NOT NULL
+        )
+        """
+    )
+    apply_customer_lifecycle_v1(conn, db_path)
+    if _owner_review_flags_migration_applied(conn):
+        return None
+    if not _table_exists(conn, "customers"):
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations(id, applied_at) VALUES (?, ?)",
+            (OWNER_REVIEW_FLAGS_MIGRATION_ID, _utc_now()),
+        )
+        return None
+
+    row = conn.execute(
+        "SELECT * FROM customers WHERE customer_id = ?",
+        (OWNER_CUSTOMER_ID,),
+    ).fetchone()
+    if row is None:
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations(id, applied_at) VALUES (?, ?)",
+            (OWNER_REVIEW_FLAGS_MIGRATION_ID, _utc_now()),
+        )
+        return None
+
+    state = str(row["state"] or "")
+    admin_act = int(row["admin_activated"] or 0)
+    stake = int(row["stake_reviewed"] or 0)
+    guard = int(row["guard_reviewed"] or 0)
+    changed = False
+    if state == STATE_ACTIVE and admin_act == 1 and (stake == 0 or guard == 0):
+        # Backup before mutating owner flags. Prefer commit + file copy —
+        # sqlite3 Connection.backup() can deadlock under Ledger._init_db's
+        # open write transaction (same rationale as lifecycle backup).
+        path = Path(db_path)
+        if path.is_file():
+            try:
+                conn.commit()
+            except Exception:
+                logger.exception("Owner-flags pre-backup commit failed")
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+            dest = path.with_name(f"{path.name}.backup-owner-flags-{stamp}")
+            n = 0
+            while dest.exists():
+                n += 1
+                dest = path.with_name(
+                    f"{path.name}.backup-owner-flags-{stamp}-{n}"
+                )
+            import shutil
+
+            shutil.copy2(path, dest)
+            logger.info("Owner-flags DB backup written to %s", dest.name)
+        now = _utc_now()
+        conn.execute(
+            """
+            UPDATE customers
+            SET stake_reviewed = 1, guard_reviewed = 1, updated_at = ?
+            WHERE customer_id = ?
+            """,
+            (now, OWNER_CUSTOMER_ID),
+        )
+        changed = True
+        logger.info(
+            "Owner review-flags migration: customer_id=%s "
+            "stake_reviewed %s→1 guard_reviewed %s→1",
+            OWNER_CUSTOMER_ID,
+            stake,
+            guard,
+        )
+
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_migrations(id, applied_at) VALUES (?, ?)",
+        (OWNER_REVIEW_FLAGS_MIGRATION_ID, _utc_now()),
+    )
+    if not changed:
+        return None
+    return {
+        "customer_id": OWNER_CUSTOMER_ID,
+        "before": {"stake_reviewed": stake, "guard_reviewed": guard},
+        "after": {"stake_reviewed": 1, "guard_reviewed": 1},
+        "state": state,
+        "admin_activated": admin_act,
+    }
+
+
 def _ensure_owner_row(conn: sqlite3.Connection) -> None:
     """
     Insert owner as ``active`` only when no customers row exists.
@@ -360,30 +473,21 @@ class CustomerLifecycleStore:
                 if paused_reason is not None
                 else row["paused_reason"]
             )
-            # Auto-promote to active only when all gates cleared and not disabled.
+            # Flags only — never change lifecycle state here. Only
+            # ``activate_customer`` (via /activate with confirm=true) may move
+            # a customer to ``active``. Clearing flags while active does not
+            # auto-pause; admins must call /pause explicitly.
             state = str(row["state"])
-            if state not in {STATE_DISABLED, STATE_DISCONNECTED}:
-                if conn_ready and stake and guard and activated:
-                    state = STATE_ACTIVE
-                elif state == STATE_ACTIVE and not (
-                    conn_ready and stake and guard and activated
-                ):
-                    state = STATE_PAUSED
-                elif state == STATE_PENDING and not (
-                    conn_ready and stake and guard and activated
-                ):
-                    state = STATE_PENDING
             now = _utc_now()
             conn.execute(
                 """
                 UPDATE customers
-                SET state = ?, connection_ready = ?, stake_reviewed = ?,
+                SET connection_ready = ?, stake_reviewed = ?,
                     guard_reviewed = ?, admin_activated = ?, paused_reason = ?,
                     updated_at = ?
                 WHERE customer_id = ?
                 """,
                 (
-                    state,
                     conn_ready,
                     stake,
                     guard,
@@ -404,6 +508,7 @@ class CustomerLifecycleStore:
         state: str,
         *,
         reason: Optional[str] = None,
+        clear_admin_activated: bool = False,
     ) -> dict[str, Any]:
         cid = validate_customer_id(customer_id)
         if state not in LIFECYCLE_STATES:
@@ -427,7 +532,18 @@ class CustomerLifecycleStore:
                     """
                     UPDATE customers
                     SET connection_ready = 1, stake_reviewed = 1,
-                        guard_reviewed = 1, admin_activated = 1, updated_at = ?
+                        guard_reviewed = 1, admin_activated = 1,
+                        paused_reason = NULL, updated_at = ?
+                    WHERE customer_id = ?
+                    """,
+                    (now, cid),
+                )
+            elif clear_admin_activated or state == STATE_PAUSED:
+                # Pause requires a fresh confirmed /activate to resume.
+                conn.execute(
+                    """
+                    UPDATE customers
+                    SET admin_activated = 0, updated_at = ?
                     WHERE customer_id = ?
                     """,
                     (now, cid),
@@ -438,16 +554,17 @@ class CustomerLifecycleStore:
             return dict(row)
 
     def placement_allowed(self, customer_id: str) -> tuple[bool, str]:
-        """Return (allowed, reason). Missing non-owner customers are pending."""
+        """
+        Return (allowed, reason) for lifecycle prerequisites only.
+
+        Missing customer rows fail closed (including owner if somehow absent —
+        callers should run migrations first). Does not check kill switch,
+        live mode, or balance — use ``DashboardService.evaluate_placement_allowed``.
+        """
         cid = validate_customer_id(customer_id)
         row = self.get(cid)
         if row is None:
-            if cid == OWNER_CUSTOMER_ID:
-                # Should not happen after migrate; allow fail-open for owner only
-                # by ensuring row.
-                self.ensure_customer(OWNER_CUSTOMER_ID, state=STATE_ACTIVE)
-                return True, ""
-            return False, f"customer {cid} is pending (not provisioned)"
+            return False, f"customer {cid} lifecycle data unavailable"
         state = str(row.get("state") or STATE_PENDING)
         if state not in PLACEMENT_ALLOWED_STATES:
             return False, f"customer lifecycle state '{state}' blocks placement"
@@ -468,12 +585,15 @@ class CustomerLifecycleStore:
         Evaluate activation prerequisites without mutating state.
 
         Returns ``(ok, rejection_code_or_empty, detail)``.
+        Does not create a customer row — unknown ids return INVALID_CUSTOMER.
         """
         try:
             cid = validate_customer_id(customer_id)
         except Exception:
             return False, REJECT_INVALID_CUSTOMER, {"customer_id": customer_id}
-        row = self.get(cid) or self.ensure_customer(cid)
+        row = self.get(cid)
+        if row is None:
+            return False, REJECT_INVALID_CUSTOMER, {"customer_id": cid}
         detail = {
             "customer_id": cid,
             "lifecycle_state": row.get("state"),

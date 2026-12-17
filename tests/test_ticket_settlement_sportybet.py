@@ -46,11 +46,13 @@ def _site_now(settings: Settings | None = None) -> datetime:
 
 
 def _past(hours: float = 2.0, settings: Settings | None = None) -> str:
-    return (_site_now(settings) - timedelta(hours=hours)).strftime("%H:%M")
+    """Absolute ISO kickoff — clock-only HH:MM is ambiguous near midnight."""
+    return (_site_now(settings) - timedelta(hours=hours)).isoformat()
 
 
 def _future(hours: float = 3.0, settings: Settings | None = None) -> str:
-    return (_site_now(settings) + timedelta(hours=hours)).strftime("%H:%M")
+    """Absolute ISO kickoff — clock-only HH:MM is ambiguous near midnight."""
+    return (_site_now(settings) + timedelta(hours=hours)).isoformat()
 
 
 def _placed_iso(hint: str = "15/12/2026 12:05") -> str:

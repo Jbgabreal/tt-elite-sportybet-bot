@@ -386,23 +386,108 @@ class DashboardService:
         ok, reason = self._lifecycle.placement_allowed(self.customer_id)
         return None if ok else reason
 
+    def evaluate_placement_allowed(
+        self,
+        customer_id: Optional[str] = None,
+        *,
+        include_balance: bool = True,
+    ) -> tuple[bool, list[str]]:
+        """
+        Shared live-placement gate (lifecycle response + place/auto-place).
+
+        Fail-closed. Checks, in order:
+        1. Lifecycle row present, ``active``, and all four activation flags
+        2. Live dual-confirm (``execution_mode=live`` + ``live_confirmed``)
+        3. Kill switch / 5R halt
+        4. When ``include_balance``: persisted balance block + cached freshness
+           must be ``fresh`` with a readable observation (aging → false;
+           never refreshes SportyBet)
+
+        Does not check daily stake/loss caps, SportyBet account limits,
+        duplicate locks, kickoff buffers, or auto-place infra pause — see
+        ``docs/architecture/API_CONTRACT.md``.
+        """
+        cid = (customer_id or self.customer_id or "").strip() or self.customer_id
+        reasons: list[str] = []
+        life_ok, life_reason = self._lifecycle.placement_allowed(cid)
+        if not life_ok:
+            reasons.append(life_reason)
+
+        freshness = "unavailable"
+        observed: Optional[str] = None
+        last_hist: Optional[str] = None
+        with customer_scope(cid):
+            settings_view = self.get_settings()
+            live_mode = (
+                settings_view.execution_mode == "live"
+                and bool(settings_view.live_confirmed)
+            )
+            if not live_mode:
+                reasons.append(
+                    "live auto-place not enabled "
+                    "(execution_mode=live + confirmed required)"
+                )
+            settings = self.effective_settings()
+            guards = Guardrails(settings, self.ledger)
+            ks = guards.check_kill_switch(enforce=True)
+            if not ks.allowed:
+                reasons.append(
+                    ks.reasons[0] if ks.reasons else "kill switch active"
+                )
+
+            freshness, _age = self._balance_freshness(settings=settings)
+            observed = self._balance_observed_at or self.ledger.get_meta(
+                "balance_observed_at"
+            )
+            last_hist = self.ledger.get_meta("last_history_read_at")
+            bal_block = self._placement_block_public()
+            balance_ngn = self._balance_ngn
+
+            if include_balance:
+                if bal_block.get("placement_blocked"):
+                    reasons.append(
+                        str(
+                            bal_block.get("balance_block_admin_reason")
+                            or bal_block.get("balance_block_customer_reason")
+                            or "balance placement blocked"
+                        )
+                    )
+                # Aging requires a fresh refresh before placement (fail-closed).
+                if (
+                    balance_ngn is None
+                    or not observed
+                    or freshness != "fresh"
+                ):
+                    reasons.append(
+                        f"balance freshness '{freshness}' blocks placement "
+                        "(fail-closed)"
+                    )
+
+        # Stash freshness metadata for lifecycle_snapshot callers.
+        self._last_placement_eval_meta = {
+            "balance_observed_at": observed,
+            "balance_freshness": freshness,
+            "last_history_read_at": last_hist,
+        }
+        return (not reasons), reasons
+
     def lifecycle_snapshot(
         self, customer_id: Optional[str] = None
     ) -> dict[str, Any]:
         """
         Build a Wagerly lifecycle payload for ``customer_id`` (default: self).
 
-        ``placement_allowed`` is fail-closed: lifecycle active + Guard flags +
-        no balance placement block + readable non-stale balance observation.
-        Never triggers a scan or bet.
+        ``placement_allowed`` uses :meth:`evaluate_placement_allowed` (same
+        live gate as place/auto-place, cached balance only). Never triggers a
+        scan or bet. Missing rows stay missing (no ensure) — callers that need
+        a 404 must check before calling.
         """
         from tt_elite_bot.customer_lifecycle import build_lifecycle_payload
 
         cid = (customer_id or self.customer_id or "").strip() or self.customer_id
         row = self._lifecycle.get(cid)
         if row is None and cid == self.customer_id:
-            # Provision pending row for known customers on first read.
-            from tt_elite_bot.customer import OWNER_CUSTOMER_ID
+            # Provision pending/active row for the authenticated self only.
             from tt_elite_bot.customer_lifecycle import STATE_ACTIVE, STATE_PENDING
 
             row = self._lifecycle.ensure_customer(
@@ -410,39 +495,11 @@ class DashboardService:
                 state=STATE_ACTIVE if cid == OWNER_CUSTOMER_ID else STATE_PENDING,
             )
 
-        life_ok, life_reason = self._lifecycle.placement_allowed(cid)
-        block_reasons: list[str] = []
-        if not life_ok:
-            block_reasons.append(life_reason)
-
-        # Balance fail-closed (cached; do not refresh SportyBet here).
-        with customer_scope(cid):
-            freshness, _age = self._balance_freshness()
-            observed = self._balance_observed_at or self.ledger.get_meta(
-                "balance_observed_at"
-            )
-            bal_block = self._placement_block_public()
-            last_hist = self.ledger.get_meta("last_history_read_at")
-            balance_ngn = self._balance_ngn
-
-        if bal_block.get("placement_blocked"):
-            block_reasons.append(
-                str(
-                    bal_block.get("balance_block_admin_reason")
-                    or bal_block.get("balance_block_customer_reason")
-                    or "balance placement blocked"
-                )
-            )
-        # Fail-closed: missing/unreadable/stale balance never allows placement.
-        if balance_ngn is None or not observed or freshness in {
-            "stale",
-            "unavailable",
-        }:
-            block_reasons.append(
-                f"balance freshness '{freshness}' blocks placement (fail-closed)"
-            )
-
-        placement_ok = not block_reasons
+        placement_ok, block_reasons = self.evaluate_placement_allowed(cid)
+        meta = getattr(self, "_last_placement_eval_meta", {}) or {}
+        observed = meta.get("balance_observed_at")
+        freshness = str(meta.get("balance_freshness") or "unavailable")
+        last_hist = meta.get("last_history_read_at")
 
         last_engine = None
         for candidate in (observed, last_hist):
@@ -1679,13 +1736,9 @@ class DashboardService:
         return out
 
     def _is_live_auto_place(self) -> bool:
-        settings = self.get_settings()
-        if not (
-            settings.execution_mode == "live" and bool(settings.live_confirmed)
-        ):
-            return False
-        # Lifecycle must allow placement (disabled/disconnected/paused block).
-        return self.assert_placement_lifecycle_allowed() is None
+        """True when live dual-confirm + lifecycle + kill switch allow place."""
+        ok, _reasons = self.evaluate_placement_allowed(include_balance=False)
+        return ok
 
     def _best_effort_clear_slip(self, driver: Any, *, context: str) -> None:
         try:
@@ -2656,6 +2709,22 @@ class DashboardService:
                         )
                     )
                     break
+                # Mid-loop gate (runner.py:158): lifecycle + kill switch.
+                # Already-placed tickets are never re-clicked.
+                life_block = self.assert_placement_lifecycle_allowed()
+                if life_block:
+                    last_reason = life_block
+                    status = "PASS"
+                    break
+                ks_mid = guards.check_kill_switch(enforce=True)
+                if not ks_mid.allowed:
+                    last_reason = (
+                        ks_mid.reasons[0]
+                        if ks_mid.reasons
+                        else "kill switch active"
+                    )
+                    status = "PASS"
+                    break
                 bal = _refresh_balance_for_place()
                 if bal is None:
                     block = self._placement_block_public()
@@ -2732,6 +2801,20 @@ class DashboardService:
                     )
                 break
             ticket = tickets[0]
+            life_block = self.assert_placement_lifecycle_allowed()
+            if life_block:
+                last_reason = life_block
+                status = "PASS"
+                break
+            ks_mid = guards.check_kill_switch(enforce=True)
+            if not ks_mid.allowed:
+                last_reason = (
+                    ks_mid.reasons[0]
+                    if ks_mid.reasons
+                    else "kill switch active"
+                )
+                status = "PASS"
+                break
             bal = _refresh_balance_for_place()
             if bal is None:
                 block = self._placement_block_public()
@@ -2783,10 +2866,26 @@ class DashboardService:
         if placed_any:
             status = "QUALIFY"
             n_ok = sum(1 for a in placed_out if a.placed)
-            last_reason = (
+            summary = (
                 f"LIVE placed {n_ok}/{len(placed_out)} ticket(s) "
                 f"(singles then accas)"
             )
+            # Preserve mid-loop stop reason (admin pause / KS / lifecycle).
+            stop = (last_reason or "").strip()
+            stop_l = stop.lower()
+            if stop and any(
+                key in stop_l
+                for key in (
+                    "paused",
+                    "placement blocked",
+                    "kill switch",
+                    "lifecycle",
+                    "auto-placement paused",
+                )
+            ):
+                last_reason = f"{summary}; stopped early: {stop}"
+            else:
+                last_reason = summary
         elif placed_out:
             status = "PASS"
             last_reason = last_reason or "No tickets placed this scan"
