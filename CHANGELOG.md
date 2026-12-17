@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added — auditor JWT for scheduled settle / reads
+
+- `role=auditor` in the Wagerly HS256 scheme: owner-scoped GET reads
+  (`status`, `summary`, `history`, `activity`, `lifecycle`, `leg-stats`) plus
+  `POST /api/outcomes/settle` only; all other routes → 403.
+- CLI `python -m tt_elite_bot.auditor_token` mints a 5-minute single-use JWT to
+  stdout (never logged / never written to disk by the CLI). Windows `curl.exe`
+  uses an in-memory `for /f` pipe (no temp file); run from the repo folder.
+- Verify rejects auditor tokens with `exp − iat` > 300s (not only mint clamp).
+- Settle records audit `actor=auditor` + `jti` (not the raw token).
+- Localhost owner GET fallback unchanged; settle still requires a bearer.
+
 ### Added — activation sync & non-owner isolation (UQ-053 / UQ-054)
 
 - `GET /api/lifecycle` — authenticated customer reads own lifecycle / sync snapshot.

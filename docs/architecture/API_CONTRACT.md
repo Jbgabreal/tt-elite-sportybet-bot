@@ -97,10 +97,12 @@ All of the above send `X-TT-Elite-API-Legacy: 1` except where noted.
 ## Lifecycle & activation (Wagerly)
 
 Auth rules match `docs/AUTH_ADMIN.md`: HS256 JWT (`iss`, `aud`, `customer_id`,
-`role`, `iat`, `exp`, `jti`, `kid` header); 15-minute max TTL; single-use `jti`.
-`customer_id` is taken **only** from the token (or admin path `{id}`). Body /
-query / header never select another customer. **401** invalid/missing token;
-**403** wrong scope or non-admin on `/api/admin/*`.
+`role`, `iat`, `exp`, `jti`, `kid` header); 15-minute max TTL (auditor mint
+uses **5 minutes**); single-use `jti`. `customer_id` is taken **only** from
+the token (or admin path `{id}`). Body / query / header never select another
+customer. **401** invalid/missing/expired/replayed/wrong-signature token;
+**403** wrong scope, non-admin on `/api/admin/*`, or auditor outside its
+allowlist.
 
 | Method | Path | Auth | Notes |
 |---|---|---|---|
@@ -150,6 +152,21 @@ live auto-place entry / mid-ticket rechecks (without a SportyBet refresh).
 
 Admin `GET/POST …/customers/{id}` for an unknown id returns **404** (reviews
 never insert a pending row; lifecycle GET never returns null-shaped 200).
+
+### Auditor role (`role=auditor`)
+
+Local CLI: `python -m tt_elite_bot.auditor_token` (stdout JWT only). Owner
+`customer_id` only. Does not reopen unauthenticated routes.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/api/status` · `/api/summary` · `/api/history` · `/api/activity` · `/api/lifecycle` · `/api/leg-stats` | Owner data |
+| POST | `/api/outcomes/settle` | Same settle path as owner; audit `actor=auditor` + `jti` |
+
+All other `/api/*` → **403**. Mint **one JWT per request** (single-use `jti`).
+Auditor `exp − iat` must be ≤ **300s** at verify (not only at mint). Windows
+`curl.exe` sequence (no temp file; run from repo folder): see
+`docs/AUTH_ADMIN.md` (Auditor token).
 
 ---
 

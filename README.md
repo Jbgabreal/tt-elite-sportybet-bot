@@ -200,6 +200,7 @@ python -m tt_elite_bot --inspect-selectors [--headed]
 python -m tt_elite_bot --confirm-live   REM only with MODE=live
 python -m tt_elite_bot --reset-kill-switch
 python -m tt_elite_bot -v --once
+python -m tt_elite_bot.auditor_token
 ```
 
 Windows helper: `start-dashboard.bat` → `.venv\Scripts\python.exe -m tt_elite_bot --web`.
@@ -207,6 +208,33 @@ Windows helper: `start-dashboard.bat` → `.venv\Scripts\python.exe -m tt_elite_
 Entry points: `python -m tt_elite_bot` or `tt-elite-bot` (after `pip install -e .`).
 
 Screenshots land in `artifacts/`. SQLite DB defaults to `data/tt_elite.db`.
+
+### Auditor token (scheduled settle on Windows)
+
+After `#49` auth, `POST /api/outcomes/settle` needs a bearer. Mint a **5-minute,
+single-use** auditor JWT (owner reads + settle only) with the engine HMAC keys.
+Full allowlist and security notes: `docs/AUTH_ADMIN.md` / `docs/architecture/API_CONTRACT.md`.
+
+**Mint one token per HTTP call** (`jti` cannot be reused). Do **not** redirect
+the token to a temp file. Run from the **repo folder** (`.env` / `data/` are
+cwd-relative). In a `.bat` use `%%A`; at an interactive `cmd.exe` prompt use
+`%A`; from PowerShell use `cmd /c "..."`.
+
+Settle (`.bat`):
+
+```bat
+cd /d C:\path\to\tt-elite-sportybet-bot
+for /f "usebackq delims=" %%A in (`".venv\Scripts\python.exe" -m tt_elite_bot.auditor_token`) do @curl.exe -sS -X POST "http://127.0.0.1:8000/api/outcomes/settle" -H "Authorization: Bearer %%A"
+```
+
+GET read (`.bat`):
+
+```bat
+cd /d C:\path\to\tt-elite-sportybet-bot
+for /f "usebackq delims=" %%A in (`".venv\Scripts\python.exe" -m tt_elite_bot.auditor_token`) do @curl.exe -sS "http://127.0.0.1:8000/api/status" -H "Authorization: Bearer %%A"
+```
+
+Requires `WAGERLY_JWT_KEYS` or `.tt_elite_secrets.json` (`jwt_keys`) next to the DB.
 
 ---
 
@@ -227,6 +255,7 @@ Coverage includes odds bans, continuous 1.45–1.99 band (hard 2.00+ cap), negat
 ```
 tt_elite_bot/
   cli.py              CLI (--web dashboard launcher)
+  auditor_token.py    Mint single-use auditor JWT (stdout)
   runner.py           Orchestration loop
   config.py           pydantic-settings
   strategy.py         Filters + acca builder

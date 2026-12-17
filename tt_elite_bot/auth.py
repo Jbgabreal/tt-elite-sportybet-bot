@@ -29,6 +29,7 @@ from tt_elite_bot.customer import (
 )
 from tt_elite_bot.jwt_auth import (
     ROLE_ADMIN,
+    ROLE_AUDITOR,
     TokenAuthError,
     WagerlyTokenVerifier,
     load_jwt_keys,
@@ -54,6 +55,27 @@ LOCALHOST_OWNER_READ_PREFIXES = (
     "/api/lifecycle",
 )
 
+# Auditor JWT: owner-scoped read GETs + settle POST only. Everything else → 403.
+# Exact path match (no admin, no placement, no settings/scan mutations).
+AUDITOR_ALLOWED_EXACT: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("GET", "/api/status"),
+        ("HEAD", "/api/status"),
+        ("GET", "/api/summary"),
+        ("HEAD", "/api/summary"),
+        ("GET", "/api/history"),
+        ("HEAD", "/api/history"),
+        ("GET", "/api/activity"),
+        ("HEAD", "/api/activity"),
+        ("GET", "/api/lifecycle"),
+        ("HEAD", "/api/lifecycle"),
+        # Outcomes / settlement reads (leg-stats + history already cover PnL).
+        ("GET", "/api/leg-stats"),
+        ("HEAD", "/api/leg-stats"),
+        ("POST", "/api/outcomes/settle"),
+    }
+)
+
 
 class AuthStoreError(RuntimeError):
     """Auth store unreadable or corrupt — refuse to silently recreate."""
@@ -65,6 +87,11 @@ class CustomerContext:
     via: str  # bearer | jwt | localhost_get | internal
     is_admin: bool = False
     role: str = "customer"
+    jti: Optional[str] = None
+
+    @property
+    def is_auditor(self) -> bool:
+        return self.role == ROLE_AUDITOR
 
 
 class AuthStore:
@@ -238,6 +265,7 @@ def resolve_customer_context(
         via = "bearer"
         is_admin = False
         role = "customer"
+        jti: Optional[str] = None
         if not cid and verifier is not None and verifier.enabled:
             try:
                 verified = verifier.verify(bearer)
@@ -247,6 +275,7 @@ def resolve_customer_context(
             via = "jwt"
             is_admin = verified.role == ROLE_ADMIN
             role = verified.role
+            jti = verified.jti
         if not cid:
             raise HTTPException(status_code=401, detail="invalid or unknown token")
         try:
@@ -259,7 +288,11 @@ def resolve_customer_context(
         except CustomerIdentityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         return CustomerContext(
-            customer_id=cid, via=via, is_admin=is_admin, role=role
+            customer_id=cid,
+            via=via,
+            is_admin=is_admin,
+            role=role,
+            jti=jti,
         )
 
     # No bearer: optional localhost read-only GET as owner.
@@ -302,6 +335,41 @@ def resolve_customer_context(
     raise HTTPException(status_code=401, detail="Authorization required")
 
 
+def auditor_route_allowed(method: str, path: str) -> bool:
+    """True when an auditor JWT may call ``method path``."""
+    m = (method or "GET").upper()
+    p = (path or "").rstrip("/") or path
+    if (m, p) in AUDITOR_ALLOWED_EXACT:
+        return True
+    # Exact table uses paths without trailing slash; accept trailing slash too.
+    if p.endswith("/") and (m, p[:-1]) in AUDITOR_ALLOWED_EXACT:
+        return True
+    return False
+
+
+def enforce_auditor_scope(ctx: CustomerContext, request: Request) -> None:
+    """
+    Auditor tokens are owner-data-only and limited to the allowlist.
+
+    Violations → 403 (authenticated but wrong scope). Invalid/expired tokens
+    are already 401 from verify.
+    """
+    if not ctx.is_auditor:
+        return
+    if ctx.customer_id != OWNER_CUSTOMER_ID:
+        raise HTTPException(
+            status_code=403,
+            detail="auditor token is restricted to owner customer_id",
+        )
+    method = (request.method or "GET").upper()
+    path = request.url.path or ""
+    if not auditor_route_allowed(method, path):
+        raise HTTPException(
+            status_code=403,
+            detail="auditor role not permitted for this endpoint",
+        )
+
+
 def require_customer(
     request: Request,
     authorization: Optional[str] = Header(default=None),
@@ -326,6 +394,8 @@ def require_customer(
     path = request.url.path or ""
     if path.startswith("/api/admin") and not ctx.is_admin:
         raise HTTPException(status_code=403, detail="admin role required")
+    # Auditor: tight allowlist (reads + outcomes settle); never admin.
+    enforce_auditor_scope(ctx, request)
     request.state.customer = ctx
     return ctx
 
@@ -340,6 +410,8 @@ def require_admin(
         authorization=authorization,
         x_tt_elite_customer=x_tt_elite_customer,
     )
+    if ctx.is_auditor:
+        raise HTTPException(status_code=403, detail="admin role required")
     if not ctx.is_admin:
         raise HTTPException(status_code=403, detail="admin role required")
     return ctx

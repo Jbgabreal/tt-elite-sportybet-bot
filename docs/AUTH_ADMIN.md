@@ -13,6 +13,9 @@ JWT claims required: `iss`, `aud`, `customer_id`, `role`, `exp`, `iat`, `jti`.
   and replayed (`jti`) tokens are rejected with **401**.
 - Scope violations return **403**.
 - Admin role (`role=admin`) unlocks `/api/admin/*` only.
+- Auditor role (`role=auditor`) is a tightly scoped local mint for the
+  scheduled settle/read routine (owner data only). See **Auditor token**
+  below.
 
 ### Token lifetime
 
@@ -22,21 +25,23 @@ expired.
 
 ### `jti` replay (single-use)
 
-Each `jti` is **single-use**. Wagerly must mint **one fresh token per HTTP
-request** to the engine (do not reuse a JWT across calls).
+Each `jti` is **single-use**. Wagerly (and the auditor CLI) must mint **one
+fresh token per HTTP request** to the engine (do not reuse a JWT across calls).
 
 The replay cache is **in-process memory** and is lost on dashboard restart.
-That is acceptable only because tokens are short-lived (≤15 minutes by
-default): after a restart, a stolen pre-restart token is either expired or
-within the short TTL window. Do not raise the max TTL without revisiting this
-assumption.
+After a restart, a previously used `jti` can succeed again until the token
+expires within its TTL (same #49 trade-off). That is acceptable only because
+tokens are short-lived (customer/admin ≤15 minutes by default; auditor ≤5
+minutes). Do not raise the max TTL without revisiting this assumption.
 
 ## Owner localhost fallback
 
 `ALLOW_LOCALHOST_OWNER_FALLBACK` (default **true**) keeps the current owner
 install behaviour:
 
-- Dashboard HTML on localhost injects the owner bearer token.
+- Dashboard HTML on localhost (`GET /`) embeds the owner bearer token for
+  `dashboard.js` writes, regardless of any other bearer presented — this
+  predates the auditor role and is separate from `/api/*` auth.
 - Unauthenticated localhost GETs of `/api/status`, `/api/summary`, `/api/history`
   (and a few other read paths) still return 200 as owner.
 - Writes still require a bearer token.
@@ -89,6 +94,82 @@ purpose after rotating the owner token.
 
 Never log or commit signing secrets. API responses and logs run through a
 recursive redactor (tokens, cookies, passwords, profile paths).
+
+## Auditor token (scheduled settle / reads)
+
+Local CLI mint for Bukola’s PC audit routine. Uses the **same** engine HMAC
+keys (`WAGERLY_JWT_KEYS` / `.tt_elite_secrets.json`). Does **not** reopen any
+unauthenticated route.
+
+| Claim | Value |
+|---|---|
+| `role` | `auditor` |
+| `customer_id` | `owner` only |
+| TTL | **5 minutes** (`exp − iat` ≤ 300) — enforced at **mint and verify** |
+| `jti` | unique per mint; **single-use** (replay → 401) |
+
+### Allowed endpoints
+
+| Method | Path |
+|---|---|
+| GET | `/api/status`, `/api/summary`, `/api/history`, `/api/activity`, `/api/lifecycle`, `/api/leg-stats` |
+| POST | `/api/outcomes/settle` |
+
+Everything else (placement, scans, settings, kill switch, admin, activation,
+pause, reviews, ticket settle, telegram, login/refresh) → **403**.
+
+`POST /api/outcomes/settle` behaves like the owner settle path (fail-closed;
+no placement). An audit event `auditor.outcomes_settle` records
+`actor=auditor` and the `jti` — never the raw JWT.
+
+### Mint CLI
+
+```bat
+python -m tt_elite_bot.auditor_token
+```
+
+Writes the raw JWT to **stdout only** (never logs it, never writes it to disk
+or the activity log). Errors go to stderr.
+
+### Windows `curl.exe` sequence (no temp file; one fresh token per request)
+
+`jti` is single-use — mint again for every HTTP call. Run these from the
+**repo folder**: settings load `.env` and default `data/` relative to the
+current working directory (`config.py`).
+
+In a `.bat` file use `%%A`. At an interactive `cmd.exe` prompt use `%A`.
+From PowerShell wrap the whole line in `cmd /c "..."`.
+
+Settle (`.bat`):
+
+```bat
+cd /d C:\path\to\tt-elite-sportybet-bot
+for /f "usebackq delims=" %%A in (`".venv\Scripts\python.exe" -m tt_elite_bot.auditor_token`) do @curl.exe -sS -X POST "http://127.0.0.1:8000/api/outcomes/settle" -H "Authorization: Bearer %%A"
+```
+
+GET read (`.bat`):
+
+```bat
+cd /d C:\path\to\tt-elite-sportybet-bot
+for /f "usebackq delims=" %%A in (`".venv\Scripts\python.exe" -m tt_elite_bot.auditor_token`) do @curl.exe -sS "http://127.0.0.1:8000/api/status" -H "Authorization: Bearer %%A"
+```
+
+Interactive `cmd.exe` (single `%`):
+
+```bat
+cd /d C:\path\to\tt-elite-sportybet-bot
+for /f "usebackq delims=" %A in (`".venv\Scripts\python.exe" -m tt_elite_bot.auditor_token`) do @curl.exe -sS -X POST "http://127.0.0.1:8000/api/outcomes/settle" -H "Authorization: Bearer %A"
+```
+
+Localhost owner GET fallback is **unchanged** (still no bearer for those GETs).
+Settle still requires a bearer — the auditor JWT is the supported path for the
+scheduled job.
+
+**Notes (pre-existing / same as #49):** the `jti` replay cache is **in-process
+memory**, so after a dashboard restart a replayed token can succeed until it
+expires within its TTL. Also, `GET /` on localhost embeds the owner dashboard
+bearer in HTML regardless of any auditor/customer bearer — that predates this
+PR and is separate from `/api/*` auth.
 
 ## Customer lifecycle
 

@@ -33,10 +33,13 @@ DEFAULT_ISSUER = "wagerly"
 DEFAULT_AUDIENCE = "tt-elite-engine"
 ROLE_CUSTOMER = "customer"
 ROLE_ADMIN = "admin"
-ALLOWED_ROLES = frozenset({ROLE_CUSTOMER, ROLE_ADMIN})
+ROLE_AUDITOR = "auditor"
+ALLOWED_ROLES = frozenset({ROLE_CUSTOMER, ROLE_ADMIN, ROLE_AUDITOR})
 # Maximum accepted token lifetime (exp − iat). Configurable via
 # WAGERLY_JWT_MAX_TTL_SECONDS or WagerlyTokenVerifier(max_ttl_seconds=...).
 DEFAULT_MAX_TOKEN_TTL_SECONDS = 15 * 60
+# Auditor CLI mints short-lived single-use tokens (≤ this TTL).
+AUDITOR_TOKEN_TTL_SECONDS = 5 * 60
 
 
 class TokenAuthError(Exception):
@@ -237,6 +240,13 @@ class WagerlyTokenVerifier:
             raise TokenAuthError(
                 f"token lifetime exceeds maximum ({self.max_ttl_seconds}s)"
             )
+        # Auditor tokens are capped at 5 minutes even when the global max TTL
+        # is higher (mint-time clamp alone is not enough — reject at verify).
+        if role == ROLE_AUDITOR and lifetime > float(AUDITOR_TOKEN_TTL_SECONDS):
+            raise TokenAuthError(
+                f"auditor token lifetime exceeds maximum "
+                f"({AUDITOR_TOKEN_TTL_SECONDS}s)"
+            )
         if self.replay.seen_or_add(jti, exp=exp):
             raise TokenAuthError("token replay rejected")
         return VerifiedToken(
@@ -265,16 +275,52 @@ def mint_test_token(
 
     now = int(time.time()) if iat is None else int(iat)
     cid = validate_customer_id(customer_id)
+    role_norm = str(role or "").strip().lower()
+    if role_norm not in ALLOWED_ROLES:
+        raise TokenAuthError(f"invalid role for mint: {role}")
     payload = {
         "iss": issuer,
         "aud": audience,
         "customer_id": cid,
-        "role": role,
+        "role": role_norm,
         "iat": now,
         "exp": now + int(ttl_seconds),
         "jti": jti or _secrets.token_urlsafe(16),
     }
     return jwt.encode(payload, secret, algorithm="HS256", headers={"kid": kid})
+
+
+def mint_auditor_token(
+    *,
+    secret: str,
+    kid: str = "k1",
+    issuer: str = DEFAULT_ISSUER,
+    audience: str = DEFAULT_AUDIENCE,
+    ttl_seconds: int = AUDITOR_TOKEN_TTL_SECONDS,
+    customer_id: str = OWNER_CUSTOMER_ID,
+    jti: Optional[str] = None,
+    iat: Optional[int] = None,
+) -> str:
+    """
+    Mint a single-use auditor JWT for the scheduled settle/read routine.
+
+    Always role=auditor. Default ``customer_id`` is owner (owner-data scope).
+    TTL is capped at ``AUDITOR_TOKEN_TTL_SECONDS`` (5 minutes).
+    """
+    ttl = min(int(ttl_seconds), AUDITOR_TOKEN_TTL_SECONDS)
+    if ttl < 1:
+        raise TokenAuthError("auditor TTL must be at least 1 second")
+    return mint_test_token(
+        customer_id=customer_id,
+        role=ROLE_AUDITOR,
+        secret=secret,
+        kid=kid,
+        issuer=issuer,
+        audience=audience,
+        ttl_seconds=ttl,
+        jti=jti,
+        iat=iat,
+    )
 
 
 def secrets_file_path(sqlite_path: Path | str) -> Path:
