@@ -413,3 +413,20 @@ Rules:
 - **Auto-scan:** each connected customer gets their own thread, `tt-auto-scan-{cid}`, resumed on dashboard start. The owner thread is unchanged.
 - **Telegram:** non-owner effective settings blank the token, chat and forward ids, so customer activity never reaches the owner's chat or group.
 - **Selectors:** the login and OTP selectors in `credential_login.py` are heuristic and have not yet been run against live SportyBet. Supervise the first real connection.
+
+### Pause enforcement and login hardening (Wagerly review pt475u)
+
+- **Pause blocks every placement path.** `SportyBetDriver.place_bet` is the lowest common
+  placement layer. It calls `placement_gate.lifecycle_placement_block` at the start and
+  immediately before each Place/Confirm click, and fails closed: paused, pending,
+  disabled, missing or unreadable lifecycle → no click, slip cleared, reason
+  `LIFECYCLE_BLOCKED`. A pause during a running scan stops the remaining legs.
+- **Start + poll login.** `POST /api/connection/login` and `/otp` wait at most 10 s and may
+  return `login_in_progress`; poll `GET /api/connection` (`login.last_state`,
+  `login.last_detail`). This keeps every Wagerly request well inside the Vercel 60 s cap.
+- **Failed login fails closed.** `invalid_credentials`, `blocked`, `error`, `otp_expired` and
+  `cancelled` clear the pending OTP and set the customer `disconnected` with placement
+  blocked; a later successful login (plus admin activation and the customer's live
+  confirmation) is required before real bets.
+- **No credential echo.** Phone, password and SMS codes are never logged, persisted,
+  audited or returned, including in 422 validation errors (field names only).
