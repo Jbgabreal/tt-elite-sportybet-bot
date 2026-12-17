@@ -49,6 +49,72 @@ install behaviour:
 Set `ALLOW_LOCALHOST_OWNER_FALLBACK=0` only when you intentionally tighten
 local access.
 
+## Remote / ngrok tunnel hardening
+
+Traffic that reaches the engine through a tunnel or reverse proxy is classified
+as **remote** (fail closed). Classification marks a request remote when any of:
+
+1. A forwarding/proxy header is present (`X-Forwarded-*`, `X-Real-IP`,
+   `Forwarded`, `Via`, or any `ngrok-*` header), **or**
+2. The `Host` header hostname is not exactly `127.0.0.1` or `localhost`
+   (optional `:port`), **or**
+3. The TCP client address is not loopback.
+
+For **remote** requests the engine:
+
+- Never applies localhost owner GET fallback (even if
+  `ALLOW_LOCALHOST_OWNER_FALLBACK=1`).
+- Never embeds the owner bearer into `GET /` HTML (static JS has no token).
+- Rejects opaque owner/dashboard bearer tokens with **403**.
+- Rejects auditor JWTs with **403**.
+- Accepts only Wagerly **customer** / **admin** JWTs on the remote path allowlist.
+- Returns **404** for `/api/*` paths outside the allowlist.
+- Optionally rate-limits per client IP (`TT_ELITE_REMOTE_RATE_LIMIT_PER_MINUTE`,
+  default **120**; `0` disables).
+
+### Default remote allowlist
+
+Derived from Wagerly `src/server/engine/client.ts` + `admin-client.ts`, plus
+customer pause (`POST /api/lifecycle/pause`) and admin pause. Paths that are
+not implemented yet still belong on the allowlist — they 404 after the gate
+until the matching endpoint lands.
+
+| Method | Path |
+|--------|------|
+| GET/HEAD | `/api/status` |
+| GET/HEAD | `/api/summary` |
+| GET/HEAD | `/api/history` |
+| GET/HEAD | `/api/activity` |
+| GET/HEAD | `/api/lifecycle` |
+| POST | `/api/lifecycle/pause` |
+| GET/HEAD | `/api/admin/customers/{id}/lifecycle` |
+| POST | `/api/admin/customers/{id}/reviews` |
+| POST | `/api/admin/customers/{id}/activate` |
+| POST | `/api/admin/customers/{id}/pause` |
+
+Override with `TT_ELITE_REMOTE_PATH_ALLOWLIST` (comma-separated
+`METHOD path`, `{id}` / `*` = one path segment):
+
+```text
+TT_ELITE_REMOTE_PATH_ALLOWLIST=GET /api/lifecycle,POST /api/lifecycle/pause,GET /api/admin/customers/*/lifecycle
+```
+
+Empty / unset → built-in default above. Local (non-remote) behaviour is
+unchanged by this allowlist.
+
+### Windows ngrok (static domain) + traffic policy
+
+Keep the dashboard bound to loopback. Example static-domain forward:
+
+```bat
+ngrok http --url=YOUR_STATIC_DOMAIN.ngrok-free.app 127.0.0.1:8000 --traffic-policy-file=docs/examples/ngrok-traffic-policy.yml
+```
+
+The sample policy (`docs/examples/ngrok-traffic-policy.yml`) denies obvious
+browser dashboard probes at the edge; the engine still enforces JWT + allowlist
+for any request that reaches it. Prefer Wagerly server-side calls with
+customer/admin JWTs over opening the HTML dashboard through the tunnel.
+
 ## Secrets (never commit)
 
 | Secret | Where |
@@ -65,6 +131,9 @@ WAGERLY_JWT_ISSUER=wagerly
 WAGERLY_JWT_AUDIENCE=tt-elite-engine
 WAGERLY_JWT_MAX_TTL_SECONDS=900
 ALLOW_LOCALHOST_OWNER_FALLBACK=1
+# Optional remote-tunnel overrides (empty allowlist env = built-in Wagerly default)
+# TT_ELITE_REMOTE_PATH_ALLOWLIST=
+TT_ELITE_REMOTE_RATE_LIMIT_PER_MINUTE=120
 ```
 
 `.tt_elite_secrets.json` shape:

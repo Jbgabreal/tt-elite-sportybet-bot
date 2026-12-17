@@ -6,6 +6,10 @@ Supports:
 2. Wagerly short-lived signed JWTs (iss/aud/customer_id/role/exp/iat/jti).
 3. Optional localhost owner GET fallback (default ON for the owner install).
 
+Remote / tunnelled traffic (ngrok, reverse proxies) never gets the localhost
+owner fallback, never accepts opaque owner/dashboard bearer tokens, and never
+accepts auditor JWTs — only Wagerly customer/admin JWTs on the remote allowlist.
+
 ``customer_id`` in body/query/headers is never trusted for authentication.
 """
 
@@ -35,6 +39,7 @@ from tt_elite_bot.jwt_auth import (
     load_jwt_keys,
     secrets_file_path,
 )
+from tt_elite_bot.remote_access import is_remote_request
 
 logger = logging.getLogger(__name__)
 
@@ -246,7 +251,8 @@ def resolve_customer_context(
     method = (request.method or "GET").upper()
     path = request.url.path or ""
     bearer = _extract_bearer(authorization)
-    is_local = _client_is_localhost(request)
+    remote = is_remote_request(request)
+    is_local = (not remote) and _client_is_localhost(request)
     is_read = method in {"GET", "HEAD", "OPTIONS"}
     q_cid = request.query_params.get("customer_id")
 
@@ -254,6 +260,9 @@ def resolve_customer_context(
         allow_localhost_owner_fallback = _env_bool(
             "ALLOW_LOCALHOST_OWNER_FALLBACK", True
         )
+    # Never apply localhost owner fallback on tunnelled / remote traffic.
+    if remote:
+        allow_localhost_owner_fallback = False
 
     verifier = jwt_verifier
     if verifier is None:
@@ -266,6 +275,12 @@ def resolve_customer_context(
         is_admin = False
         role = "customer"
         jti: Optional[str] = None
+        if cid and remote:
+            # Opaque dashboard / owner bearer must never work through a tunnel.
+            raise HTTPException(
+                status_code=403,
+                detail="local bearer tokens are not accepted on remote requests",
+            )
         if not cid and verifier is not None and verifier.enabled:
             try:
                 verified = verifier.verify(bearer)
@@ -276,6 +291,11 @@ def resolve_customer_context(
             is_admin = verified.role == ROLE_ADMIN
             role = verified.role
             jti = verified.jti
+            if remote and role == ROLE_AUDITOR:
+                raise HTTPException(
+                    status_code=403,
+                    detail="auditor tokens are not accepted on remote requests",
+                )
         if not cid:
             raise HTTPException(status_code=401, detail="invalid or unknown token")
         try:
@@ -295,7 +315,7 @@ def resolve_customer_context(
             jti=jti,
         )
 
-    # No bearer: optional localhost read-only GET as owner.
+    # No bearer: optional localhost read-only GET as owner (never remote).
     allow_local_read = (
         allow_localhost_owner_fallback
         and is_local

@@ -11,6 +11,8 @@
 
 Owner localhost **GET** `/api/status`, `/api/summary`, `/api/history` (and other listed read routes) may omit a bearer and run as `owner`. **Writes always require** `Authorization: Bearer <token>`. Body/query `customer_id` is never trusted for auth.
 
+**Remote / tunnelled traffic** (proxy/`ngrok-*` headers, non-loopback `Host`, or non-loopback client): no localhost owner fallback; no opaque owner bearer; no auditor JWT; only Wagerly customer/admin JWTs on `TT_ELITE_REMOTE_PATH_ALLOWLIST` (see `docs/AUTH_ADMIN.md`). Non-allowlisted remote `/api/*` → **404**.
+
 **Secrets policy:** Responses must never include credentials, cookies, tokens, passwords, `.env` values, browser profile paths as secret material, or Telegram bot tokens.
 
 ---

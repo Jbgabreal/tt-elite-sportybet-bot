@@ -1,0 +1,25 @@
+# Example ngrok Traffic Policy for TT Elite (Windows static domain).
+# Pair with:
+#   ngrok http --url=YOUR_DOMAIN.ngrok-free.app 127.0.0.1:8000 ^
+#     --traffic-policy-file=docs/examples/ngrok-traffic-policy.yml
+#
+# Edge filters are defence-in-depth only. The engine still classifies tunnelled
+# traffic as remote and enforces JWT + TT_ELITE_REMOTE_PATH_ALLOWLIST.
+# Requests that match no deny rule are forwarded to the upstream as usual.
+
+on_http_request:
+  - name: deny-dashboard-html-through-tunnel
+    expressions:
+      - "req.method == 'GET' && (req.url.path == '/' || req.url.path.startsWith('/static') || req.url.path.startsWith('/docs'))"
+    actions:
+      - type: deny
+        config:
+          status_code: 404
+
+  - name: deny-non-api
+    expressions:
+      - "!req.url.path.startsWith('/api/')"
+    actions:
+      - type: deny
+        config:
+          status_code: 404
