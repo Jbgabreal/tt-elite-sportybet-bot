@@ -428,12 +428,13 @@ class DashboardService:
                     "(execution_mode=live + confirmed required)"
                 )
             settings = self.effective_settings()
-            guards = Guardrails(settings, self.ledger)
-            ks = guards.check_kill_switch(enforce=True)
-            if not ks.allowed:
-                reasons.append(
-                    ks.reasons[0] if ks.reasons else "kill switch active"
-                )
+            if cid == OWNER_CUSTOMER_ID:
+                guards = Guardrails(settings, self.ledger)
+                ks = guards.check_kill_switch(enforce=True)
+                if not ks.allowed:
+                    reasons.append(
+                        ks.reasons[0] if ks.reasons else "kill switch active"
+                    )
 
             freshness, _age = self._balance_freshness(settings=settings)
             observed = self._balance_observed_at or self.ledger.get_meta(
@@ -994,22 +995,24 @@ class DashboardService:
             return self.get_settings()
 
     def _apply_history_streak(self, streak: int, *, source: str) -> None:
-        """Persist streak from Bet History and trip/clear kill switch as needed."""
+        """Persist streak from Bet History and trip/clear owner kill switch as needed."""
         settings = self.effective_settings()
         max_streak = settings.max_consecutive_losses
         self.ledger.set_consecutive_losses(streak)
-        if streak >= max_streak:
-            if not self.ledger.is_kill_switch_active():
-                self.ledger.activate_kill_switch(
-                    reason=(
-                        f"{streak} consecutive losses from SportyBet Bet History "
-                        f"(limit {max_streak}) via {source}"
+        # Only the owner's personal bot uses the 5R Bet History kill switch.
+        if self.customer_id == OWNER_CUSTOMER_ID:
+            if streak >= max_streak:
+                if not self.ledger.is_kill_switch_active():
+                    self.ledger.activate_kill_switch(
+                        reason=(
+                            f"{streak} consecutive losses from SportyBet Bet History "
+                            f"(limit {max_streak}) via {source}"
+                        )
                     )
-                )
-        elif self.ledger.is_kill_switch_active():
-            # History says under limit — clear auto-tripped switch but keep streak.
-            self.ledger.reset_kill_switch()
-            self.ledger.set_consecutive_losses(streak)
+            elif self.ledger.is_kill_switch_active():
+                # History says under limit — clear auto-tripped switch but keep streak.
+                self.ledger.reset_kill_switch()
+                self.ledger.set_consecutive_losses(streak)
         self.ledger.log_activity(
             f"Synced loss streak={streak} from Bet History ({source})",
             category="risk",

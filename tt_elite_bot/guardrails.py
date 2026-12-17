@@ -79,22 +79,33 @@ class Guardrails:
 
     # --- kill switch ---
 
+    def _is_owner_account(self) -> bool:
+        from tt_elite_bot.customer import OWNER_CUSTOMER_ID
+
+        return getattr(self.ledger, "customer_id", OWNER_CUSTOMER_ID) == OWNER_CUSTOMER_ID
+
     def kill_switch_enforced(self) -> bool:
         """
-        5R halt applies only in automated live mode.
+        5R halt applies only to the owner's personal bot in automated live mode.
 
-        Dry-run / human-in-the-loop still tracks and displays the streak, but
-        does not block scans or suppress recommendations.
+        Wagerly customer accounts are isolated from the owner's 5R kill switch
+        and governed by per-customer lifecycle, pause, and Guard gates.
         """
+        if not self._is_owner_account():
+            return False
         return self.settings.mode == ExecutionMode.LIVE
 
     def check_kill_switch(self, *, enforce: Optional[bool] = None) -> GuardDecision:
         """
         Return whether placement/scan may proceed under the 5R kill switch.
 
+        Applies only to the owner account; non-owner Wagerly customers are
+        never blocked by the personal 5R kill switch.
         When ``enforce`` is None, enforcement follows ``settings.mode`` (live only).
         Pass ``enforce=True`` to force a hard check (tests / explicit callers).
         """
+        if not self._is_owner_account():
+            return GuardDecision(allowed=True)
         should_enforce = self.kill_switch_enforced() if enforce is None else enforce
         if not should_enforce:
             return GuardDecision(allowed=True)
