@@ -39,6 +39,14 @@ LIFECYCLE_STATES = frozenset(
 # Placement is allowed only when active (and other gates pass).
 PLACEMENT_ALLOWED_STATES = frozenset({STATE_ACTIVE})
 
+# Customer self-pause is a no-op (idempotent) in these states — never
+# promotes disabled/disconnected back toward active via a pause call.
+IDEMPOTENT_PAUSE_STATES = frozenset(
+    {STATE_PAUSED, STATE_DISABLED, STATE_DISCONNECTED}
+)
+
+PAUSE_REASON_MAX_LEN = 200
+
 # Wagerly-facing sync enum (UQ-053 / UQ-054) — distinct from raw lifecycle.
 SYNC_CONNECTION_PENDING = "connection_pending"
 SYNC_CONNECTED_PAUSED = "connected_paused"
@@ -71,6 +79,32 @@ REJECT_INVALID_CUSTOMER = "INVALID_CUSTOMER"
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def sanitize_pause_reason(
+    reason: Optional[str], *, max_len: int = PAUSE_REASON_MAX_LEN
+) -> Optional[str]:
+    """
+    Sanitize an optional pause reason for storage / audit.
+
+    Strips control characters (keeps tab/newline as spaces), collapses
+    whitespace, and truncates to ``max_len``. Empty → None. Never logs
+    or returns secrets — callers must not pass tokens.
+    """
+    if reason is None:
+        return None
+    cleaned_chars: list[str] = []
+    for ch in str(reason):
+        code = ord(ch)
+        if ch in {"\t", "\n", "\r"} or code < 32 or code == 127:
+            cleaned_chars.append(" ")
+        else:
+            cleaned_chars.append(ch)
+    text = " ".join("".join(cleaned_chars).split()).strip()
+    if not text:
+        return None
+    limit = max(1, int(max_len))
+    return text[:limit]
 
 
 def derive_sync_state(row: Optional[dict[str, Any]]) -> str:
@@ -552,6 +586,39 @@ class CustomerLifecycleStore:
                 "SELECT * FROM customers WHERE customer_id = ?", (cid,)
             ).fetchone()
             return dict(row)
+
+    def pause_customer(
+        self,
+        customer_id: str,
+        *,
+        reason: Optional[str] = None,
+        idempotent: bool = True,
+    ) -> tuple[dict[str, Any], bool]:
+        """
+        Apply the admin-pause lifecycle transition for ``customer_id``.
+
+        Sets ``state=paused``, clears ``admin_activated``, stores ``reason``.
+        When ``idempotent`` is True (customer self-pause), an already
+        ``paused`` / ``disabled`` / ``disconnected`` row is left unchanged
+        and ``changed=False`` — never reactivates. Resume stays admin-only
+        via ``activate_customer``.
+
+        Returns ``(row, changed)``.
+        """
+        cid = validate_customer_id(customer_id)
+        safe_reason = sanitize_pause_reason(reason)
+        self.ensure_customer(cid)
+        row = self.get(cid)
+        assert row is not None
+        state = str(row.get("state") or STATE_PENDING)
+        if idempotent and state in IDEMPOTENT_PAUSE_STATES:
+            return row, False
+        paused = self.set_state(
+            cid,
+            STATE_PAUSED,
+            reason=safe_reason or "paused by customer",
+        )
+        return paused, True
 
     def placement_allowed(self, customer_id: str) -> tuple[bool, str]:
         """

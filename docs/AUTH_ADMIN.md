@@ -116,7 +116,8 @@ unauthenticated route.
 | POST | `/api/outcomes/settle` |
 
 Everything else (placement, scans, settings, kill switch, admin, activation,
-pause, reviews, ticket settle, telegram, login/refresh) → **403**.
+admin pause, customer self-pause, reviews, ticket settle, telegram,
+login/refresh) → **403**.
 
 `POST /api/outcomes/settle` behaves like the owner settle path (fail-closed;
 no placement). An audit event `auditor.outcomes_settle` records
@@ -249,6 +250,28 @@ Example (abbreviated):
 }
 ```
 
+### `POST /api/lifecycle/pause`
+
+Customer self-pause (Wagerly app contract). Same lifecycle transition as
+admin `POST /api/admin/customers/{id}/pause` (`state=paused`,
+`admin_activated` cleared → `placement_allowed` false).
+
+- **Auth:** Wagerly customer JWT (`role=customer`), owner bearer, or an admin
+  JWT acting on **its own** `customer_id` claim. Auditor → **403**.
+- **Scope:** token `customer_id` only — body / query / header `customer_id`
+  is never trusted (query/header mismatch → 403; body field ignored).
+- **Body:** `{ "confirm": true, "reason": optional string ≤200 chars,
+  sanitised }`. Without `confirm=true` → **400**, no state change.
+- **Idempotent:** already `paused` / `disabled` / `disconnected` → **200**
+  with current snapshot; does not rewrite state or reactivate.
+- **Response:** same shape as `GET /api/lifecycle` plus `audit_reference`
+  (audit event id). Audit: `actor=customer`, `customer_id`, `jti` when
+  present — never the raw token.
+- **No customer resume / activate.** Resume stays admin-only:
+  `POST /api/admin/customers/{id}/activate` with `confirm=true`.
+- Auto-scan may keep running for a paused customer; live placement paths
+  re-read lifecycle from the DB before each ticket and place nothing.
+
 ## Admin API (no secrets)
 
 - `GET /api/admin/customers` — connection status (no passwords/cookies/paths)
@@ -262,7 +285,9 @@ Example (abbreviated):
   `CONFIRM_REQUIRED`, `CONNECTION_INCOMPLETE`, `STAKE_NOT_REVIEWED`,
   `GUARD_NOT_REVIEWED`, `DISABLED`, `DISCONNECTED`, `ALREADY_ACTIVE`.
   **Never** starts a scan or places a bet.
-- `POST /api/admin/customers/{id}/pause` — pause automation (including owner)
+- `POST /api/admin/customers/{id}/pause` — pause any customer (including
+  owner). Prefer this for admins acting on others; self-pause uses
+  `/api/lifecycle/pause`.
 - `GET /api/admin/audit` — audit events (payloads redacted)
 
 Every admin action writes an `audit_events` row (activation attempts include

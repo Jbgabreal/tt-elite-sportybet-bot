@@ -89,6 +89,7 @@ Settings: `balance_fresh_minutes`, `balance_stale_minutes`.
 | GET | `/api/activity` | Activity log |
 | POST | `/api/tickets/{ticket_id}/settle` | Manual settle |
 | GET | `/api/lifecycle` | Own lifecycle / sync / placement_allowed |
+| POST | `/api/lifecycle/pause` | Customer self-pause (`confirm=true`) |
 
 All of the above send `X-TT-Elite-API-Legacy: 1` except where noted.
 
@@ -107,10 +108,11 @@ allowlist.
 | Method | Path | Auth | Notes |
 |---|---|---|---|
 | GET | `/api/lifecycle` | customer (or localhost owner GET) | Own snapshot only |
+| POST | `/api/lifecycle/pause` | customer JWT / owner bearer / admin JWT (own claim only) | `{confirm: true, reason?}` → lifecycle snapshot + `audit_reference`; auditor 403; no customer resume |
 | GET | `/api/admin/customers/{id}/lifecycle` | admin JWT | Any customer |
 | POST | `/api/admin/customers/{id}/reviews` | admin JWT | `{connection_ready?, stake_reviewed?, guard_reviewed?}` |
-| POST | `/api/admin/customers/{id}/activate` | admin JWT | `{confirm: true}`; audited |
-| POST | `/api/admin/customers/{id}/pause` | admin JWT | Blocks placement paths |
+| POST | `/api/admin/customers/{id}/activate` | admin JWT | `{confirm: true}`; audited; only resume path |
+| POST | `/api/admin/customers/{id}/pause` | admin JWT | Blocks placement paths (any customer) |
 | GET | `/api/admin/customers` | admin JWT | List connection status |
 | GET | `/api/admin/audit` | admin JWT | Redacted audit events |
 
@@ -163,10 +165,21 @@ Local CLI: `python -m tt_elite_bot.auditor_token` (stdout JWT only). Owner
 | GET | `/api/status` · `/api/summary` · `/api/history` · `/api/activity` · `/api/lifecycle` · `/api/leg-stats` | Owner data |
 | POST | `/api/outcomes/settle` | Same settle path as owner; audit `actor=auditor` + `jti` |
 
-All other `/api/*` → **403**. Mint **one JWT per request** (single-use `jti`).
-Auditor `exp − iat` must be ≤ **300s** at verify (not only at mint). Windows
-`curl.exe` sequence (no temp file; run from repo folder): see
-`docs/AUTH_ADMIN.md` (Auditor token).
+All other `/api/*` (including `POST /api/lifecycle/pause`) → **403**. Mint
+**one JWT per request** (single-use `jti`). Auditor `exp − iat` must be ≤
+**300s** at verify (not only at mint). Windows `curl.exe` sequence (no temp
+file; run from repo folder): see `docs/AUTH_ADMIN.md` (Auditor token).
+
+### Customer self-pause (`POST /api/lifecycle/pause`)
+
+Fixed Wagerly contract: own-token pause only; `confirm=true` required;
+optional sanitised `reason` (≤200). Idempotent on already
+paused/disabled/disconnected. Writes one `customer.pause` audit row
+(`actor=customer` + `jti`). Response = lifecycle snapshot +
+`audit_reference`. Live placement (dashboard auto-place, auto-scan place
+loop, manual/test-single, CLI `Runner`) re-reads lifecycle from the DB
+before each ticket — a mid-scan pause stops further tickets. No customer
+resume endpoint.
 
 ---
 
@@ -177,5 +190,8 @@ Auditor `exp − iat` must be ≤ **300s** at verify (not only at mint). Windows
 2. Treat `balance_freshness` / `balance_data_label` as authoritative for stale labelling — do not invent “verified” from aging data.  
 3. When `reconciliation_pending` is non-empty, treat listed tickets as open for risk / duplicate decisions even if also present under settlements.  
 4. Do not send credentials or cookies to any endpoint; none accept SportyBet passwords.  
+5. Wagerly customer pause: call `POST /api/lifecycle/pause` with the customer
+   JWT only — never select another tenant via body/query/header.  
+
 5. After multi-user lands, expect `/api/customers/{id}/summary` and auth; today’s routes stay as legacy single-owner paths until removed in a later phase.
 6. Mint **one JWT per request**; never reuse `jti`.
