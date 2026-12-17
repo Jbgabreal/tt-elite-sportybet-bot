@@ -13,6 +13,7 @@ from typing import Any, Mapping, Optional, Sequence
 from tt_elite_bot.booking_code_capture import (
     DEFAULT_POST_PLACE_CODE_TIMEOUT_S,
     extract_booking_code_from_modal_text,
+    is_strict_booking_code as _is_strict_booking_code,
     is_valid_booking_code as _is_valid_booking_code,
     redact_placement_modal_text,
     sanitize_booking_code as _sanitize_booking_code,
@@ -3923,8 +3924,10 @@ class SportyBetDriver:
                 continue
 
             booking = ""
+            # Open-bet cards never show the share code reliably; require a
+            # digit so UI words (TENNIS, SYSTEM, …) are not fingerprints.
             for m in re.finditer(r"\b([A-Z0-9]{6})\b", block.upper()):
-                if _is_valid_booking_code(m.group(1)):
+                if _is_strict_booking_code(m.group(1)):
                     booking = m.group(1)
                     break
 
@@ -4134,58 +4137,94 @@ class SportyBetDriver:
             if not leg.player_b:
                 leg.player_b = best.player_b
 
+    @staticmethod
+    def _first_booking_token(
+        text: str, *, strict: bool = False
+    ) -> str:
+        """First 6-char booking token in ``text``, or ``\"\"``."""
+        check = _is_strict_booking_code if strict else _is_valid_booking_code
+        for m in re.finditer(r"\b([A-Z0-9]{6})\b", (text or "").upper()):
+            if check(m.group(1)):
+                return m.group(1)
+        return ""
+
+    @staticmethod
+    def _locator_count(loc: Any, *, default: int = 0) -> int:
+        """Best-effort Playwright ``count()``; safe under MagicMock pages."""
+        try:
+            n = loc.count()
+            return int(n) if isinstance(n, int) else default
+        except Exception:
+            return default
+
     def _read_booking_code(self) -> str:
         """
-        Extract a 6-char Booking Code from the modal.
+        Extract a 6-char Booking Code from the booking/success modal.
 
-        Never returns sentinel words such as ``LOGOUT`` (also 6 letters) that
-        can appear from false session-wall screenshots / page chrome.
+        Prefer code nodes scoped to a visible modal (all-letter codes OK),
+        then label-anchored modal/body text. Page-wide bare nodes only accept
+        digit-containing tokens so chrome words (TENNIS, COPIED, …) never win.
         """
-        # Prefer dedicated node / data hooks
+        # 1) Dedicated code node + label text inside visible modals.
+        for locate_modal in (
+            self.selectors.locate_booking_modal,
+            self.selectors.locate_success_modal,
+        ):
+            try:
+                modal = locate_modal(self.page)
+                for i in range(min(self._locator_count(modal), 4)):
+                    try:
+                        root = modal.nth(i)
+                        if not root.is_visible():
+                            continue
+                    except Exception:
+                        continue
+                    try:
+                        loc = self.selectors.locate_booking_code(root)
+                        for j in range(min(self._locator_count(loc), 4)):
+                            try:
+                                node_text = (
+                                    loc.nth(j).inner_text(timeout=1500) or ""
+                                ).strip()
+                            except Exception:
+                                continue
+                            code = self._first_booking_token(node_text)
+                            if code:
+                                return code
+                    except Exception:
+                        pass
+                    try:
+                        text = root.inner_text(timeout=1500) or ""
+                    except Exception:
+                        text = ""
+                    code = extract_booking_code_from_modal_text(text)
+                    if code:
+                        return code
+            except Exception:
+                pass
+
+        # 2) Page-wide dedicated nodes — digit required (unscoped chrome).
         try:
             loc = self.selectors.locate_booking_code(self.page)
-            if loc.count() > 0:
-                text = loc.first.inner_text(timeout=3000).strip()
-                for m in re.finditer(r"\b([A-Z0-9]{6})\b", text.upper()):
-                    if _is_valid_booking_code(m.group(1)):
-                        return m.group(1)
-        except Exception:
-            pass
-        # Prefer text inside a visible booking modal (label-anchored only).
-        try:
-            modal = self.selectors.locate_booking_modal(self.page)
-            for i in range(min(modal.count(), 4)):
+            for i in range(min(self._locator_count(loc), 8)):
                 try:
-                    if not modal.nth(i).is_visible():
-                        continue
-                    text = modal.nth(i).inner_text(timeout=1500) or ""
+                    node_text = (
+                        loc.nth(i).inner_text(timeout=1500) or ""
+                    ).strip()
                 except Exception:
                     continue
-                code = extract_booking_code_from_modal_text(text)
+                code = self._first_booking_token(node_text, strict=True)
                 if code:
                     return code
         except Exception:
             pass
-        # Fallback: scan page text near configurable booking-code labels
+
+        # 3) Label-anchored body text (Booking Code / Share Code / …).
         try:
-            body = self.page.locator("body").inner_text(timeout=3000)
-            labels = self.selectors.booking_code_labels or DEFAULT_SELECTORS.booking_code_labels
-            label_alt = "|".join(
-                re.escape(lbl) for lbl in labels if str(lbl).strip()
-            ) or r"Booking\s*Code|Book\s*Code|Share\s*Code"
-            near = re.search(
-                rf"(?:{label_alt})[^A-Z0-9]{{0,40}}([A-Z0-9]{{6}})",
-                body,
-                flags=re.I,
-            )
-            if near and _is_valid_booking_code(near.group(1)):
-                return near.group(1).upper()
-            # Shared label-anchored extractor (Booking Code / Share Code / …).
+            body = self.page.locator("body").inner_text(timeout=3000) or ""
             code = extract_booking_code_from_modal_text(body)
             if code:
                 return code
-            # Do NOT take the first bare 6-char token on the page — that matched
-            # LOGOUT during false session-wall screenshots.
         except Exception:
             pass
         return ""
@@ -4353,16 +4392,25 @@ class SportyBetDriver:
                     continue
         except Exception:
             pass
+        # Code nodes only inside success/booking modals (not page chrome).
         try:
-            loc = self.selectors.locate_booking_code(self.page)
-            for i in range(min(loc.count(), 4)):
+            modal = self.selectors.locate_success_modal(self.page)
+            for i in range(min(modal.count(), 4)):
                 try:
-                    node = loc.nth(i)
-                    if not node.is_visible():
+                    root = modal.nth(i)
+                    if not root.is_visible():
                         continue
-                    t = _as_text(node.inner_text(timeout=800))
-                    if t.strip():
-                        texts.append(t)
+                    loc = self.selectors.locate_booking_code(root)
+                    for j in range(min(loc.count(), 4)):
+                        try:
+                            node = loc.nth(j)
+                            if not node.is_visible():
+                                continue
+                            t = _as_text(node.inner_text(timeout=800))
+                            if t.strip():
+                                texts.append(t)
+                        except Exception:
+                            continue
                 except Exception:
                     continue
         except Exception:
