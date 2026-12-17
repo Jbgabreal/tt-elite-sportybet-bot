@@ -523,9 +523,15 @@ class DashboardService:
         """Settings copy with this customer's isolated user_data_dir."""
         base = settings or self.effective_settings()
         profile = self._runtimes.profile_dir(self.customer_id)
+        # customer_id travels with the browser settings so the driver-level
+        # lifecycle gate (placement_gate) checks the right tenant.
         if Path(base.user_data_dir).resolve() == Path(profile).resolve():
-            return base
-        return base.model_copy(update={"user_data_dir": profile})
+            if getattr(base, "customer_id", None) == self.customer_id:
+                return base
+            return base.model_copy(update={"customer_id": self.customer_id})
+        return base.model_copy(
+            update={"user_data_dir": profile, "customer_id": self.customer_id}
+        )
 
     # ------------------------------------------------------------------ settings
 

@@ -40,6 +40,15 @@ STATE_BLOCKED = "blocked"  # captcha / unknown wall needing a human
 STATE_BUSY = "busy"
 STATE_EXPIRED = "otp_expired"
 STATE_ERROR = "error"
+STATE_IN_PROGRESS = "login_in_progress"  # start + poll: result not ready yet
+STATE_CANCELLED = "cancelled"
+
+# Outcomes that leave the customer disconnected with placement blocked.
+FAILURE_STATES = frozenset(
+    {STATE_INVALID_CREDENTIALS, STATE_BLOCKED, STATE_ERROR, STATE_EXPIRED, STATE_CANCELLED}
+)
+# Each HTTP call waits at most this long, then the caller polls GET status.
+INITIAL_WAIT_SECONDS = 10.0
 
 OTP_TTL_SECONDS = 300
 STEP_TIMEOUT_SECONDS = 45.0  # Wagerly waits 55s (Vercel maxDuration 60s)
@@ -257,13 +266,18 @@ class CustomerLoginManager:
         open_driver: Callable[[str], Any],
         on_signed_in: Callable[[str, Any], LoginOutcome],
         on_event: Callable[[str, str, str], None],
+        on_failed: Optional[Callable[[str, str], None]] = None,
         otp_ttl_seconds: int = OTP_TTL_SECONDS,
         step_timeout_s: float = STEP_TIMEOUT_SECONDS,
         outcome_timeout_s: float = 20.0,
+        initial_wait_s: float = INITIAL_WAIT_SECONDS,
     ) -> None:
         self._open_driver = open_driver
         self._on_signed_in = on_signed_in
         self._on_event = on_event
+        self._on_failed = on_failed
+        self._initial_wait = float(initial_wait_s)
+        self._last: dict[str, dict[str, Any]] = {}
         self._otp_ttl = int(otp_ttl_seconds)
         self._step_timeout = float(step_timeout_s)
         self._outcome_timeout = float(outcome_timeout_s)
@@ -282,8 +296,14 @@ class CustomerLoginManager:
                 "login_in_progress": True,
                 "otp_pending": p.expires_at is not None,
                 "otp_expires_at": p.expires_at.isoformat() if p.expires_at else None,
-                "phone_hint": p.phone_mask,
             }
+
+    def last_outcome(self, customer_id: str) -> Optional[dict[str, Any]]:
+        """Last finished/intermediate outcome (state + safe detail only)."""
+        cid = validate_customer_id(customer_id)
+        with self._lock:
+            last = self._last.get(cid)
+            return dict(last) if last else None
 
     def start(self, customer_id: str, phone: object, password: object) -> LoginOutcome:
         cid = self._refuse_owner(customer_id)
@@ -319,6 +339,7 @@ class CustomerLoginManager:
             p = self._pending.get(cid)
         if p is None or not p.alive() or p.expires_at is None:
             return LoginOutcome(STATE_EXPIRED, "No verification step is waiting; start sign-in again")
+        self._drain(p)
         p.inbox.put(("otp", otp))
         del otp
         return self._await(p)
@@ -346,10 +367,40 @@ class CustomerLoginManager:
         return cid
 
     def _await(self, p: _Pending) -> LoginOutcome:
+        # Start + poll: never hold an HTTP request longer than initial_wait.
         try:
-            return p.outbox.get(timeout=self._step_timeout)
+            return p.outbox.get(timeout=min(self._initial_wait, self._step_timeout))
         except queue.Empty:
-            return LoginOutcome(STATE_ERROR, "SportyBet did not respond in time")
+            return LoginOutcome(
+                STATE_IN_PROGRESS, "Still signing in to SportyBet; check status shortly"
+            )
+
+    @staticmethod
+    def _drain(p: _Pending) -> None:
+        while True:
+            try:
+                p.outbox.get_nowait()
+            except queue.Empty:
+                return
+
+    def _emit(self, p: _Pending, outcome: LoginOutcome) -> None:
+        with self._lock:
+            self._last[p.customer_id] = {
+                "state": outcome.state,
+                "detail": outcome.detail,
+                "at": datetime.now(timezone.utc).isoformat(),
+            }
+        p.outbox.put(outcome)
+
+    def _fail(self, p: _Pending, outcome: LoginOutcome) -> None:
+        """Fail closed: clear pending OTP, mark disconnected, block placement."""
+        p.expires_at = None
+        if self._on_failed is not None:
+            try:
+                self._on_failed(p.customer_id, outcome.state)
+            except Exception as exc:  # pragma: no cover - best effort
+                logger.warning("on_failed hook error: %s", type(exc).__name__)
+        self._emit(p, outcome)
 
     def _finish(self, p: _Pending) -> None:
         with self._lock:
@@ -361,7 +412,7 @@ class CustomerLoginManager:
         try:
             with self._open_driver(cid) as driver:
                 if driver is None:
-                    p.outbox.put(LoginOutcome(STATE_BUSY, "Another browser action is running for this account"))
+                    self._emit(p, LoginOutcome(STATE_BUSY, "Another browser action is running for this account"))
                     return
                 try:
                     fill_credentials(driver, phone_digits, password)
@@ -371,11 +422,12 @@ class CustomerLoginManager:
                 self._on_event(cid, "connection.login_submitted", state)
                 while True:
                     if state == STATE_SIGNED_IN:
-                        p.outbox.put(self._on_signed_in(cid, driver))
+                        self._emit(p, self._on_signed_in(cid, driver))
                         return
                     if state in (STATE_OTP_REQUIRED, STATE_INVALID_OTP):
                         p.expires_at = datetime.now(timezone.utc) + timedelta(seconds=self._otp_ttl)
-                        p.outbox.put(
+                        self._emit(
+                            p,
                             LoginOutcome(
                                 STATE_OTP_REQUIRED if state == STATE_OTP_REQUIRED else STATE_INVALID_OTP,
                                 "Enter the verification code SportyBet sent by SMS"
@@ -388,9 +440,11 @@ class CustomerLoginManager:
                             cmd, value = p.inbox.get(timeout=self._otp_ttl)
                         except queue.Empty:
                             self._on_event(cid, "connection.otp_expired", "")
+                            self._fail(p, LoginOutcome(STATE_EXPIRED, "The verification step expired; start sign-in again"))
                             return
                         if cmd != "otp" or not value:
                             self._on_event(cid, "connection.cancelled", "")
+                            self._fail(p, LoginOutcome(STATE_CANCELLED, "Sign-in cancelled"))
                             return
                         fill_otp(driver, value)
                         value = None
@@ -401,7 +455,7 @@ class CustomerLoginManager:
                         STATE_INVALID_CREDENTIALS: "SportyBet rejected the phone number or password",
                         STATE_BLOCKED: "SportyBet asked for a captcha or extra check; finish sign-in manually on the engine PC",
                     }.get(state, "SportyBet sign-in result could not be confirmed")
-                    p.outbox.put(LoginOutcome(state, detail))
+                    self._fail(p, LoginOutcome(state, detail))
                     return
         except Exception as exc:  # never include exception text (may echo inputs)
             logger.warning("Credential login worker failed for %s: %s", cid, type(exc).__name__)
@@ -409,7 +463,7 @@ class CustomerLoginManager:
                 self._on_event(cid, "connection.login_error", type(exc).__name__)
             except Exception:
                 pass
-            p.outbox.put(LoginOutcome(STATE_ERROR, f"Sign-in failed ({type(exc).__name__})"))
+            self._fail(p, LoginOutcome(STATE_ERROR, f"Sign-in failed ({type(exc).__name__})"))
         finally:
             p.expires_at = None
             self._finish(p)

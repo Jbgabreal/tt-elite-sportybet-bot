@@ -20,6 +20,10 @@ from tt_elite_bot.booking_code_capture import (
 )
 from tt_elite_bot.config import Settings
 from tt_elite_bot.notifier import match_too_close_to_start
+from tt_elite_bot.placement_gate import (
+    REASON_LIFECYCLE_BLOCKED,
+    lifecycle_placement_block,
+)
 from tt_elite_bot.placement import (
     REASON_INFRA_BUTTON,
     REASON_INFRA_LEG_COUNT,
@@ -4778,6 +4782,22 @@ class SportyBetDriver:
             )
         return filled
 
+    @staticmethod
+    def _lifecycle_blocked_result(reason: str) -> "PlaceResult":
+        return PlaceResult(
+            placed=False,
+            aborted=True,
+            reason=f"placement blocked: {reason}",
+            reason_code=REASON_LIFECYCLE_BLOCKED,
+            place_clicked=False,
+        )
+
+    def _best_effort_clear_after_block(self) -> None:
+        try:
+            self.clear_betslip(require_empty=False)
+        except Exception:
+            pass
+
     def place_bet(
         self,
         legs: list[CleanLeg],
@@ -4796,6 +4816,10 @@ class SportyBetDriver:
         Pass ``min_total_odds`` (e.g. 1.0) for single-leg test placements that
         cannot clear the multi-leg acca floor.
         """
+        # Lowest-layer lifecycle gate (pause / pending / disabled → no click).
+        blocked = lifecycle_placement_block(self.settings)
+        if blocked:
+            return self._lifecycle_blocked_result(blocked)
         if navigate:
             self.ensure_on_tt_elite_page(force=True)
         else:
@@ -4910,7 +4934,11 @@ class SportyBetDriver:
                 place.first.click(timeout=5000, force=True)
             return True
 
-        # Confirm / Place Bet
+        # Confirm / Place Bet — re-check lifecycle right before the click.
+        blocked = lifecycle_placement_block(self.settings)
+        if blocked:
+            self._best_effort_clear_after_block()
+            return self._lifecycle_blocked_result(blocked)
         if not _click_place_control():
             shot = self.save_placement_failure_artifacts("place_bet_missing")
             self.clear_betslip(require_empty=False)
@@ -4946,6 +4974,10 @@ class SportyBetDriver:
                 played_legs = list(slip_legs_post)
             if slip_total_post:
                 played_total = float(slip_total_post)
+            blocked = lifecycle_placement_block(self.settings)
+            if blocked:
+                self._best_effort_clear_after_block()
+                return self._lifecycle_blocked_result(blocked)
             if not _click_place_control():
                 shot = self.save_placement_failure_artifacts(
                     "place_bet_missing_after_accept"

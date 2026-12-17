@@ -118,6 +118,7 @@ class ConnectionService:
             open_driver=self._open_driver,
             on_signed_in=self._on_signed_in,
             on_event=self._audit,
+            on_failed=self._on_failed,
         )
 
     # -- hooks (run on the login worker thread)
@@ -181,6 +182,27 @@ class ConnectionService:
                 balance_readable=readable,
             )
 
+    def _on_failed(self, cid: str, state: str) -> None:
+        """Failed / expired / cancelled login → disconnected, placement blocked."""
+        if cid == OWNER_CUSTOMER_ID:
+            return
+        with customer_scope(cid):
+            store = self.svc._lifecycle
+            store.ensure_customer(cid)
+            store.set_state(cid, STATE_DISCONNECTED, clear_admin_activated=True)
+            store.set_flags(cid, connection_ready=False)
+            try:
+                self.svc.update_settings(
+                    DashboardSettingsUpdate(auto_scan_enabled=False, execution_mode="dry_run")
+                )
+            except Exception:
+                pass
+            with self.svc._lock:
+                self.svc._session = SessionStatusOut(
+                    status="Signed Out", detail="SportyBet sign-in did not complete"
+                )
+        self._audit(cid, "connection.login_failed", state)
+
     def _audit(self, cid: str, event: str, detail: str) -> None:
         with customer_scope(cid):
             payload = redact_secrets({"actor": "wagerly", "outcome": detail})
@@ -206,7 +228,13 @@ class ConnectionService:
                 "login_in_progress": False,
                 "otp_pending": False,
                 "otp_expires_at": None,
-                "phone_hint": None,
+            }
+            last = self.logins.last_outcome(cid) or {}
+            pending = {
+                **pending,
+                "last_state": last.get("state"),
+                "last_detail": last.get("detail"),
+                "last_at": last.get("at"),
             }
             freshness = life.get("balance_freshness") or "unavailable"
             return {
@@ -255,6 +283,23 @@ def _require_wagerly_customer(ctx: CustomerContext) -> str:
 def register_connection_routes(app: FastAPI, svc: Any) -> ConnectionService:
     conn = ConnectionService(svc)
     svc._connection = conn
+
+    from fastapi.exceptions import RequestValidationError
+    from fastapi.exception_handlers import request_validation_exception_handler
+    from fastapi.responses import JSONResponse
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_without_inputs(request: Request, exc: RequestValidationError):
+        # FastAPI's default 422 echoes the submitted body ("input"): never for
+        # the connection routes (phone / password / SMS code).
+        if (request.url.path or "").startswith("/api/connection"):
+            fields = sorted(
+                {str(err.get("loc", ["", ""])[-1]) for err in exc.errors() if err.get("loc")}
+            )
+            return JSONResponse(
+                status_code=422, content={"detail": "invalid request", "fields": fields}
+            )
+        return await request_validation_exception_handler(request, exc)
 
     def _guard(payload: dict[str, Any]) -> dict[str, Any]:
         safe = redact_secrets(payload)
