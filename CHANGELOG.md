@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+### Added — live SportyBet connection for non-owner Wagerly customers (D10)
+
+- `credential_login.py`: per-customer credential login + SMS/OTP relay worker. The owner is refused, and secrets are never stored or logged.
+- `web/connection.py`: customer-JWT `/api/connection` routes (status, login, otp, refresh, automation, disconnect), added to the default remote allowlist.
+- Per-customer auto-scan thread for non-owner customers. Non-owner Telegram is stripped.
+- Tests: `tests/test_live_connection.py` and `tests/test_pause_and_live_hardening.py`.
+
+### Fixed — customer pause now blocks every new-placement path (fail closed)
+
+- New `placement_gate.lifecycle_placement_block`: `SportyBetDriver.place_bet` checks the
+  customer lifecycle (`placement_allowed`) at the start and again right before each
+  Place/Confirm click. Paused, pending, disabled, missing or unreadable lifecycle
+  aborts, clears the slip and returns `LIFECYCLE_BLOCKED`. This covers auto-scan
+  (owner and `tt-auto-scan-{cid}`), manual/dashboard placement, test singles and the CLI
+  `Runner`, because they all place through the driver.
+- `settings_for_browser` now carries `customer_id` so the gate checks the right tenant.
+- The owner row is seeded `active`, so the owner's behaviour only changes when she is paused.
+
+### Changed — live login hardening
+
+- Login and OTP use start + poll: each request waits at most 10 s, then returns
+  `login_in_progress`; `GET /api/connection` reports `login.last_state`. Every
+  browser step has a 45 s timeout and the OTP expires after 300 s.
+- Failed, timed-out or cancelled login clears the pending OTP, leaves the customer
+  `disconnected` (admin activation cleared, auto-scan off, dry run) and audits
+  `connection.login_failed`.
+- `/api/connection*` validation errors return field names only, never input values.
+  Phone hints are no longer returned.
+
 ### Fixed — kickoff fixture clock near midnight
 
 - Tests no longer clamp sample kickoffs to a fixed `23:50` wall string (that

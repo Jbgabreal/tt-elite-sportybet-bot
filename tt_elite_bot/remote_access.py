@@ -57,6 +57,14 @@ DEFAULT_REMOTE_ALLOWLIST: tuple[tuple[str, str], ...] = (
     ("POST", "/api/admin/customers/{id}/reviews"),
     ("POST", "/api/admin/customers/{id}/activate"),
     ("POST", "/api/admin/customers/{id}/pause"),
+    # D10 live SportyBet connection (customer JWT, non-owner only).
+    ("GET", "/api/connection"),
+    ("HEAD", "/api/connection"),
+    ("POST", "/api/connection/login"),
+    ("POST", "/api/connection/otp"),
+    ("POST", "/api/connection/refresh"),
+    ("POST", "/api/connection/automation"),
+    ("POST", "/api/connection/disconnect"),
 )
 
 
