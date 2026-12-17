@@ -51,6 +51,7 @@ LOCALHOST_OWNER_READ_PREFIXES = (
     "/api/settings",
     "/api/scan/status",
     "/api/scan/result",
+    "/api/lifecycle",
 )
 
 

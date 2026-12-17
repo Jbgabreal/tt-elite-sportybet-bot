@@ -33,11 +33,14 @@ from tt_elite_bot.customer_lifecycle import (
 from tt_elite_bot.customer_runtime import customer_scope
 from tt_elite_bot.secrets_redact import redact_secrets, refuse_secret_leak
 from tt_elite_bot.web.schemas import (
+    ActivateCustomerRequest,
     ActivityOut,
+    CustomerReviewsRequest,
     DashboardSettingsOut,
     DashboardSettingsUpdate,
     HistoryOut,
     LegStatsOut,
+    LifecycleOut,
     MessageOut,
     PlaceBetRequest,
     PlaceBetResponse,
@@ -411,6 +414,18 @@ def create_app(
             except (ValueError, KeyError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get("/api/lifecycle", response_model=LifecycleOut)
+    def api_lifecycle(
+        request: Request,
+        ctx: CustomerContext = Depends(require_customer),
+    ) -> LifecycleOut:
+        """Authenticated customer reads own lifecycle / sync state only."""
+        request.state.customer = ctx
+        with _with_customer(ctx):
+            payload = svc.lifecycle_snapshot(ctx.customer_id)
+        _guard_payload(payload, svc, store)
+        return LifecycleOut(**payload)
+
     # ------------------------------------------------------------------ admin
 
     @app.get("/api/admin/customers")
@@ -439,9 +454,11 @@ def create_app(
         ctx: CustomerContext = Depends(require_admin),
     ) -> dict[str, Any]:
         request.state.customer = ctx
-        row = svc._lifecycle.get(customer_id) or svc._lifecycle.ensure_customer(
-            customer_id
-        )
+        row = svc._lifecycle.get(customer_id)
+        if row is None:
+            raise HTTPException(
+                status_code=404, detail=f"customer '{customer_id}' not found"
+            )
         payload = connection_status_public(row)
         _guard_payload(payload, svc, store)
         _audit_admin(
@@ -484,6 +501,147 @@ def create_app(
             },
         )
         return payload
+
+    @app.get("/api/admin/customers/{customer_id}/lifecycle")
+    def admin_customer_lifecycle(
+        customer_id: str,
+        request: Request,
+        ctx: CustomerContext = Depends(require_admin),
+    ) -> dict[str, Any]:
+        """Admin read of any customer's lifecycle snapshot."""
+        request.state.customer = ctx
+        if svc._lifecycle.get(customer_id) is None:
+            raise HTTPException(
+                status_code=404, detail=f"customer '{customer_id}' not found"
+            )
+        payload = svc.lifecycle_snapshot(customer_id)
+        _guard_payload(payload, svc, store)
+        _audit_admin(
+            ctx,
+            "admin.get_lifecycle",
+            f"Viewed lifecycle for {customer_id}",
+            subject_key=customer_id,
+        )
+        return payload
+
+    @app.post("/api/admin/customers/{customer_id}/reviews")
+    def admin_customer_reviews(
+        customer_id: str,
+        body: CustomerReviewsRequest,
+        request: Request,
+        ctx: CustomerContext = Depends(require_admin),
+    ) -> dict[str, Any]:
+        """
+        Admin-only review flag updates (connection / stake / Guard).
+
+        Never sets ``admin_activated`` — that requires ``/activate``.
+        Never changes lifecycle state (paused stays paused).
+        Never starts a scan or places a bet. Unknown customer → 404.
+        """
+        request.state.customer = ctx
+        if (
+            body.connection_ready is None
+            and body.stake_reviewed is None
+            and body.guard_reviewed is None
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="at least one review flag must be provided",
+            )
+        before = svc._lifecycle.get(customer_id)
+        if before is None:
+            raise HTTPException(
+                status_code=404, detail=f"customer '{customer_id}' not found"
+            )
+        row = svc._lifecycle.set_flags(
+            customer_id,
+            connection_ready=body.connection_ready,
+            stake_reviewed=body.stake_reviewed,
+            guard_reviewed=body.guard_reviewed,
+        )
+        payload = connection_status_public(row)
+        _guard_payload(payload, svc, store)
+        _audit_admin(
+            ctx,
+            "admin.set_reviews",
+            f"Updated review flags for {customer_id}",
+            subject_key=customer_id,
+            payload={
+                "customer_id": customer_id,
+                "before": {
+                    "connection_ready": bool(before.get("connection_ready")),
+                    "stake_reviewed": bool(before.get("stake_reviewed")),
+                    "guard_reviewed": bool(before.get("guard_reviewed")),
+                    "state": before.get("state"),
+                },
+                "requested": body.model_dump(exclude_none=True),
+                "after": {
+                    "connection_ready": bool(row.get("connection_ready")),
+                    "stake_reviewed": bool(row.get("stake_reviewed")),
+                    "guard_reviewed": bool(row.get("guard_reviewed")),
+                    "state": row.get("state"),
+                },
+                "outcome": "accepted",
+            },
+        )
+        return payload
+
+    @app.post("/api/admin/customers/{customer_id}/activate")
+    def admin_activate_customer(
+        customer_id: str,
+        body: ActivateCustomerRequest,
+        request: Request,
+        ctx: CustomerContext = Depends(require_admin),
+    ) -> dict[str, Any]:
+        """
+        Admin activation — requires connection + stake + Guard reviews and
+        ``confirm=true``. Never starts a scan or places a bet.
+        """
+        request.state.customer = ctx
+        ok, code, detail = svc._lifecycle.activate_customer(
+            customer_id, confirm=bool(body.confirm)
+        )
+        audit_payload = {
+            "customer_id": customer_id,
+            "actor": ctx.customer_id,
+            "confirm": bool(body.confirm),
+            "prerequisites": {
+                "connection_ready": detail.get("connection_ready"),
+                "stake_reviewed": detail.get("stake_reviewed"),
+                "guard_reviewed": detail.get("guard_reviewed"),
+                "lifecycle_state": detail.get("lifecycle_state")
+                or detail.get("state"),
+            },
+            "outcome": "activated" if ok else "rejected",
+            "rejection_code": code or None,
+        }
+        if ok:
+            payload = connection_status_public(detail)
+            _guard_payload(payload, svc, store)
+            _audit_admin(
+                ctx,
+                "admin.activate_customer",
+                f"Activated customer {customer_id}",
+                subject_key=customer_id,
+                payload=audit_payload,
+            )
+            return payload
+
+        _audit_admin(
+            ctx,
+            "admin.activate_customer",
+            f"Activation rejected for {customer_id}: {code}",
+            subject_key=customer_id,
+            payload=audit_payload,
+        )
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "rejection_code": code,
+                "message": f"activation rejected: {code}",
+                "prerequisites": audit_payload["prerequisites"],
+            },
+        )
 
     @app.get("/api/admin/audit")
     def admin_audit(
