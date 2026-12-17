@@ -278,7 +278,7 @@ def test_automation_is_per_customer_and_never_touches_owner(bundle) -> None:
     assert r.json()["lifecycle"]["placement_allowed"] is False
     names = {t.name for t in threading.enumerate()}
     assert "tt-auto-scan-cust_d" in names
-    assert "tt-auto-scan" not in names  # owner loop not started by a customer
+    assert svc._auto_thread is None  # owner loop not started by a customer
     with customer_scope(OWNER_CUSTOMER_ID):
         assert svc.get_settings().model_dump() == owner_before
     with customer_scope("cust_d"):

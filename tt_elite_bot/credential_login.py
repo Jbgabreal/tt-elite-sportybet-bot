@@ -42,7 +42,7 @@ STATE_EXPIRED = "otp_expired"
 STATE_ERROR = "error"
 
 OTP_TTL_SECONDS = 300
-STEP_TIMEOUT_SECONDS = 90.0
+STEP_TIMEOUT_SECONDS = 45.0  # Wagerly waits 55s (Vercel maxDuration 60s)
 
 PHONE_INPUT_CANDIDATES = (
     "input[name='phone']",

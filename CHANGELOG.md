@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added — live SportyBet connection for non-owner Wagerly customers (D10)
+
+- `credential_login.py`: per-customer credential login + SMS/OTP relay worker. The owner is refused, and secrets are never stored or logged.
+- `web/connection.py`: customer-JWT `/api/connection` routes (status, login, otp, refresh, automation, disconnect), added to the default remote allowlist.
+- Per-customer auto-scan thread for non-owner customers. Non-owner Telegram is stripped.
+- Tests: `tests/test_live_connection.py`.
+
 ### Fixed — kickoff fixture clock near midnight
 
 - Tests no longer clamp sample kickoffs to a fixed `23:50` wall string (that

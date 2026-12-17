@@ -391,3 +391,25 @@ package) so Windows does not hit `No module named jwt`.
 4. Confirm non-owner isolation tests pass against the deployed build.
 5. Still do **not** connect a second live SportyBet profile until Wagerly and
    ops explicitly schedule that cutover.
+
+## Live SportyBet connection for Wagerly customers (D10 / Wagerly D-084)
+
+For **non-owner** customers only. The owner keeps the manual `--login` flow and `.browser_profile`.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/api/connection` | Status snapshot. Never opens a browser. |
+| POST | `/api/connection/login` | Body `{phone, password}`. Returns `signed_in` / `otp_required` / `invalid_credentials` / `blocked` / `busy` / `error`. Limited to 5 attempts per 15 min per customer. |
+| POST | `/api/connection/otp` | Body `{code}` (4–8 digits). The OTP step expires after 5 min. |
+| POST | `/api/connection/refresh` | Re-reads the balance in the customer's own profile. |
+| POST | `/api/connection/automation` | Body `{auto_scan_enabled, stake_pct 0.005–0.10, interval_minutes ≥10, live, live_confirm_phrase}`. Clears `stake_reviewed`, so an admin must re-review. |
+| POST | `/api/connection/disconnect` | Body `{confirm:true, forget_session?}`. Stops automation, sets the state to `disconnected`, and optionally deletes only `.browser_profile_{cid}`. |
+
+Rules:
+- **Auth:** Wagerly customer JWT only. Owner, admin, auditor, opaque bearer and localhost fallback all get 403/401.
+- **Secrets:** the phone, password and code are never logged, persisted, audited or returned.
+- **Login worker:** one per customer, on a dedicated thread. It holds that customer's browser lock and Chromium profile until it signs in, fails, or the OTP step expires.
+- **Signing in** sets `connection_ready`. Placement still needs admin `/reviews` + `/activate`, live dual-confirm and a fresh balance.
+- **Auto-scan:** each connected customer gets their own thread, `tt-auto-scan-{cid}`, resumed on dashboard start. The owner thread is unchanged.
+- **Telegram:** non-owner effective settings blank the token, chat and forward ids, so customer activity never reaches the owner's chat or group.
+- **Selectors:** the login and OTP selectors in `credential_login.py` are heuristic and have not yet been run against live SportyBet. Supervise the first real connection.
