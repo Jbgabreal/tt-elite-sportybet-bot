@@ -161,6 +161,24 @@ class TestAuditorTokenSecurity:
         r = client.get("/api/status", headers=_auth(tok))
         assert r.status_code == 401
 
+    def test_auditor_lifetime_over_300s_rejected_at_verify(
+        self, app_bundle
+    ) -> None:
+        """Verify enforces 300s even if mint bypasses the auditor clamp."""
+        app, *_rest, secret, _settings = app_bundle
+        # Bypass mint_auditor_token's clamp — mint_test_token allows 600s.
+        tok = mint_test_token(
+            customer_id=OWNER_CUSTOMER_ID,
+            role=ROLE_AUDITOR,
+            secret=secret,
+            kid="k1",
+            ttl_seconds=600,
+        )
+        client = TestClient(app)
+        r = client.get("/api/status", headers=_auth(tok))
+        assert r.status_code == 401
+        assert "lifetime" in (r.json().get("detail") or "").lower()
+
     def test_jti_replay_401(self, app_bundle) -> None:
         app, *_rest, secret, _settings = app_bundle
         tok = _auditor(secret, jti="auditor-replay-1")

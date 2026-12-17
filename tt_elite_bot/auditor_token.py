@@ -1,18 +1,24 @@
 """
 Mint a single-use auditor JWT for the scheduled settle/read routine.
 
-Usage (token on stdout only — never logged):
+Usage (token on stdout only — never logged, never written to disk by this CLI):
 
     python -m tt_elite_bot.auditor_token
 
-Windows audit routine (mint one token per HTTP call; jti is single-use)::
+Windows audit routine — no temp file. Run from the **repo folder** (``.env`` /
+``data/`` are cwd-relative). Mint one token per HTTP call (``jti`` is
+single-use). In a ``.bat`` file use ``%%A``; at an interactive ``cmd.exe``
+prompt use ``%A``. From PowerShell wrap with ``cmd /c "..."``.
 
-    python -m tt_elite_bot.auditor_token > "%TEMP%\\tt_elite_auditor.jwt"
-    set /p AUDITOR_JWT=<"%TEMP%\\tt_elite_auditor.jwt"
-    del "%TEMP%\\tt_elite_auditor.jwt"
-    curl.exe -sS -X POST "http://127.0.0.1:8000/api/outcomes/settle" ^
-      -H "Authorization: Bearer %AUDITOR_JWT%"
-    set "AUDITOR_JWT="
+Settle (``.bat``)::
+
+    cd /d C:\\path\\to\\tt-elite-sportybet-bot
+    for /f "usebackq delims=" %%A in (`".venv\\Scripts\\python.exe" -m tt_elite_bot.auditor_token`) do @curl.exe -sS -X POST "http://127.0.0.1:8000/api/outcomes/settle" -H "Authorization: Bearer %%A"
+
+GET read (``.bat``)::
+
+    cd /d C:\\path\\to\\tt-elite-sportybet-bot
+    for /f "usebackq delims=" %%A in (`".venv\\Scripts\\python.exe" -m tt_elite_bot.auditor_token`) do @curl.exe -sS "http://127.0.0.1:8000/api/status" -H "Authorization: Bearer %%A"
 
 Requires the same HMAC keys the engine uses (``WAGERLY_JWT_KEYS`` or
 ``.tt_elite_secrets.json`` next to the SQLite DB).

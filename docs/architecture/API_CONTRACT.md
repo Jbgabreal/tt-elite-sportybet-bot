@@ -164,7 +164,9 @@ Local CLI: `python -m tt_elite_bot.auditor_token` (stdout JWT only). Owner
 | POST | `/api/outcomes/settle` | Same settle path as owner; audit `actor=auditor` + `jti` |
 
 All other `/api/*` → **403**. Mint **one JWT per request** (single-use `jti`).
-Windows `curl.exe` sequence: see `docs/AUTH_ADMIN.md` (Auditor token).
+Auditor `exp − iat` must be ≤ **300s** at verify (not only at mint). Windows
+`curl.exe` sequence (no temp file; run from repo folder): see
+`docs/AUTH_ADMIN.md` (Auditor token).
 
 ---
 

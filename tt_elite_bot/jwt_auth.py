@@ -240,6 +240,13 @@ class WagerlyTokenVerifier:
             raise TokenAuthError(
                 f"token lifetime exceeds maximum ({self.max_ttl_seconds}s)"
             )
+        # Auditor tokens are capped at 5 minutes even when the global max TTL
+        # is higher (mint-time clamp alone is not enough — reject at verify).
+        if role == ROLE_AUDITOR and lifetime > float(AUDITOR_TOKEN_TTL_SECONDS):
+            raise TokenAuthError(
+                f"auditor token lifetime exceeds maximum "
+                f"({AUDITOR_TOKEN_TTL_SECONDS}s)"
+            )
         if self.replay.seen_or_add(jti, exp=exp):
             raise TokenAuthError("token replay rejected")
         return VerifiedToken(
