@@ -107,14 +107,81 @@ The lifecycle migration takes a timestamped
 table (including when #48 isolation was already applied). Re-running an
 already-applied migration does not back up again.
 
+### Wagerly sync enum (`sync_state`)
+
+| `sync_state` | Meaning |
+|---|---|
+| `connection_pending` | Not connected yet (`connection_ready=false`) |
+| `connected_paused` | Connected but not live (`paused` / `pending` with connection) |
+| `connected_active` | Connected and `active` |
+| `disconnected` | Explicit disconnect |
+| `disabled` | Admin/system disabled |
+| `data_unavailable` | Lifecycle row missing / unreadable |
+
+`connection_state` is the coarse twin: `pending` \| `connected` \| `disconnected`
+\| `disabled` \| `unavailable`.
+
+### `placement_allowed` (lifecycle response)
+
+`false` unless **all** of these hold:
+
+1. Lifecycle state is `active` with connection + stake + Guard + admin flags set.
+2. No persisted fail-closed balance placement block (`#45`).
+3. A readable balance observation exists and freshness is not `stale` /
+   `unavailable`.
+
+Reading lifecycle never refreshes SportyBet or places a bet.
+
+## Customer lifecycle API
+
+### `GET /api/lifecycle`
+
+- **Auth:** Bearer JWT/local token (or localhost owner GET fallback).
+- **Scope:** token `customer_id` only — never body/query/header selection.
+- **401** missing/invalid token (non-fallback). **403** scope spoof.
+
+Example (abbreviated):
+
+```json
+{
+  "customer_id": "cust_a",
+  "lifecycle_state": "pending",
+  "sync_state": "connection_pending",
+  "connection_state": "pending",
+  "placement_allowed": false,
+  "placement_block_reason": "customer lifecycle state 'pending' blocks placement",
+  "pause_reason": null,
+  "last_state_change_at": "2026-12-17T00:00:00+00:00",
+  "balance_observed_at": null,
+  "balance_freshness": "unavailable",
+  "last_successful_engine_read_at": null,
+  "connection_ready": false,
+  "stake_reviewed": false,
+  "guard_reviewed": false,
+  "admin_activated": false
+}
+```
+
 ## Admin API (no secrets)
 
 - `GET /api/admin/customers` — connection status (no passwords/cookies/paths)
 - `GET /api/admin/customers/{id}`
+- `GET /api/admin/customers/{id}/lifecycle` — full lifecycle snapshot
+- `POST /api/admin/customers/{id}/reviews` — set `connection_ready` /
+  `stake_reviewed` / `guard_reviewed` (body; at least one flag required).
+  Does **not** set `admin_activated`.
+- `POST /api/admin/customers/{id}/activate` — body `{ "confirm": true }`.
+  Requires connection + stake + Guard reviews. Rejects with stable codes:
+  `CONFIRM_REQUIRED`, `CONNECTION_INCOMPLETE`, `STAKE_NOT_REVIEWED`,
+  `GUARD_NOT_REVIEWED`, `DISABLED`, `DISCONNECTED`, `ALREADY_ACTIVE`.
+  **Never** starts a scan or places a bet.
 - `POST /api/admin/customers/{id}/pause` — pause automation (including owner)
 - `GET /api/admin/audit` — audit events (payloads redacted)
 
-Every admin action writes an `audit_events` row.
+Every admin action writes an `audit_events` row (activation attempts include
+actor, target, prerequisites, and `outcome` = `activated` \| `rejected`).
+
+Local owner bearer tokens are **never** admin — use a JWT with `role=admin`.
 
 ## Owner post-merge steps
 
@@ -126,8 +193,20 @@ Install dependency note: `PyJWT>=2.7.0` is in both `pyproject.toml` and
 `requirements.txt` — run `pip install -r requirements.txt` (or reinstall the
 package) so Windows does not hit `No module named jwt`.
 
-Optional later (before a second real customer):
+### Wagerly follow-ups (consume these endpoints)
+
+1. Mint one fresh HS256 JWT per request (≤15 min TTL; single-use `jti`).
+2. Poll `GET /api/lifecycle` (customer token) for `sync_state` +
+   `placement_allowed` instead of inventing connection UX from balance alone.
+3. Admin UI: set reviews via `/reviews`, then `/activate` with `confirm=true`.
+4. Map activation `rejection_code` values to operator copy.
+5. Do **not** send `customer_id` in body/query to select another tenant.
+
+### Before the first additional live customer
 
 1. Configure `WAGERLY_JWT_KEYS` (or `.tt_elite_secrets.json`) on the PC.
 2. Keep `ALLOW_LOCALHOST_OWNER_FALLBACK=1` until remote customer access is ready.
-3. Ensure Wagerly mints one HS256 token per request with TTL ≤ 15 minutes.
+3. Provision the customer row, complete connection + reviews, activate via admin.
+4. Confirm non-owner isolation tests pass against the deployed build.
+5. Still do **not** connect a second live SportyBet profile until Wagerly and
+   ops explicitly schedule that cutover.

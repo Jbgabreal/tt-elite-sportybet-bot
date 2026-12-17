@@ -88,15 +88,48 @@ Settings: `balance_fresh_minutes`, `balance_stale_minutes`.
 | POST | `/api/outcomes/settle` | Settlement pass |
 | GET | `/api/activity` | Activity log |
 | POST | `/api/tickets/{ticket_id}/settle` | Manual settle |
+| GET | `/api/lifecycle` | Own lifecycle / sync / placement_allowed |
 
-All of the above send `X-TT-Elite-API-Legacy: 1`.
+All of the above send `X-TT-Elite-API-Legacy: 1` except where noted.
+
+---
+
+## Lifecycle & activation (Wagerly)
+
+Auth rules match `docs/AUTH_ADMIN.md`: HS256 JWT (`iss`, `aud`, `customer_id`,
+`role`, `iat`, `exp`, `jti`, `kid` header); 15-minute max TTL; single-use `jti`.
+`customer_id` is taken **only** from the token (or admin path `{id}`). Body /
+query / header never select another customer. **401** invalid/missing token;
+**403** wrong scope or non-admin on `/api/admin/*`.
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| GET | `/api/lifecycle` | customer (or localhost owner GET) | Own snapshot only |
+| GET | `/api/admin/customers/{id}/lifecycle` | admin JWT | Any customer |
+| POST | `/api/admin/customers/{id}/reviews` | admin JWT | `{connection_ready?, stake_reviewed?, guard_reviewed?}` |
+| POST | `/api/admin/customers/{id}/activate` | admin JWT | `{confirm: true}`; audited |
+| POST | `/api/admin/customers/{id}/pause` | admin JWT | Blocks placement paths |
+| GET | `/api/admin/customers` | admin JWT | List connection status |
+| GET | `/api/admin/audit` | admin JWT | Redacted audit events |
+
+### Activation rejection codes (`400` detail.rejection_code)
+
+`CONFIRM_REQUIRED` · `CONNECTION_INCOMPLETE` · `STAKE_NOT_REVIEWED` ·
+`GUARD_NOT_REVIEWED` · `DISABLED` · `DISCONNECTED` · `ALREADY_ACTIVE`
+
+### `sync_state` mapping
+
+See `docs/AUTH_ADMIN.md` — distinguishes connection pending, connected+paused,
+connected+active, disconnected, disabled, and data unavailable.
 
 ---
 
 ## Migration notes (API consumers)
 
-1. Prefer `GET /api/summary` for operator / Wagerly read models.  
+1. Prefer `GET /api/summary` for operator / Wagerly read models; use
+   `GET /api/lifecycle` for activation / connection UX.  
 2. Treat `balance_freshness` / `balance_data_label` as authoritative for stale labelling — do not invent “verified” from aging data.  
 3. When `reconciliation_pending` is non-empty, treat listed tickets as open for risk / duplicate decisions even if also present under settlements.  
 4. Do not send credentials or cookies to any endpoint; none accept SportyBet passwords.  
 5. After multi-user lands, expect `/api/customers/{id}/summary` and auth; today’s routes stay as legacy single-owner paths until removed in a later phase.
+6. Mint **one JWT per request**; never reuse `jti`.

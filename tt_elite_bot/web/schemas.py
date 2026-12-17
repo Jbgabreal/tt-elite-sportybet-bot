@@ -417,3 +417,42 @@ class MessageOut(BaseModel):
 
 class SettleTicketRequest(BaseModel):
     result: str  # win | loss | void
+
+
+class LifecycleOut(BaseModel):
+    """Wagerly-facing customer lifecycle / activation snapshot."""
+
+    customer_id: str
+    lifecycle_state: Optional[str] = None
+    # Explicit sync enum: connection_pending | connected_paused |
+    # connected_active | disconnected | disabled | data_unavailable
+    sync_state: str = "data_unavailable"
+    # Coarse: pending | connected | disconnected | disabled | unavailable
+    connection_state: str = "unavailable"
+    placement_allowed: bool = False
+    placement_block_reason: str = ""
+    pause_reason: Optional[str] = None
+    last_state_change_at: Optional[str] = None
+    balance_observed_at: Optional[str] = None
+    balance_freshness: str = "unavailable"
+    last_successful_engine_read_at: Optional[str] = None
+    connection_ready: bool = False
+    stake_reviewed: bool = False
+    guard_reviewed: bool = False
+    admin_activated: bool = False
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
+class ActivateCustomerRequest(BaseModel):
+    """Admin activation — requires explicit confirm=true."""
+
+    confirm: bool = False
+
+
+class CustomerReviewsRequest(BaseModel):
+    """Admin-only review flag updates (connection / stake / Guard)."""
+
+    connection_ready: Optional[bool] = None
+    stake_reviewed: Optional[bool] = None
+    guard_reviewed: Optional[bool] = None

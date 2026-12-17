@@ -386,6 +386,82 @@ class DashboardService:
         ok, reason = self._lifecycle.placement_allowed(self.customer_id)
         return None if ok else reason
 
+    def lifecycle_snapshot(
+        self, customer_id: Optional[str] = None
+    ) -> dict[str, Any]:
+        """
+        Build a Wagerly lifecycle payload for ``customer_id`` (default: self).
+
+        ``placement_allowed`` is fail-closed: lifecycle active + Guard flags +
+        no balance placement block + readable non-stale balance observation.
+        Never triggers a scan or bet.
+        """
+        from tt_elite_bot.customer_lifecycle import build_lifecycle_payload
+
+        cid = (customer_id or self.customer_id or "").strip() or self.customer_id
+        row = self._lifecycle.get(cid)
+        if row is None and cid == self.customer_id:
+            # Provision pending row for known customers on first read.
+            from tt_elite_bot.customer import OWNER_CUSTOMER_ID
+            from tt_elite_bot.customer_lifecycle import STATE_ACTIVE, STATE_PENDING
+
+            row = self._lifecycle.ensure_customer(
+                cid,
+                state=STATE_ACTIVE if cid == OWNER_CUSTOMER_ID else STATE_PENDING,
+            )
+
+        life_ok, life_reason = self._lifecycle.placement_allowed(cid)
+        block_reasons: list[str] = []
+        if not life_ok:
+            block_reasons.append(life_reason)
+
+        # Balance fail-closed (cached; do not refresh SportyBet here).
+        with customer_scope(cid):
+            freshness, _age = self._balance_freshness()
+            observed = self._balance_observed_at or self.ledger.get_meta(
+                "balance_observed_at"
+            )
+            bal_block = self._placement_block_public()
+            last_hist = self.ledger.get_meta("last_history_read_at")
+            balance_ngn = self._balance_ngn
+
+        if bal_block.get("placement_blocked"):
+            block_reasons.append(
+                str(
+                    bal_block.get("balance_block_admin_reason")
+                    or bal_block.get("balance_block_customer_reason")
+                    or "balance placement blocked"
+                )
+            )
+        # Fail-closed: missing/unreadable/stale balance never allows placement.
+        if balance_ngn is None or not observed or freshness in {
+            "stale",
+            "unavailable",
+        }:
+            block_reasons.append(
+                f"balance freshness '{freshness}' blocks placement (fail-closed)"
+            )
+
+        placement_ok = not block_reasons
+
+        last_engine = None
+        for candidate in (observed, last_hist):
+            text = str(candidate or "").strip()
+            if not text:
+                continue
+            if last_engine is None or text > last_engine:
+                last_engine = text
+
+        return build_lifecycle_payload(
+            row,
+            customer_id=cid,
+            placement_allowed=placement_ok,
+            placement_block_reason="; ".join(block_reasons),
+            balance_observed_at=observed,
+            balance_freshness=freshness,
+            last_successful_engine_read_at=last_engine,
+        )
+
     def settings_for_browser(self, settings: Optional[Settings] = None) -> Settings:
         """Settings copy with this customer's isolated user_data_dir."""
         base = settings or self.effective_settings()

@@ -38,9 +38,81 @@ LIFECYCLE_STATES = frozenset(
 # Placement is allowed only when active (and other gates pass).
 PLACEMENT_ALLOWED_STATES = frozenset({STATE_ACTIVE})
 
+# Wagerly-facing sync enum (UQ-053 / UQ-054) — distinct from raw lifecycle.
+SYNC_CONNECTION_PENDING = "connection_pending"
+SYNC_CONNECTED_PAUSED = "connected_paused"
+SYNC_CONNECTED_ACTIVE = "connected_active"
+SYNC_DISCONNECTED = "disconnected"
+SYNC_DISABLED = "disabled"
+SYNC_DATA_UNAVAILABLE = "data_unavailable"
+
+SYNC_STATES = frozenset(
+    {
+        SYNC_CONNECTION_PENDING,
+        SYNC_CONNECTED_PAUSED,
+        SYNC_CONNECTED_ACTIVE,
+        SYNC_DISCONNECTED,
+        SYNC_DISABLED,
+        SYNC_DATA_UNAVAILABLE,
+    }
+)
+
+# Activation rejection codes (stable contract for Wagerly).
+REJECT_CONFIRM_REQUIRED = "CONFIRM_REQUIRED"
+REJECT_CONNECTION_INCOMPLETE = "CONNECTION_INCOMPLETE"
+REJECT_STAKE_NOT_REVIEWED = "STAKE_NOT_REVIEWED"
+REJECT_GUARD_NOT_REVIEWED = "GUARD_NOT_REVIEWED"
+REJECT_DISABLED = "DISABLED"
+REJECT_DISCONNECTED = "DISCONNECTED"
+REJECT_ALREADY_ACTIVE = "ALREADY_ACTIVE"
+REJECT_INVALID_CUSTOMER = "INVALID_CUSTOMER"
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def derive_sync_state(row: Optional[dict[str, Any]]) -> str:
+    """
+    Map lifecycle row → Wagerly sync enum.
+
+    | Condition | sync_state |
+    |---|---|
+    | no row / unreadable | data_unavailable |
+    | state=disabled | disabled |
+    | state=disconnected | disconnected |
+    | not connection_ready (else) | connection_pending |
+    | connection_ready + paused/pending | connected_paused |
+    | connection_ready + active | connected_active |
+    """
+    if row is None:
+        return SYNC_DATA_UNAVAILABLE
+    state = str(row.get("state") or "").strip().lower()
+    if state == STATE_DISABLED:
+        return SYNC_DISABLED
+    if state == STATE_DISCONNECTED:
+        return SYNC_DISCONNECTED
+    conn_ready = bool(row.get("connection_ready"))
+    if not conn_ready:
+        return SYNC_CONNECTION_PENDING
+    if state == STATE_ACTIVE:
+        return SYNC_CONNECTED_ACTIVE
+    # paused, pending (with connection), or unknown → treat as connected but not live
+    return SYNC_CONNECTED_PAUSED
+
+
+def derive_connection_state(row: Optional[dict[str, Any]]) -> str:
+    """Coarse connection field: pending | connected | disconnected | disabled | unavailable."""
+    sync = derive_sync_state(row)
+    if sync == SYNC_DATA_UNAVAILABLE:
+        return "unavailable"
+    if sync == SYNC_DISABLED:
+        return "disabled"
+    if sync == SYNC_DISCONNECTED:
+        return "disconnected"
+    if sync == SYNC_CONNECTION_PENDING:
+        return "pending"
+    return "connected"
 
 
 def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
@@ -379,14 +451,102 @@ class CustomerLifecycleStore:
         state = str(row.get("state") or STATE_PENDING)
         if state not in PLACEMENT_ALLOWED_STATES:
             return False, f"customer lifecycle state '{state}' blocks placement"
+        # Active requires all review flags; re-check explicitly for fail-closed.
+        if not (
+            bool(row.get("connection_ready"))
+            and bool(row.get("stake_reviewed"))
+            and bool(row.get("guard_reviewed"))
+            and bool(row.get("admin_activated"))
+        ):
+            return False, "customer activation prerequisites incomplete"
         return True, ""
+
+    def activate_prerequisites(
+        self, customer_id: str, *, confirm: bool
+    ) -> tuple[bool, str, dict[str, Any]]:
+        """
+        Evaluate activation prerequisites without mutating state.
+
+        Returns ``(ok, rejection_code_or_empty, detail)``.
+        """
+        try:
+            cid = validate_customer_id(customer_id)
+        except Exception:
+            return False, REJECT_INVALID_CUSTOMER, {"customer_id": customer_id}
+        row = self.get(cid) or self.ensure_customer(cid)
+        detail = {
+            "customer_id": cid,
+            "lifecycle_state": row.get("state"),
+            "connection_ready": bool(row.get("connection_ready")),
+            "stake_reviewed": bool(row.get("stake_reviewed")),
+            "guard_reviewed": bool(row.get("guard_reviewed")),
+            "admin_activated": bool(row.get("admin_activated")),
+            "confirm": bool(confirm),
+        }
+        state = str(row.get("state") or STATE_PENDING)
+        if state == STATE_DISABLED:
+            return False, REJECT_DISABLED, detail
+        if state == STATE_DISCONNECTED:
+            return False, REJECT_DISCONNECTED, detail
+        if not confirm:
+            return False, REJECT_CONFIRM_REQUIRED, detail
+        if not bool(row.get("connection_ready")):
+            return False, REJECT_CONNECTION_INCOMPLETE, detail
+        if not bool(row.get("stake_reviewed")):
+            return False, REJECT_STAKE_NOT_REVIEWED, detail
+        if not bool(row.get("guard_reviewed")):
+            return False, REJECT_GUARD_NOT_REVIEWED, detail
+        if state == STATE_ACTIVE and bool(row.get("admin_activated")):
+            return False, REJECT_ALREADY_ACTIVE, detail
+        return True, "", detail
+
+    def activate_customer(
+        self, customer_id: str, *, confirm: bool
+    ) -> tuple[bool, str, dict[str, Any]]:
+        """
+        Activate a customer when all prerequisites pass.
+
+        Never starts a scan or places a bet. On success sets
+        ``admin_activated`` and promotes to ``active`` via ``set_flags``.
+        Returns ``(ok, rejection_code_or_empty, row_or_detail)``.
+        """
+        ok, code, detail = self.activate_prerequisites(
+            customer_id, confirm=confirm
+        )
+        if not ok:
+            return False, code, detail
+        cid = str(detail["customer_id"])
+        row = self.set_flags(cid, admin_activated=True)
+        # Promote + clear pause reason (set_flags keeps prior reason when None).
+        now = _utc_now()
+        with self._conn() as conn:
+            apply_customer_lifecycle_v1(conn, self.db_path)
+            conn.execute(
+                """
+                UPDATE customers
+                SET state = ?, admin_activated = 1, paused_reason = NULL,
+                    updated_at = ?
+                WHERE customer_id = ?
+                """,
+                (STATE_ACTIVE, now, cid),
+            )
+            row = dict(
+                conn.execute(
+                    "SELECT * FROM customers WHERE customer_id = ?", (cid,)
+                ).fetchone()
+            )
+        return True, "", row
 
 
 def connection_status_public(row: dict[str, Any]) -> dict[str, Any]:
     """Admin-safe connection status (no secrets / profile paths)."""
+    sync = derive_sync_state(row)
     return {
         "customer_id": row.get("customer_id"),
         "state": row.get("state"),
+        "lifecycle_state": row.get("state"),
+        "sync_state": sync,
+        "connection_state": derive_connection_state(row),
         "connection_ready": bool(row.get("connection_ready")),
         "stake_reviewed": bool(row.get("stake_reviewed")),
         "guard_reviewed": bool(row.get("guard_reviewed")),
@@ -396,4 +556,65 @@ def connection_status_public(row: dict[str, Any]) -> dict[str, Any]:
         "created_at": row.get("created_at"),
         "automation_paused": str(row.get("state"))
         in {STATE_PAUSED, STATE_DISABLED, STATE_DISCONNECTED, STATE_PENDING},
+    }
+
+
+def build_lifecycle_payload(
+    row: Optional[dict[str, Any]],
+    *,
+    customer_id: str,
+    placement_allowed: bool,
+    placement_block_reason: str = "",
+    balance_observed_at: Optional[str] = None,
+    balance_freshness: str = "unavailable",
+    last_successful_engine_read_at: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Customer-facing lifecycle snapshot for Wagerly (no secrets).
+
+    ``placement_allowed`` must already combine lifecycle + Guard + balance
+    fail-closed rules from the caller.
+    """
+    if row is None:
+        return {
+            "customer_id": customer_id,
+            "lifecycle_state": None,
+            "sync_state": SYNC_DATA_UNAVAILABLE,
+            "connection_state": "unavailable",
+            "placement_allowed": False,
+            "placement_block_reason": placement_block_reason
+            or "lifecycle data unavailable",
+            "pause_reason": None,
+            "last_state_change_at": None,
+            "balance_observed_at": balance_observed_at,
+            "balance_freshness": balance_freshness,
+            "last_successful_engine_read_at": last_successful_engine_read_at,
+            "connection_ready": False,
+            "stake_reviewed": False,
+            "guard_reviewed": False,
+            "admin_activated": False,
+            "created_at": None,
+            "updated_at": None,
+        }
+    sync = derive_sync_state(row)
+    return {
+        "customer_id": row.get("customer_id") or customer_id,
+        "lifecycle_state": row.get("state"),
+        "sync_state": sync,
+        "connection_state": derive_connection_state(row),
+        "placement_allowed": bool(placement_allowed),
+        "placement_block_reason": (
+            "" if placement_allowed else (placement_block_reason or "")
+        ),
+        "pause_reason": row.get("paused_reason"),
+        "last_state_change_at": row.get("updated_at"),
+        "balance_observed_at": balance_observed_at,
+        "balance_freshness": balance_freshness,
+        "last_successful_engine_read_at": last_successful_engine_read_at,
+        "connection_ready": bool(row.get("connection_ready")),
+        "stake_reviewed": bool(row.get("stake_reviewed")),
+        "guard_reviewed": bool(row.get("guard_reviewed")),
+        "admin_activated": bool(row.get("admin_activated")),
+        "created_at": row.get("created_at"),
+        "updated_at": row.get("updated_at"),
     }
