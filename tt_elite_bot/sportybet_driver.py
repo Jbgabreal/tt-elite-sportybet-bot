@@ -1004,6 +1004,156 @@ class SportyBetDriver:
             return 0.0
         return float(nums[0])
 
+    # Unmask hidden balance: bounded attempts and short waits.
+    BALANCE_UNMASK_MAX_ATTEMPTS = 2
+    BALANCE_UNMASK_WAIT_MS = 700
+
+    @staticmethod
+    def is_balance_text_masked(text: str) -> bool:
+        """True when wallet text is the eye-off mask (e.g. ``NGN ******``)."""
+        raw = (text or "").strip()
+        if not raw:
+            return False
+        return bool(re.search(r"[*•●∙·]|x{3,}|\.{3,}", raw, flags=re.I))
+
+    def _read_balance_raw(self) -> str:
+        raw = ""
+        loc = self.selectors.locate_balance(self.page)
+        if loc.count() > 0:
+            raw = loc.first.inner_text(timeout=5000)
+        return raw
+
+    def _locate_balance_eye_toggle(self) -> Optional[Any]:
+        """
+        Find the balance show/hide eye, strictly inside the header balance
+        widget. Returns a single-element locator or None.
+
+        Safety: candidates are searched only within a balance wrapper, must
+        be the toggle (``#j_toggleBalance`` / ``i.m-icon-toggle``), must not be
+        the refresh icon, and must carry no text (so a button labelled
+        Cashout / Delete / Place / Book can never match). Ambiguous matches
+        (more than one visible candidate in a wrapper) are skipped.
+        """
+        sel = self.selectors
+        forbidden = re.compile(r"cash\s*out|delete|place|book|refresh", re.I)
+        for widget_css in sel.balance_widget_css:
+            try:
+                widgets = self.page.locator(widget_css)
+                n_widgets = widgets.count()
+            except Exception:
+                continue
+            for wi in range(min(n_widgets, 3)):
+                widget = widgets.nth(wi)
+                for eye_css in sel.balance_eye_toggle_css:
+                    try:
+                        cands = widget.locator(eye_css)
+                        visible = [
+                            cands.nth(i)
+                            for i in range(min(cands.count(), 5))
+                            if cands.nth(i).is_visible()
+                        ]
+                    except Exception:
+                        continue
+                    if len(visible) != 1:
+                        continue
+                    el = visible[0]
+                    try:
+                        info = el.evaluate(
+                            """e => ({
+                                tag: e.tagName.toLowerCase(),
+                                id: e.id || '',
+                                cls: (e.getAttribute('class') || ''),
+                                text: (e.textContent || '').trim(),
+                                label: (e.getAttribute('aria-label') || '') + ' '
+                                     + (e.getAttribute('title') || ''),
+                                inWrapper: !!e.closest('.m-bablance-wrapper, .m-balance-gift-cluster'),
+                                inBetslip: !!e.closest('#betslip, .betslip, .bet-slip, [class*="betslip"], [class*="cashout"], [class*="modal"]'),
+                                clickableChild: !!e.querySelector('button, a, input')
+                            })"""
+                        )
+                    except Exception:
+                        continue
+                    classes = str(info.get("cls", "")).split()
+                    if not info.get("inWrapper") or info.get("inBetslip"):
+                        continue
+                    if info.get("clickableChild"):
+                        continue
+                    if info.get("id") == "j_refreshBalance" or "m-icon-refresh" in classes:
+                        continue
+                    if info.get("id") not in ("", "j_toggleBalance"):
+                        continue
+                    if info.get("id") != "j_toggleBalance" and "m-icon-toggle" not in classes:
+                        continue
+                    if info.get("tag") not in ("i", "span", "em", "svg"):
+                        continue
+                    if info.get("text"):
+                        continue
+                    if forbidden.search(str(info.get("label", ""))):
+                        continue
+                    return el
+        return None
+
+    def _unmask_balance_if_hidden(self, raw: str) -> str:
+        """
+        If the balance is masked (eye off), click the eye toggle inside the
+        balance widget (bounded), re-reading after each click. Returns the
+        latest raw text. Never raises; if still masked the caller stays
+        fail-closed exactly as before.
+        """
+        if not self.is_balance_text_masked(raw) or self.is_balance_text_readable(raw):
+            return raw
+        attempts = 0
+        for _ in range(self.BALANCE_UNMASK_MAX_ATTEMPTS):
+            # Re-check before every click: the toggle flips state, so never
+            # click again once the balance is showing.
+            try:
+                raw = self._read_balance_raw()
+            except Exception:
+                pass
+            if not self.is_balance_text_masked(raw):
+                break
+            eye = self._locate_balance_eye_toggle()
+            if eye is None:
+                logger.warning(
+                    "balance hidden; unmask failed (eye toggle not found in balance widget)"
+                )
+                return raw
+            try:
+                cls = (eye.get_attribute("class") or "").split()
+            except Exception:
+                cls = []
+            if "on" in cls:
+                # Toggle says "shown" but text is masked: state unclear, do
+                # not click (a click could hide a balance that is showing).
+                logger.warning(
+                    "balance hidden; unmask skipped (toggle already marked shown)"
+                )
+                return raw
+            attempts += 1
+            try:
+                eye.click(timeout=2000)
+            except Exception as exc:
+                logger.warning(
+                    "balance hidden; unmask click failed (%s)", type(exc).__name__
+                )
+            try:
+                self.page.wait_for_timeout(self.BALANCE_UNMASK_WAIT_MS)
+            except Exception:
+                pass
+            try:
+                raw = self._read_balance_raw()
+            except Exception:
+                pass
+            if self.is_balance_text_readable(raw):
+                logger.info(
+                    "SportyBet balance was hidden; unmasked via eye toggle (attempt %s)",
+                    attempts,
+                )
+                return raw
+        if not self.is_balance_text_readable(raw):
+            logger.warning("balance hidden; unmask failed")
+        return raw
+
     def read_balance_and_bets(self, *, navigate: bool = True) -> BalanceSnapshot:
         """
         Read wallet balance + open-bets count.
@@ -1018,10 +1168,9 @@ class SportyBetDriver:
         if navigate:
             self.goto_tournament()
         self.assert_session_ok()
-        raw = ""
-        loc = self.selectors.locate_balance(self.page)
-        if loc.count() > 0:
-            raw = loc.first.inner_text(timeout=5000)
+        raw = self._read_balance_raw()
+        if not self.is_balance_text_readable(raw):
+            raw = self._unmask_balance_if_hidden(raw)
         readable = self.is_balance_text_readable(raw)
         available = self._parse_ngn(raw) if readable else 0.0
         # Open bets count is best-effort SportyBet chrome scrape (often has

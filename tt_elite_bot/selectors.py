@@ -216,6 +216,28 @@ class SportyBetSelectors:
     )
     balance_text_re: str = r"NGN|₦"
 
+    # Balance show/hide "eye" toggle (SportyBet NG desktop header, from the
+    # public site bundle): the header renders
+    #   div.m-info > div.m-balance-gift-cluster > div.m-bablance-wrapper
+    #     > span#j_balance.m-text.m-balance
+    #     + i#j_toggleBalance.m-icon-toggle[.on]
+    #     + i#j_refreshBalance.m-icon-refresh
+    # ("m-bablance-wrapper" is SportyBet's own spelling). ``on`` on the toggle
+    # means the balance is shown; without ``on`` it renders "NGN ******".
+    # Every candidate MUST be scoped to the balance wrapper so the click can
+    # never land on the refresh icon or any bet-slip / Cashout / Delete /
+    # Place / Book control.
+    balance_widget_css: tuple[str, ...] = (
+        "#j_page_header .m-bablance-wrapper",
+        ".m-login-bar .m-bablance-wrapper",
+        ".m-bablance-wrapper",
+        "#j_page_header .m-info .m-balance-gift-cluster",
+    )
+    balance_eye_toggle_css: tuple[str, ...] = (
+        "#j_toggleBalance",
+        "i.m-icon-toggle",
+    )
+
     # Tournament / match list — prefer real SportyBet row classes
     match_row: str = (
         "div.m-table-row.m-content-row.match-row, "
