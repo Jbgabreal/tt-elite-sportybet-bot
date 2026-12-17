@@ -160,7 +160,9 @@ class TestBookingCodeSentinel:
         assert _is_valid_booking_code("CANCEL") is False
         assert _is_valid_booking_code("XK9P2M") is True
         assert _is_valid_booking_code("ABC123") is True
-        assert _is_valid_booking_code("ABCDEF") is False  # no digit
+        # SportyBet issues all-letter codes; digit presence is not required.
+        assert _is_valid_booking_code("ABCDEF") is True
+        assert _is_valid_booking_code("RYSCZY") is True
 
     def test_read_booking_code_skips_logout_token(
         self, chromium_page, tmp_path

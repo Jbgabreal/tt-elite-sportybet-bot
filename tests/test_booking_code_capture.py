@@ -12,6 +12,8 @@ from tt_elite_bot.booking_code_capture import (
     DEFAULT_POST_PLACE_CODE_TIMEOUT_S,
     booking_code_missing_log_line,
     extract_booking_code_from_modal_text,
+    is_strict_booking_code,
+    is_valid_booking_code,
     match_history_for_ticket_id,
     missing_booking_code,
     needs_ticket_id_backfill,
@@ -63,6 +65,16 @@ def _driver(tmp_path, page) -> SportyBetDriver:
     return driver
 
 
+_REAL_ALL_LETTER_CODES = (
+    "RYSCZY",
+    "VNLXEZ",
+    "MECJGR",
+    "GNUKHN",
+    "SJRYLF",
+    "HXNVAD",
+)
+
+
 class TestExtractAndRedact:
     def test_extract_near_label(self) -> None:
         text = "Bet Successful\nBooking Code\nPL7K2Q\nStake NGN 600"
@@ -75,6 +87,69 @@ class TestExtractAndRedact:
     def test_extract_rejects_sentinel(self) -> None:
         text = "Bet Successful\nLOGOUT\nCANCEL"
         assert extract_booking_code_from_modal_text(text) is None
+
+    @pytest.mark.parametrize("code", _REAL_ALL_LETTER_CODES)
+    def test_all_letter_codes_are_valid(self, code: str) -> None:
+        assert is_valid_booking_code(code) is True
+        assert sanitize_booking_code(code) == code
+
+    @pytest.mark.parametrize("code", _REAL_ALL_LETTER_CODES)
+    def test_extract_real_all_letter_codes_from_modal(self, code: str) -> None:
+        text = (
+            "Submission Successful Total Stake 10,700.00 Potential Win "
+            f"15,836.00 Booking Code {code} OK Rebet Check Bet History"
+        )
+        assert extract_booking_code_from_modal_text(text) == code
+
+    def test_mixed_alphanumeric_still_passes(self) -> None:
+        assert is_valid_booking_code("PL7K2Q") is True
+        assert is_valid_booking_code("ABC123") is True
+        assert extract_booking_code_from_modal_text(
+            "Booking Code PL7K2Q"
+        ) == "PL7K2Q"
+
+    def test_blocklisted_label_token_rejected(self) -> None:
+        assert is_valid_booking_code("SPORTS") is False
+        assert is_valid_booking_code("LOGOUT") is False
+        assert (
+            extract_booking_code_from_modal_text("Booking Code SPORTS") is None
+        )
+
+    def test_unanchored_words_rejected(self) -> None:
+        text = "SPORTS REBET CASHOUT HISTORY SINGLE BUTTON"
+        assert extract_booking_code_from_modal_text(text) is None
+
+    def test_no_booking_code_label_returns_none(self) -> None:
+        text = (
+            "Submission Successful Total Stake 10,700.00 "
+            "Potential Win 15,836.00 RYSCZY OK Rebet Check Bet History"
+        )
+        assert extract_booking_code_from_modal_text(text) is None
+
+    def test_extract_tolerates_copy_between_label_and_code(self) -> None:
+        assert (
+            extract_booking_code_from_modal_text("Booking Code Copy RYSCZY")
+            == "RYSCZY"
+        )
+        assert (
+            extract_booking_code_from_modal_text("Booking Code\nCopy\nVNLXEZ")
+            == "VNLXEZ"
+        )
+
+    def test_extract_rejects_truncated_long_token(self) -> None:
+        assert (
+            extract_booking_code_from_modal_text("Booking Code RYSCZYX")
+            is None
+        )
+        assert (
+            extract_booking_code_from_modal_text("Booking Code ABCDEFG")
+            is None
+        )
+
+    def test_strict_validator_requires_digit(self) -> None:
+        assert is_strict_booking_code("PL7K2Q") is True
+        assert is_strict_booking_code("RYSCZY") is False
+        assert is_strict_booking_code("TENNIS") is False
 
     def test_redact_amounts(self) -> None:
         text = "Stake: NGN 1,200.50 Balance NGN 199,318.49 code PL7K2Q"
@@ -89,6 +164,57 @@ class TestExtractAndRedact:
 
 
 class TestModalCapturePlaywright:
+    @pytest.mark.parametrize("word", ("TENNIS", "COPIED", "SYSTEM", "DOUBLE"))
+    def test_chrome_ui_words_alone_return_nothing(
+        self, chromium_page, tmp_path, word: str
+    ) -> None:
+        chromium_page.set_content(f"<div>{word}</div>")
+        driver = _driver(tmp_path, chromium_page)
+        assert driver._read_booking_code() == ""
+        assert driver._read_post_place_booking_code(timeout_s=0.8) is None
+
+    def test_tennis_chrome_plus_modal_returns_all_letter_code(
+        self, chromium_page, tmp_path
+    ) -> None:
+        html = """
+        <div>TENNIS</div>
+        <div class="booking-modal" data-op="successModal" style="display:block">
+          <div>Booking Code</div>
+          <div class="booking-code" data-op="bookingCode">VNLXEZ</div>
+        </div>
+        """
+        chromium_page.set_content(html)
+        driver = _driver(tmp_path, chromium_page)
+        assert driver._read_booking_code() == "VNLXEZ"
+        assert driver._read_post_place_booking_code(timeout_s=2.0) == "VNLXEZ"
+
+    def test_open_bet_card_fingerprints_ignore_ui_words(self) -> None:
+        legs = SportyBetDriver._parse_open_bet_card_blocks(
+            [
+                "Open TENNIS SYSTEM DOUBLE\n"
+                "Smith, John vs Doe, Jane\n"
+                "11:05"
+            ]
+        )
+        assert legs
+        for leg in legs:
+            fp = leg.ticket_fingerprint or ""
+            assert "TENNIS" not in fp
+            assert "SYSTEM" not in fp
+            assert "DOUBLE" not in fp
+            assert fp.startswith("single:") or fp.startswith("acca:")
+
+    def test_open_bet_card_keeps_digit_booking_fingerprint(self) -> None:
+        legs = SportyBetDriver._parse_open_bet_card_blocks(
+            [
+                "Open Booking PL7K2Q\n"
+                "Smith, John vs Doe, Jane\n"
+                "11:05"
+            ]
+        )
+        assert legs
+        assert any(leg.ticket_fingerprint == "PL7K2Q" for leg in legs)
+
     def test_reads_code_after_confirm(self, chromium_page, tmp_path) -> None:
         chromium_page.set_content(CONFIRM_HTML)
         driver = _driver(tmp_path, chromium_page)

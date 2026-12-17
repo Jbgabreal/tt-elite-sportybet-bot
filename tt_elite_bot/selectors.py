@@ -413,7 +413,10 @@ class SportyBetSelectors:
         "[data-op='bookingCode']",
         "[class*='share-code']",
     )
-    booking_code_text_re: str = r"^[A-Z0-9]{6}$"
+    # Page-wide text match requires a digit so chrome words (TENNIS, …) never
+    # match. All-letter SportyBet codes are found via CSS nodes inside the
+    # booking/success modal or label-anchored text extraction.
+    booking_code_text_re: str = r"^(?=[A-Z0-9]*\d)[A-Z0-9]{6}$"
     # Booking Code popup that overlays the betslip after Book Bet.
     booking_modal_css: tuple[str, ...] = (
         "[class*='booking-modal']",
@@ -579,9 +582,13 @@ class SportyBetSelectors:
             text_re=self.overlay_dismiss_text_re,
         )
 
-    def locate_booking_code(self, page: Any):
+    def locate_booking_code(self, page: Any, *, root: Any = None):
+        """Locate booking-code nodes; pass ``root`` to scope to a modal."""
+        target = root if root is not None else page
         return locate_any(
-            page, css=self.booking_code_css, text_re=self.booking_code_text_re
+            target,
+            css=self.booking_code_css,
+            text_re=self.booking_code_text_re,
         )
 
     def locate_booking_modal(self, page: Any):
