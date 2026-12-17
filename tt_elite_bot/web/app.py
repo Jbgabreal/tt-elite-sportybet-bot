@@ -32,6 +32,13 @@ from tt_elite_bot.customer_lifecycle import (
     sanitize_pause_reason,
 )
 from tt_elite_bot.customer_runtime import customer_scope
+from tt_elite_bot.remote_access import (
+    RemoteRateLimiter,
+    is_remote_request,
+    parse_remote_allowlist,
+    rate_limit_client_key,
+    remote_path_allowed,
+)
 from tt_elite_bot.secrets_redact import redact_secrets, refuse_secret_leak
 from tt_elite_bot.web.schemas import (
     ActivateCustomerRequest,
@@ -159,6 +166,44 @@ def create_app(
     app.state.auth_store = store
     app.state.jwt_verifier = jwt_verifier
     app.state.allow_localhost_owner_fallback = allow_localhost_fallback
+    app.state.remote_allowlist = parse_remote_allowlist()
+    app.state.remote_rate_limiter = RemoteRateLimiter()
+
+    @app.middleware("http")
+    async def remote_tunnel_gates(request: Request, call_next):
+        """
+        Fail-closed remote classification: path allowlist + optional rate limit.
+
+        Local traffic is unchanged. Remote non-allowlisted paths → 404.
+        """
+        if is_remote_request(request):
+            path = request.url.path or ""
+            method = (request.method or "GET").upper()
+            allowlist = getattr(request.app.state, "remote_allowlist", None)
+            # Dashboard HTML/static are not on the Wagerly allowlist; remote
+            # GET / must not embed the owner token (handled in the route).
+            # Non-API remote paths: refuse with 403 (no token page) rather than
+            # 404, so operators know the tunnel reached the engine.
+            if path.startswith("/api/"):
+                if not remote_path_allowed(method, path, allowlist):
+                    return Response(status_code=404, content="Not Found")
+                limiter: RemoteRateLimiter = getattr(
+                    request.app.state, "remote_rate_limiter", None
+                ) or RemoteRateLimiter()
+                if not limiter.allow(rate_limit_client_key(request)):
+                    return Response(
+                        status_code=429,
+                        content="Too Many Requests",
+                        headers={"Retry-After": "60"},
+                    )
+            elif path in {"/", "/favicon.ico"} or path.startswith("/static"):
+                # HTML/static: allowed through without owner-token inject.
+                pass
+            elif path.startswith("/docs") or path.startswith("/openapi"):
+                return Response(status_code=404, content="Not Found")
+            else:
+                return Response(status_code=404, content="Not Found")
+        return await call_next(request)
 
     @app.middleware("http")
     async def api_headers_and_customer_bind(request: Request, call_next):
@@ -208,11 +253,12 @@ def create_app(
     @app.get("/", response_class=HTMLResponse)
     def index(request: Request) -> HTMLResponse:
         # Localhost page load injects owner bearer for dashboard.js writes.
-        # Token is never written to logs; only embedded for 127.0.0.1 HTML.
-        host = (request.client.host if request.client else "") or ""
+        # Token is never written to logs; never embedded for remote/tunnelled HTML.
         inject = ""
-        if host in {"127.0.0.1", "::1", "localhost", "testclient"}:
-            inject = store.token_for(OWNER_CUSTOMER_ID) or store.ensure_owner_token()
+        if not is_remote_request(request):
+            host = (request.client.host if request.client else "") or ""
+            if host in {"127.0.0.1", "::1", "localhost", "testclient"}:
+                inject = store.token_for(OWNER_CUSTOMER_ID) or store.ensure_owner_token()
         return templates.TemplateResponse(
             request=request,
             name="index.html",

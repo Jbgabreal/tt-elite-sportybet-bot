@@ -236,6 +236,21 @@ for /f "usebackq delims=" %%A in (`".venv\Scripts\python.exe" -m tt_elite_bot.au
 
 Requires `WAGERLY_JWT_KEYS` or `.tt_elite_secrets.json` (`jwt_keys`) next to the DB.
 
+### Remote tunnel (ngrok) hardening
+
+If Wagerly reaches this PC through ngrok (or any reverse proxy), keep
+`--host 127.0.0.1`. Tunnelled requests are classified as **remote**: no owner
+HTML token inject, no localhost owner GET fallback, no opaque owner bearer, no
+auditor JWT — only Wagerly customer/admin JWTs on the remote path allowlist
+(default includes `GET /api/lifecycle`, `POST /api/lifecycle/pause`, admin
+lifecycle/reviews/activate/pause, plus status/summary/history/activity). Full
+details: `docs/AUTH_ADMIN.md`. Sample edge policy:
+`docs/examples/ngrok-traffic-policy.yml`.
+
+```bat
+ngrok http --url=YOUR_STATIC_DOMAIN.ngrok-free.app 127.0.0.1:8000 --traffic-policy-file=docs/examples/ngrok-traffic-policy.yml
+```
+
 ---
 
 ## Tests
