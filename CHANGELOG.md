@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Fixed — customer login when the profile is already signed in to SportyBet
+
+- Cause: retrying the Wagerly login for `habibat-test` (~16:00 ET, 2026-12-17)
+  opened a customer profile that was already signed in from the earlier
+  attempt. No login form was on the page, so `fill_credentials` failed with
+  `TimeoutError` and Wagerly showed "Sign-in failed (TimeoutError)".
+- `fill_credentials` now navigates, waits briefly (up to 8 s) for the header to
+  hydrate, and returns `False` without touching any login input when
+  `_header_looks_logged_in()` is true. The worker then reports `signed_in`, so
+  the existing signed-in path reads the balance (including the PR #58 unmask)
+  and marks the customer connected.
+- If filling the login form raises but the profile is signed in by then, the
+  worker also continues as `signed_in` instead of failing.
+- No phone number, password or code is logged.
+- Tests: `tests/test_already_logged_in_profile.py`.
+
 ### Fixed — false SMS verification prompt on customer login; headed customer login browser
 
 - Cause: customer login (`habibat-test`, 2026-12-17 ~15:18 ET) showed

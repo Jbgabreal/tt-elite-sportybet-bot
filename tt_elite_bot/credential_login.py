@@ -302,10 +302,55 @@ def wait_for_outcome(driver: Any, *, timeout_s: float = 20.0, poll_s: float = 0.
     return last
 
 
-def fill_credentials(driver: Any, phone_digits: str, password: str) -> None:
-    """Open the login form and submit phone + password (never logged)."""
+ALREADY_SIGNED_IN_WAIT_SECONDS = 8.0
+
+
+def _logged_in(driver: Any) -> bool:
+    try:
+        return bool(driver._header_looks_logged_in())
+    except Exception:
+        return False
+
+
+def wait_for_session_or_login_form(
+    driver: Any, *, timeout_s: float = ALREADY_SIGNED_IN_WAIT_SECONDS, poll_s: float = 0.5
+) -> str:
+    """After navigation, wait briefly for the header to hydrate.
+
+    Returns ``signed_in`` when the header shows an authenticated session,
+    ``login_form`` when the login form / Login button is visible, else ``unknown``.
+    """
+    page = driver.page
+    deadline = time.monotonic() + timeout_s
+    while True:
+        if _logged_in(driver):
+            return "signed_in"
+        if _first_visible(page, PASSWORD_INPUT_CANDIDATES) is not None:
+            return "login_form"
+        try:
+            btn = page.locator(driver.selectors.login_button)
+            if btn.count() > 0 and btn.first.is_visible():
+                return "login_form"
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            return "signed_in" if _logged_in(driver) else "unknown"
+        try:
+            page.wait_for_timeout(int(poll_s * 1000))
+        except Exception:
+            time.sleep(poll_s)
+
+
+def fill_credentials(driver: Any, phone_digits: str, password: str) -> bool:
+    """Open the login form and submit phone + password (never logged).
+
+    Returns ``False`` without touching any login input when the customer's
+    profile is already signed in to SportyBet; ``True`` after submitting.
+    """
     page = driver.page
     driver.goto_tournament()
+    if wait_for_session_or_login_form(driver) == "signed_in":
+        return False
     if _first_visible(page, PASSWORD_INPUT_CANDIDATES) is None:
         btn = page.locator(driver.selectors.login_button)
         if btn.count() == 0:
@@ -322,6 +367,7 @@ def fill_credentials(driver: Any, phone_digits: str, password: str) -> None:
     if submit is None:
         raise RuntimeError("SportyBet login submit button not found")
     submit.click(timeout=8000)
+    return True
 
 
 def fill_otp(driver: Any, code: str) -> None:
@@ -523,10 +569,23 @@ class CustomerLoginManager:
                     self._emit(p, LoginOutcome(STATE_BUSY, "Another browser action is running for this account"))
                     return
                 try:
-                    fill_credentials(driver, phone_digits, password)
+                    submitted = fill_credentials(driver, phone_digits, password)
+                except Exception:
+                    # The session may have hydrated late: if the profile is now
+                    # signed in, continue as connected instead of failing.
+                    if _logged_in(driver):
+                        submitted = False
+                    else:
+                        raise
                 finally:
                     password = ""  # drop the reference as soon as it is typed
-                state = wait_for_outcome(driver, timeout_s=self._outcome_timeout)
+                if not submitted:
+                    state = STATE_SIGNED_IN
+                    logger.info(
+                        "Customer login %s: profile already signed in; login form skipped", cid
+                    )
+                else:
+                    state = wait_for_outcome(driver, timeout_s=self._outcome_timeout)
                 self._on_event(cid, "connection.login_submitted", state)
                 if state in (STATE_OTP_REQUIRED, STATE_INVALID_OTP):
                     try:
