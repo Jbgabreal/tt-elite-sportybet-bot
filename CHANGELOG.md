@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Fixed — unmask a hidden SportyBet balance (eye off) before staking
+
+- Cause: from 06:35 ET on 2026-12-17 the live bot placed nothing because the
+  SportyBet balance was hidden (eye icon off, shows `NGN ******`). The strict
+  fail-closed balance rule (#45) correctly refuses to place without a numeric
+  balance.
+- `SportyBetDriver.read_balance_and_bets` now, when the balance text is masked,
+  clicks the balance show/hide eye **inside the header balance widget** (up to 2
+  attempts, 700 ms wait each), re-reading before and after each click, and
+  continues with the fresh read. Because every balance read before staking
+  (scan start, per-bet re-read, aging refresh, manual/dashboard refresh) goes
+  through this method, all of them benefit.
+- Selectors are scoped to `.m-bablance-wrapper` (SportyBet's spelling) /
+  `#j_page_header`: `#j_toggleBalance`, then `i.m-icon-toggle`. The candidate must
+  be the toggle, not `#j_refreshBalance`, carry no text, and not sit in the
+  betslip or a modal. If the toggle already has class `on`, it is not clicked.
+- If the balance is still unreadable, behaviour is unchanged: fail closed
+  (`BALANCE_HIDDEN`), logged as `balance hidden; unmask failed`.
+- Stake rule unchanged: 5% of balance, rounded down to the nearest ₦100.
+- Tests: `tests/test_unmask_hidden_balance.py`.
+
 ### Added — live SportyBet connection for non-owner Wagerly customers (D10)
 
 - `credential_login.py`: per-customer credential login + SMS/OTP relay worker. The owner is refused, and secrets are never stored or logged.
