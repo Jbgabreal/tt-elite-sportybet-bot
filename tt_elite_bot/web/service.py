@@ -1210,6 +1210,10 @@ class DashboardService:
             )
         self.ledger.set_meta("balance_observed_at", observed_at)
         self.ledger.set_meta("balance_ngn_last", f"{value:.4f}")
+        # A verified numeric read supersedes any prior balance-read block
+        # (for example BALANCE_UNREADABLE).  The block is balance-specific;
+        # lifecycle, pause, and live-confirmation gates are evaluated separately.
+        self._clear_placement_block()
         self._note_start_of_day_balance(value, settings=settings)
         return True
 
