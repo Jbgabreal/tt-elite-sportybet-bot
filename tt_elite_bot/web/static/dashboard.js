@@ -789,7 +789,12 @@
         try {
           const state = await api("/api/scan-all/status");
           const active = (state.items || []).filter((x) => x.running);
-          const details = (state.items || []).map((x) => `${x.customer_id}: ${x.running ? (x.phase || "scanning") : (x.message || "idle")}`).join(" · ");
+          const phaseLabel = (x) => {
+            if (!x.running) return x.message || "Ready";
+            const labels = { strategy: "Scanning matches…", h2h: "Checking form…", placement: "Applying safeguards…", settle: "Settling tickets…" };
+            return labels[x.phase] || "Scanning…";
+          };
+          const details = (state.items || []).map((x) => `${x.customer_id}: ${phaseLabel(x)}`).join(" · ");
           $("scan-badge").textContent = active.length ? `scanning ${active.length} customers` : "idle";
           $("scan-message").textContent = details || (active.length ? "Customer scans in progress…" : "Customer scans complete");
           if (!active.length) {
