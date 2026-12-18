@@ -470,6 +470,7 @@ class DashboardService:
 
         # Stash freshness metadata for lifecycle_snapshot callers.
         self._last_placement_eval_meta = {
+            "balance_ngn": balance_ngn,
             "balance_observed_at": observed,
             "balance_freshness": freshness,
             "last_history_read_at": last_hist,
@@ -519,6 +520,7 @@ class DashboardService:
             customer_id=cid,
             placement_allowed=placement_ok,
             placement_block_reason="; ".join(block_reasons),
+            balance_ngn=meta.get("balance_ngn"),
             balance_observed_at=observed,
             balance_freshness=freshness,
             last_successful_engine_read_at=last_engine,

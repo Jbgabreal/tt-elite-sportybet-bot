@@ -456,6 +456,8 @@ class LifecycleOut(BaseModel):
     placement_block_reason: str = ""
     pause_reason: Optional[str] = None
     last_state_change_at: Optional[str] = None
+    # Last successfully parsed balance; may be cached when freshness is not fresh.
+    balance_ngn: Optional[float] = None
     balance_observed_at: Optional[str] = None
     balance_freshness: str = "unavailable"
     last_successful_engine_read_at: Optional[str] = None
