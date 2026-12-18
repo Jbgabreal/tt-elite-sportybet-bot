@@ -364,6 +364,17 @@ def create_app(
         request.state.customer = ctx
         return svc.start_scan_all_customers()
 
+    @app.post("/api/scan-all")
+    def api_scan_all_local(
+        request: Request,
+        ctx: CustomerContext = Depends(require_customer),
+    ) -> dict[str, Any]:
+        """Local owner-dashboard alias for the admin fan-out action."""
+        if ctx.customer_id != OWNER_CUSTOMER_ID:
+            raise HTTPException(status_code=403, detail="owner access required")
+        request.state.customer = ctx
+        return svc.start_scan_all_customers()
+
     @app.get("/api/scan/status", response_model=ScanStatusOut)
     def api_scan_status(
         request: Request,

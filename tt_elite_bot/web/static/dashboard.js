@@ -777,7 +777,7 @@
   $("btn-scan-all").addEventListener("click", async () => {
     if (!confirm("Queue a scan for every connected customer?")) return;
     try {
-      const result = await api("/api/admin/scan-all", { method: "POST", body: "{}" });
+      const result = await api("/api/scan-all", { method: "POST", body: "{}" });
       const queued = (result.queued || []).join(", ") || "none";
       const skipped = (result.skipped || []).length;
       toast(`Customer scans queued: ${queued}${skipped ? `; skipped ${skipped}` : ""}`);
