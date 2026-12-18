@@ -3420,6 +3420,121 @@ class Ledger:
                 updated_tickets += 1
         return {"scan_legs": updated_legs, "tickets": updated_tickets}
 
+    def import_shared_scorelines(
+        self, *, source_customer_id: str = "owner", session_date: Optional[str] = None
+    ) -> int:
+        """Copy authoritative admin scorelines into this customer's ledger.
+
+        Match outcomes are shared facts; tickets and P&L remain customer-scoped.
+        Existing customer rows are never overwritten so a later reconciliation
+        can still identify a conflict.
+        """
+        if self.customer_id == source_customer_id:
+            return 0
+        day = session_date or _today()
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT match_id, player_a, player_b, winner, score_a, score_b,
+                       session_date, settled_at, first_seen_at, match_order,
+                       match_time
+                FROM leg_scorelines
+                WHERE customer_id = ? AND session_date = ?
+                """,
+                (source_customer_id, day),
+            ).fetchall()
+            copied = 0
+            for row in rows:
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO leg_scorelines(
+                        customer_id, match_id, player_a, player_b, winner,
+                        score_a, score_b, session_date, settled_at,
+                        first_seen_at, match_order, match_time
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        self.customer_id,
+                        row["match_id"], row["player_a"], row["player_b"],
+                        row["winner"], row["score_a"], row["score_b"],
+                        row["session_date"], row["settled_at"],
+                        row["first_seen_at"], row["match_order"], row["match_time"],
+                    ),
+                )
+                copied += int(cur.rowcount or 0)
+            return copied
+
+    def settle_from_shared_customer_outcomes(
+        self, *, source_customer_id: str = "owner", session_date: Optional[str] = None
+    ) -> dict[str, int]:
+        """Apply settled admin leg outcomes to this customer's own tickets.
+
+        The owner/customer ledger remains the source of the shared match fact;
+        only tickets already present in this customer's ledger are changed.
+        """
+        if self.customer_id == source_customer_id:
+            return {"scan_legs": 0, "tickets": 0}
+        day = session_date or _today()
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT match_id, selection, outcome, final_score
+                FROM scan_legs
+                WHERE customer_id = ? AND session_date = ?
+                  AND UPPER(COALESCE(outcome, '')) IN ('WON', 'LOST', 'VOID')
+                """,
+                (source_customer_id, day),
+            ).fetchall()
+            outcomes = {
+                (str(r["match_id"] or "").strip(), str(r["selection"] or "").strip().lower()):
+                (str(r["outcome"]).upper(), r["final_score"])
+                for r in rows
+            }
+            if not outcomes:
+                return {"scan_legs": 0, "tickets": 0}
+            updated_legs = 0
+            for key, (outcome, final_score) in outcomes.items():
+                cur = conn.execute(
+                    """
+                    UPDATE scan_legs SET outcome = ?, final_score = ?, settled_at = ?
+                    WHERE customer_id = ? AND session_date = ? AND match_id = ?
+                      AND LOWER(selection) = ? AND (outcome IS NULL OR outcome = '')
+                    """,
+                    (outcome, final_score, _utc_now(), self.customer_id, day, key[0], key[1]),
+                )
+                updated_legs += int(cur.rowcount or 0)
+
+            updated_tickets = 0
+            tickets = conn.execute(
+                """SELECT ticket_id, legs_json FROM tickets
+                   WHERE customer_id = ? AND session_date = ? AND status = 'open'""",
+                (self.customer_id, day),
+            ).fetchall()
+            for ticket in tickets:
+                legs = json.loads(ticket["legs_json"] or "[]")
+                leg_results = []
+                for leg in legs:
+                    key = (str(leg.get("match_id") or "").strip(), str(leg.get("selection") or "").strip().lower())
+                    item = outcomes.get(key)
+                    leg_results.append(item[0] if item else None)
+                if not leg_results or any(x is None for x in leg_results):
+                    continue
+                if "LOST" in leg_results:
+                    result, label = "loss", "LOSS"
+                elif all(x == "VOID" for x in leg_results):
+                    result, label = "void", "VOID"
+                elif all(x in {"WON", "VOID"} for x in leg_results):
+                    result, label = "win", "WIN"
+                else:
+                    continue
+                conn.execute(
+                    """UPDATE tickets SET result = ?, status = 'settled', settled_at = ?, outcome = ?
+                       WHERE customer_id = ? AND ticket_id = ? AND status = 'open'""",
+                    (result, _utc_now(), label, self.customer_id, ticket["ticket_id"]),
+                )
+                updated_tickets += 1
+            return {"scan_legs": updated_legs, "tickets": updated_tickets}
+
     @staticmethod
     def _slice_leg_stats(rows: Sequence[Any]) -> dict[str, Any]:
         """Count / settled WR / flat-1u ROI for a subset of scan_legs rows."""
