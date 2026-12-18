@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from tt_elite_bot.auth import CustomerContext, require_customer
 from tt_elite_bot.credential_login import (
@@ -56,6 +56,15 @@ LOGIN_WINDOW_SECONDS = 15 * 60
 MIN_STAKE_PCT = 0.005
 MAX_STAKE_PCT = 0.10
 MIN_INTERVAL_MINUTES = 10
+MIN_CUSTOMER_STAKE_NGN = 10.0
+VALID_STAKE_MODES = {"percentage", "fixed"}
+VALID_ROUNDING_RULES = {
+    "none",
+    "round_nearest_50",
+    "round_down_50",
+    "round_up_50",
+    "round_down_100",
+}
 
 
 class ConnectionLoginRequest(BaseModel):
@@ -83,6 +92,35 @@ class ConnectionAutomationRequest(BaseModel):
     interval_minutes: int = Field(default=20, ge=MIN_INTERVAL_MINUTES, le=240)
     live: bool = False
     live_confirm_phrase: Optional[str] = None
+    stake_mode: Optional[str] = None
+    fixed_stake_ngn: Optional[float] = Field(default=None, ge=0.0)
+    min_stake_ngn: Optional[float] = Field(default=None, ge=MIN_CUSTOMER_STAKE_NGN)
+    max_stake_ngn: Optional[float] = Field(default=None, ge=0.0)
+    rounding_rule: Optional[str] = None
+    min_balance_ngn: Optional[float] = Field(default=None, ge=0.0)
+    floor_to_min_stake: Optional[bool] = None
+
+    @field_validator("stake_mode")
+    @classmethod
+    def _validate_stake_mode(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip().lower()
+        if cleaned not in VALID_STAKE_MODES:
+            raise ValueError(f"stake_mode must be one of {sorted(VALID_STAKE_MODES)}")
+        return cleaned
+
+    @field_validator("rounding_rule")
+    @classmethod
+    def _validate_rounding_rule(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip().lower()
+        if cleaned not in VALID_ROUNDING_RULES:
+            raise ValueError(
+                f"rounding_rule must be one of {sorted(VALID_ROUNDING_RULES)}"
+            )
+        return cleaned
 
 
 class ConnectionDisconnectRequest(BaseModel):
@@ -268,6 +306,13 @@ class ConnectionService:
                     "execution_mode": settings.execution_mode,
                     "live_confirmed": bool(settings.live_confirmed),
                     "stake_pct": float(settings.strategy.stake_pct),
+                    "stake_mode": str(settings.strategy.stake_mode),
+                    "fixed_stake_ngn": float(settings.strategy.fixed_stake_ngn),
+                    "min_stake_ngn": float(settings.strategy.min_stake_ngn),
+                    "max_stake_ngn": float(settings.strategy.max_stake_ngn),
+                    "rounding_rule": str(settings.strategy.rounding_rule),
+                    "min_balance_ngn": float(settings.strategy.min_balance_ngn),
+                    "floor_to_min_stake": bool(settings.strategy.floor_to_min_stake),
                 },
             }
 
@@ -377,10 +422,43 @@ def register_connection_routes(app: FastAPI, svc: Any) -> ConnectionService:
         if body.live and (body.live_confirm_phrase or "").strip() != LIVE_CONFIRM_PHRASE:
             raise HTTPException(status_code=400, detail="live requires the confirmation phrase")
         with customer_scope(cid):
-            prev_stake = float(svc.get_settings().strategy.stake_pct)
-            strat = svc.get_settings().strategy.model_copy(
-                update={"stake_pct": float(body.stake_pct)}
+            prev_strat = svc.get_settings().strategy
+            updates: dict[str, Any] = {"stake_pct": float(body.stake_pct)}
+            custom_stake_supplied = any(
+                v is not None
+                for v in (
+                    body.stake_mode,
+                    body.fixed_stake_ngn,
+                    body.min_stake_ngn,
+                    body.max_stake_ngn,
+                    body.rounding_rule,
+                    body.min_balance_ngn,
+                    body.floor_to_min_stake,
+                )
             )
+            if body.stake_mode is not None:
+                updates["stake_mode"] = body.stake_mode
+            if body.fixed_stake_ngn is not None:
+                updates["fixed_stake_ngn"] = float(body.fixed_stake_ngn)
+            if body.min_stake_ngn is not None:
+                updates["min_stake_ngn"] = float(body.min_stake_ngn)
+            if body.max_stake_ngn is not None:
+                updates["max_stake_ngn"] = float(body.max_stake_ngn)
+            if body.rounding_rule is not None:
+                updates["rounding_rule"] = body.rounding_rule
+            if body.min_balance_ngn is not None:
+                updates["min_balance_ngn"] = float(body.min_balance_ngn)
+            if body.floor_to_min_stake is not None:
+                updates["floor_to_min_stake"] = bool(body.floor_to_min_stake)
+            elif custom_stake_supplied:
+                updates["floor_to_min_stake"] = True
+
+            strat = prev_strat.model_copy(update=updates)
+            if strat.max_stake_ngn > 0 and strat.max_stake_ngn < strat.min_stake_ngn:
+                raise HTTPException(
+                    status_code=400,
+                    detail="max_stake_ngn cannot be below min_stake_ngn",
+                )
             patch = DashboardSettingsUpdate(
                 auto_scan_interval_minutes=int(body.interval_minutes),
                 execution_mode="live" if body.live else "dry_run",
@@ -391,13 +469,25 @@ def register_connection_routes(app: FastAPI, svc: Any) -> ConnectionService:
                 telegram_clean_leg_alerts=False,
             )
             svc.update_settings(patch)
-            if abs(float(body.stake_pct) - prev_stake) > 1e-9:
+            stake_changed = (
+                abs(float(strat.stake_pct) - float(prev_strat.stake_pct)) > 1e-9
+                or strat.stake_mode != prev_strat.stake_mode
+                or abs(float(strat.fixed_stake_ngn) - float(prev_strat.fixed_stake_ngn)) > 1e-9
+                or abs(float(strat.min_stake_ngn) - float(prev_strat.min_stake_ngn)) > 1e-9
+                or abs(float(strat.max_stake_ngn) - float(prev_strat.max_stake_ngn)) > 1e-9
+                or strat.rounding_rule != prev_strat.rounding_rule
+                or abs(float(strat.min_balance_ngn) - float(prev_strat.min_balance_ngn)) > 1e-9
+                or bool(strat.floor_to_min_stake) != bool(prev_strat.floor_to_min_stake)
+            )
+            if stake_changed:
                 svc._lifecycle.set_flags(cid, stake_reviewed=False)
             conn._audit(
                 cid,
                 "connection.automation_updated",
                 f"auto_scan={body.auto_scan_enabled} live={body.live} "
-                f"stake_pct={body.stake_pct} interval={body.interval_minutes}",
+                f"stake_pct={body.stake_pct} mode={strat.stake_mode} "
+                f"min_stake={strat.min_stake_ngn} rounding={strat.rounding_rule} "
+                f"floor_to_min={strat.floor_to_min_stake} interval={body.interval_minutes}",
             )
         return _guard(conn.snapshot(cid))
 
