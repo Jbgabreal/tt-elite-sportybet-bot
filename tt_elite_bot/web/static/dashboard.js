@@ -776,6 +776,10 @@
 
   $("btn-scan-all").addEventListener("click", async () => {
     if (!confirm("Queue a scan for every connected customer?")) return;
+    const allButton = $("btn-scan-all");
+    allButton.disabled = true;
+    $("btn-scan").disabled = true;
+    allButton.textContent = "Scanning customers…";
     try {
       const result = await api("/api/scan-all", { method: "POST", body: "{}" });
       const queued = (result.queued || []).join(", ") || "none";
@@ -785,12 +789,27 @@
         try {
           const state = await api("/api/scan-all/status");
           const active = (state.items || []).filter((x) => x.running);
+          const details = (state.items || []).map((x) => `${x.customer_id}: ${x.running ? (x.phase || "scanning") : (x.message || "idle")}`).join(" · ");
           $("scan-badge").textContent = active.length ? `scanning ${active.length} customers` : "idle";
-          $("scan-message").textContent = active.length ? "Customer scans in progress…" : "Customer scans complete";
-          if (!active.length) clearInterval(pollAll);
-        } catch { clearInterval(pollAll); }
+          $("scan-message").textContent = details || (active.length ? "Customer scans in progress…" : "Customer scans complete");
+          if (!active.length) {
+            clearInterval(pollAll);
+            allButton.disabled = false;
+            $("btn-scan").disabled = false;
+            allButton.textContent = "Scan All Customers";
+          }
+        } catch (err) {
+          clearInterval(pollAll);
+          allButton.disabled = false;
+          $("btn-scan").disabled = false;
+          allButton.textContent = "Scan All Customers";
+          toast(err.message || "Customer scan status unavailable");
+        }
       }, 1000);
     } catch (err) {
+      allButton.disabled = false;
+      $("btn-scan").disabled = false;
+      allButton.textContent = "Scan All Customers";
       toast(err.message || "Could not queue customer scans");
     }
   });
