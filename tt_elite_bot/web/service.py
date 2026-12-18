@@ -22,6 +22,7 @@ from tt_elite_bot.balance_guard import (
 )
 from tt_elite_bot.config import ExecutionMode, Settings, load_settings
 from tt_elite_bot.customer import OWNER_CUSTOMER_ID, validate_customer_id
+from tt_elite_bot.credential_login import customer_login_headed
 from tt_elite_bot.customer_runtime import (
     CustomerRuntimeRegistry,
     customer_scope,
@@ -834,6 +835,10 @@ class DashboardService:
         raw = self.ledger.get_all_dashboard_settings()
         if raw.get("strategy_profile") not in {"alpha", "beta"}:
             self.ledger.set_dashboard_setting("strategy_profile", "alpha")
+        if raw.get("customer_login_headed") not in {"0", "1"}:
+            self.ledger.set_dashboard_setting(
+                "customer_login_headed", "1" if customer_login_headed() else "0"
+            )
         self._auto_scan_enabled = raw.get("auto_scan_enabled", "0") == "1"
         try:
             self._auto_scan_interval = int(
@@ -889,12 +894,16 @@ class DashboardService:
             profile = profile.strip().lower()
             if profile not in {"alpha", "beta"}:
                 profile = "alpha"
+            headed_raw = self.ledger.get_dashboard_setting(
+                "customer_login_headed", "1" if customer_login_headed() else "0"
+            )
             return DashboardSettingsOut(
                 strategy_profile=profile,
                 auto_scan_enabled=self._auto_scan_enabled,
                 auto_scan_interval_minutes=self._auto_scan_interval,
                 execution_mode=mode if mode in {"dry_run", "live"} else "dry_run",
                 live_confirmed=self._confirm_live and mode == "live",
+                customer_login_headed=headed_raw == "1",
                 telegram_clean_leg_alerts=self._telegram_clean_leg_alerts,
                 telegram_forward_chat_ids=",".join(
                     self._resolved_forward_chat_ids()
@@ -913,6 +922,16 @@ class DashboardService:
                 self.ledger.set_dashboard_setting("strategy_profile", profile)
                 self.ledger.log_activity(
                     f"Strategy profile switched to {profile.title()}",
+                    category="settings",
+                )
+
+            if patch.customer_login_headed is not None:
+                self.ledger.set_dashboard_setting(
+                    "customer_login_headed", "1" if patch.customer_login_headed else "0"
+                )
+                self.ledger.log_activity(
+                    "Customer SportyBet login browser: "
+                    + ("headed" if patch.customer_login_headed else "headless"),
                     category="settings",
                 )
 

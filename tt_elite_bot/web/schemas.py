@@ -113,6 +113,7 @@ class DashboardSettingsOut(BaseModel):
     auto_scan_interval_minutes: int = 30
     execution_mode: str = "dry_run"  # dry_run | live
     live_confirmed: bool = False
+    customer_login_headed: bool = True
     telegram_clean_leg_alerts: bool = True
     # Comma-separated extra chats for live placement forwards (group ids negative).
     telegram_forward_chat_ids: str = ""
@@ -127,6 +128,7 @@ class DashboardSettingsUpdate(BaseModel):
     # Required when switching to live: must equal LIVE_CONFIRM_PHRASE
     live_confirm_phrase: Optional[str] = None
     live_confirm_checkbox: Optional[bool] = None
+    customer_login_headed: Optional[bool] = None
     telegram_clean_leg_alerts: Optional[bool] = None
     telegram_forward_chat_ids: Optional[str] = None
     strategy: Optional[StrategySettingsOut] = None

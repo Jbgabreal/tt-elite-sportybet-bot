@@ -33,6 +33,7 @@
     "live-phrase",
     "live-checkbox",
     "telegram-clean-legs",
+    "customer-login-browser",
     "telegram-forward-chats",
     "tournament-ids",
   ];
@@ -295,6 +296,7 @@
 
   function applySettings(settings) {
     if (settingsDirty) return;
+    if ($("customer-login-browser")) $("customer-login-browser").value = settings.customer_login_headed === false ? "headless" : "headed";
     $("auto-scan").checked = !!settings.auto_scan_enabled;
     $("auto-interval").value = settings.auto_scan_interval_minutes;
     $("execution-mode").value = settings.execution_mode;
@@ -826,6 +828,7 @@
       auto_scan_interval_minutes: Number($("auto-interval").value || 30),
       execution_mode: mode,
       strategy_profile: $("strategy-profile") ? $("strategy-profile").value : "alpha",
+      customer_login_headed: $("customer-login-browser") ? $("customer-login-browser").value === "headed" : true,
       telegram_clean_leg_alerts: $("telegram-clean-legs")
         ? $("telegram-clean-legs").checked
         : true,

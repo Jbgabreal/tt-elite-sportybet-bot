@@ -20,6 +20,7 @@ the per-customer login worker; responses and audit rows never contain them.
 from __future__ import annotations
 
 import shutil
+import re
 import threading
 import time
 from collections import deque
@@ -196,7 +197,10 @@ class ConnectionService:
                     self.svc.base_settings.user_data_dir
                 ).resolve(), "customer profile must never be the owner profile"
                 with self.svc._driver_factory(
-                        settings, headed=customer_login_headed()
+                        settings,
+                        headed=self.svc._runtimes.get(OWNER_CUSTOMER_ID).ledger.get_dashboard_setting(
+                            "customer_login_headed", "1" if customer_login_headed() else "0"
+                        ) == "1",
                     ) as driver:
                     yield driver
             finally:
@@ -259,11 +263,12 @@ class ConnectionService:
                 self.svc._session = SessionStatusOut(
                     status="Signed Out", detail="SportyBet sign-in did not complete"
                 )
-        self._audit(cid, "connection.login_failed", state)
 
     def _audit(self, cid: str, event: str, detail: str) -> None:
         with customer_scope(cid):
-            payload = redact_secrets({"actor": "wagerly", "outcome": detail})
+            safe_detail = re.sub(r"(?i)(password|passcode|otp|verification code)\s*[:=]?\s*\S+", r"\1 [REDACTED]", str(detail or ""))
+            safe_detail = re.sub(r"\b\d{7,}\b", "[REDACTED_PHONE_OR_CODE]", safe_detail)
+            payload = redact_secrets({"actor": "wagerly", "outcome": safe_detail})
             self.svc.ledger.record_audit_event(
                 event,
                 f"{event} for {cid}",
@@ -271,6 +276,11 @@ class ConnectionService:
                 subject_key=cid,
                 payload=payload if isinstance(payload, dict) else {},
             )
+            if event == "connection.login_failed":
+                self.svc.ledger.log_activity(
+                    f"SportyBet login failed: {safe_detail or 'unspecified failure'}",
+                    level="warning", category="session",
+                )
 
     # -- read model
 

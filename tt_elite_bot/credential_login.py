@@ -549,6 +549,11 @@ class CustomerLoginManager:
     def _fail(self, p: _Pending, outcome: LoginOutcome) -> None:
         """Fail closed: clear pending OTP, mark disconnected, block placement."""
         p.expires_at = None
+        if self._on_event is not None:
+            try:
+                self._on_event(p.customer_id, "connection.login_failed", outcome.detail)
+            except Exception as exc:  # pragma: no cover - best effort
+                logger.warning("login failure audit hook error: %s", type(exc).__name__)
         if self._on_failed is not None:
             try:
                 self._on_failed(p.customer_id, outcome.state)
