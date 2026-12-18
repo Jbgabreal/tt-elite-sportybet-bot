@@ -5006,6 +5006,33 @@ class DashboardService:
         threads[cid] = t
         t.start()
 
+    def start_scan_all_customers(self) -> dict[str, Any]:
+        """Queue one scan for every connected, non-disabled customer.
+
+        Each scan still runs in that customer's isolated runtime/browser and
+        ledger; this only provides an admin fan-out trigger.
+        """
+        queued: list[str] = []
+        skipped: list[dict[str, str]] = []
+        for row in self._lifecycle.list_customers():
+            cid = str(row.get("customer_id") or "").strip()
+            if not cid or cid == OWNER_CUSTOMER_ID:
+                continue
+            if row.get("state") in ("disabled", "disconnected", "paused"):
+                skipped.append({"customer_id": cid, "reason": str(row.get("state"))})
+                continue
+            if not row.get("connection_ready"):
+                skipped.append({"customer_id": cid, "reason": "not_connected"})
+                continue
+            try:
+                with customer_scope(cid):
+                    self.ledger.log_activity("Admin scan-all queued", category="scan")
+                    self.start_scan(background=True)
+                queued.append(cid)
+            except Exception as exc:
+                skipped.append({"customer_id": cid, "reason": str(exc)[:160]})
+        return {"queued": queued, "skipped": skipped}
+
     def start_background_tasks(self) -> None:
         with customer_scope(OWNER_CUSTOMER_ID):
             if self._auto_scan_enabled:

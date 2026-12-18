@@ -355,6 +355,15 @@ def create_app(
         with _with_customer(ctx):
             return svc.start_scan(background=True)
 
+    @app.post("/api/admin/scan-all")
+    def api_admin_scan_all(
+        request: Request,
+        ctx: CustomerContext = Depends(require_admin),
+    ) -> dict[str, Any]:
+        """Queue an isolated scan for every connected customer."""
+        request.state.customer = ctx
+        return svc.start_scan_all_customers()
+
     @app.get("/api/scan/status", response_model=ScanStatusOut)
     def api_scan_status(
         request: Request,
