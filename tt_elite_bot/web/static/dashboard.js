@@ -774,6 +774,18 @@
     }
   });
 
+  $("btn-scan-all").addEventListener("click", async () => {
+    if (!confirm("Queue a scan for every connected customer?")) return;
+    try {
+      const result = await api("/api/admin/scan-all", { method: "POST", body: "{}" });
+      const queued = (result.queued || []).join(", ") || "none";
+      const skipped = (result.skipped || []).length;
+      toast(`Customer scans queued: ${queued}${skipped ? `; skipped ${skipped}` : ""}`);
+    } catch (err) {
+      toast(err.message || "Could not queue customer scans");
+    }
+  });
+
   $("btn-save-settings").addEventListener("click", async () => {
     const mode = $("execution-mode").value;
     const body = {
