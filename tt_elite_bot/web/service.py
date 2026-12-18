@@ -988,6 +988,22 @@ class DashboardService:
 
             if patch.loss_streak_override is not None:
                 streak = int(patch.loss_streak_override)
+                # Baseline = raw Bet History streak last observed (fall back to the
+                # stored streak if no history sync has run since the upgrade).
+                baseline = max(
+                    self._history_int_meta("last_history_loss_streak"),
+                    self.ledger.get_consecutive_losses(),
+                    self._history_int_meta("loss_streak_reset_offset"),
+                )
+                if streak < baseline:
+                    # Keep the acknowledged losses out of future history syncs.
+                    self.ledger.set_meta(
+                        "loss_streak_reset_offset", str(baseline - streak)
+                    )
+                else:
+                    self.ledger.set_meta("loss_streak_reset_offset", "0")
+                if streak < baseline:
+                    self.ledger.set_dashboard_setting("sync_loss_streak_next", "0")
                 self.ledger.set_consecutive_losses(streak)
                 # Manual override clears an active kill switch only when under max.
                 max_streak = self.get_settings().strategy.max_consecutive_losses
@@ -1015,10 +1031,41 @@ class DashboardService:
 
             return self.get_settings()
 
+    def _history_int_meta(self, key: str) -> int:
+        """Read a per-customer integer meta value (missing/invalid -> 0)."""
+        try:
+            return max(0, int(self.ledger.get_meta(key, "0") or "0"))
+        except (TypeError, ValueError):
+            return 0
+
     def _apply_history_streak(self, streak: int, *, source: str) -> None:
-        """Persist streak from Bet History and trip/clear owner kill switch as needed."""
+        """Persist streak from Bet History and trip/clear owner kill switch as needed.
+
+        Honours a reset baseline: after **Reset Streak** (or a manual override
+        below the Bet History streak) the losses already acknowledged are stored
+        in ``loss_streak_reset_offset`` and subtracted from the raw Bet History
+        streak, so Scan/Refresh cannot bring the old streak straight back.
+        """
         settings = self.effective_settings()
         max_streak = settings.max_consecutive_losses
+        raw_streak = max(0, int(streak))
+        self.ledger.set_meta("last_history_loss_streak", str(raw_streak))
+        offset = self._history_int_meta("loss_streak_reset_offset")
+
+        explicit_sync = (
+            self.ledger.get_dashboard_setting("sync_loss_streak_next", "0") == "1"
+        )
+        if explicit_sync:
+            # User asked to honour raw Bet History again.
+            self.ledger.set_dashboard_setting("sync_loss_streak_next", "0")
+            offset = 0
+        elif offset > 0 and raw_streak < offset:
+            # A win (raw 0) or a shorter run means the old losing run is over.
+            offset = 0
+        if offset != self._history_int_meta("loss_streak_reset_offset"):
+            self.ledger.set_meta("loss_streak_reset_offset", str(offset))
+
+        streak = max(0, raw_streak - offset)
         self.ledger.set_consecutive_losses(streak)
         # Only the owner's personal bot uses the 5R Bet History kill switch.
         if self.customer_id == OWNER_CUSTOMER_ID:
@@ -1034,10 +1081,15 @@ class DashboardService:
                 # History says under limit — clear auto-tripped switch but keep streak.
                 self.ledger.reset_kill_switch()
                 self.ledger.set_consecutive_losses(streak)
-        self.ledger.log_activity(
-            f"Synced loss streak={streak} from Bet History ({source})",
-            category="risk",
-        )
+        message = f"Synced loss streak={streak} from Bet History ({source})"
+        if offset > 0:
+            message = (
+                f"Synced loss streak={streak} from Bet History "
+                f"({source}; raw={raw_streak}, reset offset={offset})"
+            )
+        elif explicit_sync:
+            message += " (explicit re-sync requested; reset baseline cleared)"
+        self.ledger.log_activity(message, category="risk")
 
     # ------------------------------------------------------------------ status
 
@@ -4332,8 +4384,28 @@ class DashboardService:
 
     def reset_kill_switch(self) -> MessageOut:
         settings = self.effective_settings()
+        # Record the losses being acknowledged so the next Bet History sync on
+        # Scan/Refresh does not restore them. Fall back to the stored streak when
+        # no history sync has been recorded yet (engine upgraded mid-streak).
+        baseline = max(
+            self._history_int_meta("last_history_loss_streak"),
+            self.ledger.get_consecutive_losses(),
+        )
         Guardrails(settings, self.ledger).reset_kill_switch()
-        self.ledger.log_activity("Kill switch / loss streak reset", category="risk")
+        self.ledger.set_meta("loss_streak_reset_offset", str(baseline))
+        # A reset is the latest instruction: drop any pending explicit re-sync
+        # (possibly left over from before this fix, when the flag was never read).
+        self.ledger.set_dashboard_setting("sync_loss_streak_next", "0")
+        self.ledger.log_activity(
+            "Kill switch / loss streak reset"
+            + (
+                f" (Bet History losses acknowledged: {baseline}; "
+                "only newer losses will count)"
+                if baseline > 0
+                else ""
+            ),
+            category="risk",
+        )
         return MessageOut(ok=True, message="Kill switch cleared; streak reset to 0")
 
     def test_telegram(self) -> MessageOut:
