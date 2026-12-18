@@ -108,6 +108,7 @@ class LegBlockOut(BaseModel):
 
 
 class DashboardSettingsOut(BaseModel):
+    strategy_profile: str = "alpha"
     auto_scan_enabled: bool = False
     auto_scan_interval_minutes: int = 30
     execution_mode: str = "dry_run"  # dry_run | live
@@ -119,6 +120,7 @@ class DashboardSettingsOut(BaseModel):
 
 
 class DashboardSettingsUpdate(BaseModel):
+    strategy_profile: Optional[str] = None
     auto_scan_enabled: Optional[bool] = None
     auto_scan_interval_minutes: Optional[int] = Field(default=None, ge=1, le=240)
     execution_mode: Optional[str] = None

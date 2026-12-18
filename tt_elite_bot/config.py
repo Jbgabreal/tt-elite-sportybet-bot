@@ -55,6 +55,7 @@ class ExecutionMode(str, Enum):
 
 
 class Settings(BaseSettings):
+    strategy_profile: str = "alpha"
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

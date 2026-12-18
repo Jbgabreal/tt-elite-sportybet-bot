@@ -228,6 +228,8 @@ class DashboardService:
     def _settings_for_customer(self) -> Settings:
         """Base settings plus this customer's strategy overlay (no shared mutate)."""
         overlay = dict(self._dash.strategy_overrides or {})
+        profile = self.ledger.get_dashboard_setting("strategy_profile", "alpha") or "alpha"
+        overlay["strategy_profile"] = profile if profile in {"alpha", "beta"} else "alpha"
         if not overlay:
             return self.base_settings
         return self.base_settings.model_copy(update=overlay)
@@ -825,6 +827,8 @@ class DashboardService:
         d = self._runtimes.get(self.customer_id).dash
         d.settings_loaded = True
         raw = self.ledger.get_all_dashboard_settings()
+        if raw.get("strategy_profile") not in {"alpha", "beta"}:
+            self.ledger.set_dashboard_setting("strategy_profile", "alpha")
         self._auto_scan_enabled = raw.get("auto_scan_enabled", "0") == "1"
         try:
             self._auto_scan_interval = int(
@@ -876,7 +880,12 @@ class DashboardService:
     def get_settings(self) -> DashboardSettingsOut:
         with self._lock:
             mode = self.ledger.get_dashboard_setting("execution_mode", "dry_run") or "dry_run"
+            profile = self.ledger.get_dashboard_setting("strategy_profile", "alpha") or "alpha"
+            profile = profile.strip().lower()
+            if profile not in {"alpha", "beta"}:
+                profile = "alpha"
             return DashboardSettingsOut(
+                strategy_profile=profile,
                 auto_scan_enabled=self._auto_scan_enabled,
                 auto_scan_interval_minutes=self._auto_scan_interval,
                 execution_mode=mode if mode in {"dry_run", "live"} else "dry_run",
@@ -891,6 +900,16 @@ class DashboardService:
     def update_settings(self, patch: DashboardSettingsUpdate) -> DashboardSettingsOut:
         with self._lock:
             current = self.get_settings()
+
+            if patch.strategy_profile is not None:
+                profile = patch.strategy_profile.strip().lower()
+                if profile not in {"alpha", "beta"}:
+                    raise ValueError("strategy_profile must be alpha or beta")
+                self.ledger.set_dashboard_setting("strategy_profile", profile)
+                self.ledger.log_activity(
+                    f"Strategy profile switched to {profile.title()}",
+                    category="settings",
+                )
 
             if patch.auto_scan_interval_minutes is not None:
                 self._auto_scan_interval = patch.auto_scan_interval_minutes
@@ -3523,10 +3542,11 @@ class DashboardService:
             return
 
         started = _utc_now()
+        profile = self.ledger.get_dashboard_setting("strategy_profile", "alpha") or "alpha"
         self._set_scan(
             running=True,
             phase="starting",
-            message="Scan started",
+            message=f"Scan started · Strategy {profile.title()}",
             started_at=_iso(started),
             finished_at=None,
             last_status=None,

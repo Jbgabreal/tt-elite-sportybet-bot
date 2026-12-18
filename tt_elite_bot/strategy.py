@@ -1393,6 +1393,9 @@ def verify_legs_h2h(
     # Apply same-day form hard vetoes only when an H2H/PongData client is wired
     # (unit tests with h2h_client=None skip, matching H2H fail-closed policy).
     apply_same_day_form = h2h_client is not None
+    strategy_profile = str(getattr(settings, "strategy_profile", "alpha") or "alpha").strip().lower()
+    if strategy_profile not in {"alpha", "beta"}:
+        strategy_profile = "alpha"
 
     for c in candidates:
         report: Optional[H2HReport] = None
@@ -1437,6 +1440,7 @@ def verify_legs_h2h(
             if opp_form is not None
             else ("skipped" if not apply_same_day_form else "unknown")
         )
+
         fade_cold = fade_cold_opp_flag(opp_form, fade_net_max=fade_net_max)
 
         def _rej(reason: str) -> RejectedItem:
@@ -1453,6 +1457,20 @@ def verify_legs_h2h(
                 opp_same_day_status=opp_same_day_status,
                 fade_cold_opp=fade_cold,
             )
+
+        # Beta adds one deliberately narrow hard veto. Alpha is unchanged.
+        if strategy_profile == "beta":
+            if opp_same_day_net is None:
+                if same_day_fail_closed:
+                    rejected.append(_rej("opponent same-day form unavailable [beta]"))
+                    continue
+            elif opp_same_day_net >= 1:
+                rejected.append(
+                    _rej(
+                        f"opponent in-form same-day (net +{opp_same_day_net} > 0) [beta]"
+                    )
+                )
+                continue
 
         if ledger is not None:
             penalty = ledger.session_penalty_weight(c.selection)

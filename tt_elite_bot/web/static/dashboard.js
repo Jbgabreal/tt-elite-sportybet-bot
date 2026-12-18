@@ -298,6 +298,7 @@
     $("auto-scan").checked = !!settings.auto_scan_enabled;
     $("auto-interval").value = settings.auto_scan_interval_minutes;
     $("execution-mode").value = settings.execution_mode;
+    if ($("strategy-profile")) $("strategy-profile").value = settings.strategy_profile || "alpha";
     $("live-confirm-box").classList.toggle("on", settings.execution_mode === "live" && !settings.live_confirmed);
     $("stake-pct").value = settings.strategy.stake_pct;
     if ($("min-acca-odds")) {
@@ -779,6 +780,7 @@
       auto_scan_enabled: $("auto-scan").checked,
       auto_scan_interval_minutes: Number($("auto-interval").value || 30),
       execution_mode: mode,
+      strategy_profile: $("strategy-profile") ? $("strategy-profile").value : "alpha",
       telegram_clean_leg_alerts: $("telegram-clean-legs")
         ? $("telegram-clean-legs").checked
         : true,
