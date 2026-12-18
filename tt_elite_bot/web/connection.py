@@ -11,6 +11,7 @@ Routes (customer JWT only; owner, admin and auditor tokens are refused):
 | POST | /api/connection/refresh    | re-read balance in the customer's own profile |
 | POST | /api/connection/automation | per-customer auto-scan / live / stake settings |
 | POST | /api/connection/disconnect | cancel login, stop automation, mark disconnected |
+| GET  | /api/connection/notifications | this customer's recent notifications from activity_log |
 
 Passwords and codes never leave the request handler except as arguments to
 the per-customer login worker; responses and audit rows never contain them.
@@ -26,7 +27,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, Field, field_validator
 
 from tt_elite_bot.auth import CustomerContext, require_customer
@@ -38,6 +39,11 @@ from tt_elite_bot.credential_login import (
     customer_login_headed,
 )
 from tt_elite_bot.customer import OWNER_CUSTOMER_ID
+from tt_elite_bot.web.customer_notifications import (
+    DEFAULT_LIMIT,
+    MAX_LIMIT,
+    list_customer_notifications,
+)
 from tt_elite_bot.customer_lifecycle import (
     STATE_DISABLED,
     STATE_DISCONNECTED,
@@ -522,5 +528,24 @@ def register_connection_routes(app: FastAPI, svc: Any) -> ConnectionService:
                     lock.release()
             conn._audit(cid, "connection.disconnected", f"forget_session={body.forget_session}")
         return _guard(conn.snapshot(cid))
+
+    @app.get("/api/connection/notifications")
+    def api_connection_notifications(
+        request: Request,
+        limit: int = Query(default=DEFAULT_LIMIT, ge=1, le=MAX_LIMIT),
+        ctx: CustomerContext = Depends(require_customer),
+    ) -> dict[str, Any]:
+        # Read-only. Strictly scoped to the authenticated customer's own
+        # activity_log rows (ledger bound to auth.customer_id).
+        cid = _require_wagerly_customer(ctx)
+        ledger = svc._runtimes.get(cid).ledger
+        items = list_customer_notifications(ledger, cid, limit)
+        return _guard(
+            {
+                "customer_id": cid,
+                "notifications": items,
+                "limit": int(limit),
+            }
+        )
 
     return conn

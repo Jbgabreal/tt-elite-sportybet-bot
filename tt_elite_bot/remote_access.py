@@ -65,6 +65,9 @@ DEFAULT_REMOTE_ALLOWLIST: tuple[tuple[str, str], ...] = (
     ("POST", "/api/connection/refresh"),
     ("POST", "/api/connection/automation"),
     ("POST", "/api/connection/disconnect"),
+    # Customer notifications (read-only, customer JWT, own rows only).
+    ("GET", "/api/connection/notifications"),
+    ("HEAD", "/api/connection/notifications"),
 )
 
 
