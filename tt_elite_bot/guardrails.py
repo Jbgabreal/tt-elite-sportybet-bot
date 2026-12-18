@@ -11,6 +11,34 @@ from tt_elite_bot.ledger import Ledger
 from tt_elite_bot.strategy import AccaTicket, CleanLeg, live_odds_rejection_reason
 
 
+VALID_STAKE_MODES = ("percentage", "fixed")
+VALID_ROUNDING_RULES = (
+    "none",
+    "round_nearest_50",
+    "round_down_50",
+    "round_up_50",
+    "round_down_100",
+)
+
+
+def apply_stake_rounding(raw_ngn: float, rule: str = "round_down_100") -> float:
+    """Round a stake amount according to a configured rounding rule."""
+    if raw_ngn is None or raw_ngn <= 0:
+        return 0.0
+    quantized = round(float(raw_ngn), 2)
+    if quantized <= 0:
+        return 0.0
+    if rule == "none":
+        return float(math.floor(quantized + 0.5))
+    if rule == "round_nearest_50":
+        return float(math.floor(quantized / 50.0 + 0.5) * 50)
+    if rule == "round_down_50":
+        return float(math.floor(quantized / 50.0) * 50)
+    if rule == "round_up_50":
+        return float(math.ceil(quantized / 50.0) * 50)
+    return float(math.floor(quantized / 100.0) * 100)
+
+
 def floor_percent_stake_to_100(raw_ngn: float) -> float:
     """
     Round a %-of-balance stake DOWN to the nearest ₦100.
@@ -139,24 +167,72 @@ class Guardrails:
 
     def size_stake(self, balance_ngn: float, share: float = 1.0) -> StakePlan:
         """
-        stake_pct of current live available NGN balance, split by share across
-        tickets, capped by MAX_STAKE_NGN, then rounded DOWN to the nearest ₦100.
+        Size stake for a ticket.
 
-        Never bumps a sub-₦100 result up to the minimum — callers must skip
-        placement when ``floored`` / below ``min_stake_ngn``.
+        Owner account (customer_id == "owner") always uses the legacy rule:
+        stake_pct of current live available NGN balance, split by share,
+        capped by MAX_STAKE_NGN, then rounded DOWN to the nearest ₦100; never
+        bumps a sub-₦100 result up to the minimum.
+
+        Non-owner Wagerly customers use their configured customer stake
+        settings (percentage or fixed mode, rounding rule, min/max stake,
+        optional floor-up to min_stake_ngn, and min_balance_ngn).
         """
         if balance_ngn < 0:
             balance_ngn = 0.0
         share = max(0.0, min(1.0, share))
-        raw = balance_ngn * self.settings.stake_pct * share
-        raw_q = round(raw, 2)
+
+        if self._is_owner_account():
+            raw = balance_ngn * self.settings.stake_pct * share
+            raw_q = round(raw, 2)
+            capped = False
+            stake = raw_q
+            if stake > self.settings.max_stake_ngn:
+                stake = float(self.settings.max_stake_ngn)
+                capped = True
+            stake = floor_percent_stake_to_100(stake)
+            floored = stake < float(self.settings.min_stake_ngn)
+            return StakePlan(
+                balance_ngn=balance_ngn,
+                raw_stake_ngn=raw_q,
+                stake_ngn=float(stake),
+                capped=capped,
+                floored=floored,
+                share=share,
+            )
+
+        stake_mode = str(getattr(self.settings, "stake_mode", "percentage") or "percentage")
+        fixed_stake = float(getattr(self.settings, "fixed_stake_ngn", 0.0) or 0.0)
+        min_stake = float(getattr(self.settings, "min_stake_ngn", 100.0) or 0.0)
+        max_stake = float(getattr(self.settings, "max_stake_ngn", 50_000.0) or 0.0)
+        rounding_rule = str(getattr(self.settings, "rounding_rule", "round_down_100") or "round_down_100")
+        min_balance = float(getattr(self.settings, "min_balance_ngn", 0.0) or 0.0)
+        floor_to_min = bool(getattr(self.settings, "floor_to_min_stake", False))
+
         capped = False
-        stake = raw_q
-        if stake > self.settings.max_stake_ngn:
-            stake = float(self.settings.max_stake_ngn)
-            capped = True
-        stake = floor_percent_stake_to_100(stake)
-        floored = stake < float(self.settings.min_stake_ngn)
+        if stake_mode == "fixed":
+            raw = fixed_stake * share
+            raw_q = round(raw, 2)
+            stake = apply_stake_rounding(raw_q, rounding_rule)
+            if min_stake > 0 and stake < min_stake:
+                stake = min_stake
+            if max_stake > 0 and stake > max_stake:
+                stake = max_stake
+                capped = True
+        else:
+            raw = balance_ngn * self.settings.stake_pct * share
+            raw_q = round(raw, 2)
+            stake = apply_stake_rounding(raw_q, rounding_rule)
+            if floor_to_min and min_stake > 0 and stake < min_stake:
+                stake = min_stake
+            if max_stake > 0 and stake > max_stake:
+                stake = max_stake
+                capped = True
+
+        below_min = min_stake > 0 and stake < min_stake
+        insufficient_bal = balance_ngn <= 0 or stake <= 0 or balance_ngn < stake
+        below_min_bal = min_balance > 0 and balance_ngn < min_balance
+        floored = below_min or insufficient_bal or below_min_bal
         return StakePlan(
             balance_ngn=balance_ngn,
             raw_stake_ngn=raw_q,
@@ -167,18 +243,44 @@ class Guardrails:
         )
 
     def stake_affordable(self, plan: StakePlan) -> bool:
-        return plan.stake_ngn <= plan.balance_ngn and plan.balance_ngn > 0
+        if self._is_owner_account():
+            return plan.stake_ngn <= plan.balance_ngn and plan.balance_ngn > 0
+        min_balance = float(getattr(self.settings, "min_balance_ngn", 0.0) or 0.0)
+        if min_balance > 0 and plan.balance_ngn < min_balance:
+            return False
+        return plan.stake_ngn > 0 and plan.stake_ngn <= plan.balance_ngn and plan.balance_ngn > 0
 
     def below_min_stake_reason(self, plan: StakePlan) -> Optional[str]:
-        """Human reason when %-stake rounded below ₦100 — do not place."""
+        """Human reason when stake cannot be placed due to min-stake or balance safety."""
         min_stake = float(self.settings.min_stake_ngn)
-        if plan.stake_ngn >= min_stake:
-            return None
-        return (
-            f"Stake ₦{plan.stake_ngn:.0f} below minimum ₦{min_stake:.0f} "
-            f"after rounding ₦{plan.raw_stake_ngn:.2f} down to nearest ₦100 "
-            f"(balance ₦{plan.balance_ngn:,.2f} × stake_pct × share={plan.share:g})"
-        )
+        if self._is_owner_account():
+            if plan.stake_ngn >= min_stake:
+                return None
+            return (
+                f"Stake ₦{plan.stake_ngn:.0f} below minimum ₦{min_stake:.0f} "
+                f"after rounding ₦{plan.raw_stake_ngn:.2f} down to nearest ₦100 "
+                f"(balance ₦{plan.balance_ngn:,.2f} × stake_pct × share={plan.share:g})"
+            )
+
+        min_balance = float(getattr(self.settings, "min_balance_ngn", 0.0) or 0.0)
+        rounding_rule = str(getattr(self.settings, "rounding_rule", "round_down_100") or "round_down_100")
+        if min_balance > 0 and plan.balance_ngn < min_balance:
+            return (
+                f"Balance ₦{plan.balance_ngn:,.2f} below minimum balance requirement "
+                f"₦{min_balance:,.2f}"
+            )
+        if min_stake > 0 and plan.stake_ngn < min_stake:
+            return (
+                f"Stake ₦{plan.stake_ngn:.0f} below minimum ₦{min_stake:.0f} "
+                f"after rounding ₦{plan.raw_stake_ngn:.2f} ({rounding_rule}) "
+                f"(balance ₦{plan.balance_ngn:,.2f} × stake_pct × share={plan.share:g})"
+            )
+        if plan.stake_ngn <= 0 or plan.balance_ngn <= 0 or plan.balance_ngn < plan.stake_ngn:
+            return (
+                f"Insufficient balance ₦{plan.balance_ngn:,.2f} for stake "
+                f"₦{plan.stake_ngn:.0f}"
+            )
+        return None
 
     # --- daily caps ---
 

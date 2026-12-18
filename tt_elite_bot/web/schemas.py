@@ -40,6 +40,13 @@ class TelegramStatusOut(BaseModel):
 
 class StrategySettingsOut(BaseModel):
     stake_pct: float = 0.025
+    stake_mode: str = "percentage"
+    fixed_stake_ngn: float = 0.0
+    min_stake_ngn: float = 100.0
+    max_stake_ngn: float = 50_000.0
+    rounding_rule: str = "round_down_100"
+    min_balance_ngn: float = 0.0
+    floor_to_min_stake: bool = False
     banned_short_odds: float = 1.35
     min_leg_odds: float = 1.45
     max_leg_odds: float = 1.99
