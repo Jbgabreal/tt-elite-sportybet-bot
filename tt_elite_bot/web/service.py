@@ -684,10 +684,15 @@ class DashboardService:
     def effective_settings(self) -> Settings:
         with self._lock:
             mode = self.ledger.get_dashboard_setting("execution_mode", "dry_run")
+            profile = self.ledger.get_dashboard_setting("strategy_profile", "alpha") or "alpha"
+            profile = profile.strip().lower()
+            if profile not in {"alpha", "beta"}:
+                profile = "alpha"
             strat = self.get_settings().strategy
             return self.base_settings.model_copy(
                 update={
                     **self._strategy_update_dict(strat),
+                    "strategy_profile": profile,
                     "mode": ExecutionMode.LIVE if mode == "live" else ExecutionMode.DRY_RUN,
                     "interval_minutes": self._auto_scan_interval,
                     "telegram_clean_leg_alerts": self._telegram_clean_leg_alerts,

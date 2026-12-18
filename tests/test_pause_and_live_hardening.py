@@ -132,6 +132,13 @@ def test_settings_for_browser_carries_customer_id(tmp_path: Path) -> None:
         assert svc.settings_for_browser().customer_id == OWNER_CUSTOMER_ID
 
 
+def test_strategy_profile_flows_into_scan_settings(tmp_path: Path) -> None:
+    svc = DashboardService(_settings(tmp_path, "cust_beta"))
+    svc.ledger.set_dashboard_setting("strategy_profile", "beta")
+    assert svc.effective_settings().strategy_profile == "beta"
+    assert svc.settings_for_browser().strategy_profile == "beta"
+
+
 # ------------------------------------------------------------------ service paths (non-owner)
 
 
