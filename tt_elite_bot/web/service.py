@@ -4824,6 +4824,35 @@ class DashboardService:
 
         if use_pong:
             try:
+                shared = self.ledger.settle_from_shared_customer_outcomes(
+                    source_customer_id=OWNER_CUSTOMER_ID,
+                    session_date=site_session_date(settings),
+                )
+                if shared.get("tickets") or shared.get("scan_legs"):
+                    self.ledger.log_activity(
+                        "Applied shared admin outcomes: "
+                        f"tickets={shared.get('tickets', 0)} "
+                        f"legs={shared.get('scan_legs', 0)}",
+                        category="settle",
+                    )
+            except Exception as exc:
+                logger.info("Shared customer outcome fan-out skipped: %s", exc)
+            try:
+                # Match outcomes are authoritative shared facts. Import the
+                # admin/owner result into this customer's ledger, then settle
+                # only tickets and scan legs belonging to this customer.
+                imported = self.ledger.import_shared_scorelines(
+                    source_customer_id=OWNER_CUSTOMER_ID,
+                    session_date=site_session_date(settings),
+                )
+                if imported:
+                    self.ledger.log_activity(
+                        f"Imported {imported} shared admin scoreline(s)",
+                        category="settle",
+                    )
+            except Exception as exc:
+                logger.info("Shared scoreline import skipped: %s", exc)
+            try:
                 cands = list(
                     candidates
                     if candidates is not None
