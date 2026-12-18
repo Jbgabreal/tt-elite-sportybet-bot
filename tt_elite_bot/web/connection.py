@@ -105,6 +105,17 @@ class ConnectionAutomationRequest(BaseModel):
     rounding_rule: Optional[str] = None
     min_balance_ngn: Optional[float] = Field(default=None, ge=0.0)
     floor_to_min_stake: Optional[bool] = None
+    strategy_profile: Optional[str] = None
+
+    @field_validator("strategy_profile")
+    @classmethod
+    def _validate_strategy_profile(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip().lower()
+        if cleaned not in {"alpha", "beta"}:
+            raise ValueError("strategy_profile must be alpha or beta")
+        return cleaned
 
     @field_validator("stake_mode")
     @classmethod
@@ -466,6 +477,7 @@ def register_connection_routes(app: FastAPI, svc: Any) -> ConnectionService:
                     detail="max_stake_ngn cannot be below min_stake_ngn",
                 )
             patch = DashboardSettingsUpdate(
+                strategy_profile=body.strategy_profile,
                 auto_scan_interval_minutes=int(body.interval_minutes),
                 execution_mode="live" if body.live else "dry_run",
                 live_confirm_phrase=LIVE_CONFIRM_PHRASE if body.live else None,
