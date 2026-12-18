@@ -5038,6 +5038,20 @@ class DashboardService:
                 skipped.append({"customer_id": cid, "reason": str(exc)[:160]})
         return {"queued": queued, "skipped": skipped}
 
+    def scan_all_status(self) -> dict[str, Any]:
+        items = []
+        for row in self._lifecycle.list_customers():
+            cid = str(row.get("customer_id") or "").strip()
+            if not cid or cid == OWNER_CUSTOMER_ID:
+                continue
+            try:
+                with customer_scope(cid):
+                    status = self.get_scan_status().model_dump()
+                items.append({"customer_id": cid, **status})
+            except Exception as exc:
+                items.append({"customer_id": cid, "running": False, "phase": "error", "message": str(exc)[:160]})
+        return {"items": items}
+
     def start_background_tasks(self) -> None:
         with customer_scope(OWNER_CUSTOMER_ID):
             if self._auto_scan_enabled:

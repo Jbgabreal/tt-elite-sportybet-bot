@@ -781,6 +781,15 @@
       const queued = (result.queued || []).join(", ") || "none";
       const skipped = (result.skipped || []).length;
       toast(`Customer scans queued: ${queued}${skipped ? `; skipped ${skipped}` : ""}`);
+      const pollAll = setInterval(async () => {
+        try {
+          const state = await api("/api/scan-all/status");
+          const active = (state.items || []).filter((x) => x.running);
+          $("scan-badge").textContent = active.length ? `scanning ${active.length} customers` : "idle";
+          $("scan-message").textContent = active.length ? "Customer scans in progress…" : "Customer scans complete";
+          if (!active.length) clearInterval(pollAll);
+        } catch { clearInterval(pollAll); }
+      }, 1000);
     } catch (err) {
       toast(err.message || "Could not queue customer scans");
     }
