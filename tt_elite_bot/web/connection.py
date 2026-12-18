@@ -40,6 +40,7 @@ from tt_elite_bot.credential_login import (
     customer_login_headed,
 )
 from tt_elite_bot.customer import OWNER_CUSTOMER_ID
+from tt_elite_bot.strategy_profiles import VALID_STRATEGY_PROFILES
 from tt_elite_bot.web.customer_notifications import (
     DEFAULT_LIMIT,
     MAX_LIMIT,
@@ -114,8 +115,8 @@ class ConnectionAutomationRequest(BaseModel):
         if value is None:
             return None
         cleaned = value.strip().lower()
-        if cleaned not in {"alpha", "beta"}:
-            raise ValueError("strategy_profile must be alpha or beta")
+        if cleaned not in VALID_STRATEGY_PROFILES:
+            raise ValueError(f"strategy_profile must be one of {VALID_STRATEGY_PROFILES}")
         return cleaned
 
     @field_validator("stake_mode")

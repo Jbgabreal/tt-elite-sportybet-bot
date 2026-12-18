@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from pydantic import BaseModel, Field, field_validator
+from tt_elite_bot.strategy_profiles import VALID_STRATEGY_PROFILES
 
 
 class SessionStatusOut(BaseModel):
@@ -136,6 +137,16 @@ class DashboardSettingsUpdate(BaseModel):
     loss_streak_override: Optional[int] = Field(default=None, ge=0, le=50)
     # When true, next Refresh/Scan should pull streak from SportyBet Bet History.
     sync_loss_streak: Optional[bool] = None
+
+    @field_validator("strategy_profile")
+    @classmethod
+    def _validate_strategy_profile(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip().lower()
+        if cleaned not in VALID_STRATEGY_PROFILES:
+            raise ValueError(f"strategy_profile must be one of {VALID_STRATEGY_PROFILES}")
+        return cleaned
 
 
 LIVE_CONFIRM_PHRASE = "ENABLE LIVE AUTO-PLACE"

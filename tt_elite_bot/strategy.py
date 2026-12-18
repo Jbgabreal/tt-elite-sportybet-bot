@@ -50,6 +50,7 @@ from tt_elite_bot.h2h import (
     selection_in_name,
 )
 from tt_elite_bot.ledger import Ledger
+from tt_elite_bot.strategy_profiles import normalize_strategy_profile
 
 
 @dataclass(frozen=True)
@@ -1393,9 +1394,7 @@ def verify_legs_h2h(
     # Apply same-day form hard vetoes only when an H2H/PongData client is wired
     # (unit tests with h2h_client=None skip, matching H2H fail-closed policy).
     apply_same_day_form = h2h_client is not None
-    strategy_profile = str(getattr(settings, "strategy_profile", "alpha") or "alpha").strip().lower()
-    if strategy_profile not in {"alpha", "beta"}:
-        strategy_profile = "alpha"
+    strategy_profile = normalize_strategy_profile(getattr(settings, "strategy_profile", "alpha"))
 
     for c in candidates:
         report: Optional[H2HReport] = None
@@ -1458,16 +1457,23 @@ def verify_legs_h2h(
                 fade_cold_opp=fade_cold,
             )
 
-        # Beta adds one deliberately narrow hard veto. Alpha is unchanged.
-        if strategy_profile == "beta":
+        # Beta/Gamma add deliberately narrow hard vetoes. Alpha is unchanged.
+        if strategy_profile in {"beta", "gamma"}:
             if opp_same_day_net is None:
                 if same_day_fail_closed:
-                    rejected.append(_rej("opponent same-day form unavailable [beta]"))
+                    rejected.append(_rej(f"opponent same-day form unavailable [{strategy_profile}]"))
                     continue
-            elif opp_same_day_net >= 1:
+            elif (
+                (strategy_profile == "beta" and opp_same_day_net >= 1)
+                or (strategy_profile == "gamma" and opp_same_day_net >= 0)
+            ):
                 rejected.append(
                     _rej(
-                        f"opponent in-form same-day (net +{opp_same_day_net} > 0) [beta]"
+                        (
+                            f"opponent in-form same-day (net +{opp_same_day_net} > 0) [beta]"
+                            if strategy_profile == "beta"
+                            else f"opponent not negative same-day (net {opp_same_day_net:+d} > -1) [gamma]"
+                        )
                     )
                 )
                 continue

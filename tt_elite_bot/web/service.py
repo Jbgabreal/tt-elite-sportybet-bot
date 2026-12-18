@@ -21,6 +21,7 @@ from tt_elite_bot.balance_guard import (
     evaluate_balance_for_placement,
 )
 from tt_elite_bot.config import ExecutionMode, Settings, load_settings
+from tt_elite_bot.strategy_profiles import VALID_STRATEGY_PROFILES, normalize_strategy_profile
 from tt_elite_bot.customer import OWNER_CUSTOMER_ID, validate_customer_id
 from tt_elite_bot.credential_login import customer_login_headed
 from tt_elite_bot.customer_runtime import (
@@ -230,7 +231,7 @@ class DashboardService:
         """Base settings plus this customer's strategy overlay (no shared mutate)."""
         overlay = dict(self._dash.strategy_overrides or {})
         profile = self.ledger.get_dashboard_setting("strategy_profile", "alpha") or "alpha"
-        overlay["strategy_profile"] = profile if profile in {"alpha", "beta"} else "alpha"
+        overlay["strategy_profile"] = normalize_strategy_profile(profile)
         if not overlay:
             return self.base_settings
         return self.base_settings.model_copy(update=overlay)
@@ -687,8 +688,7 @@ class DashboardService:
             mode = self.ledger.get_dashboard_setting("execution_mode", "dry_run")
             profile = self.ledger.get_dashboard_setting("strategy_profile", "alpha") or "alpha"
             profile = profile.strip().lower()
-            if profile not in {"alpha", "beta"}:
-                profile = "alpha"
+            profile = normalize_strategy_profile(profile)
             strat = self.get_settings().strategy
             return self.base_settings.model_copy(
                 update={
@@ -833,8 +833,10 @@ class DashboardService:
         d = self._runtimes.get(self.customer_id).dash
         d.settings_loaded = True
         raw = self.ledger.get_all_dashboard_settings()
-        if raw.get("strategy_profile") not in {"alpha", "beta"}:
-            self.ledger.set_dashboard_setting("strategy_profile", "alpha")
+        raw_profile = raw.get("strategy_profile")
+        normalized_profile = normalize_strategy_profile(raw_profile)
+        if raw_profile != normalized_profile:
+            self.ledger.set_dashboard_setting("strategy_profile", normalized_profile)
         if raw.get("customer_login_headed") not in {"0", "1"}:
             self.ledger.set_dashboard_setting(
                 "customer_login_headed", "1" if customer_login_headed() else "0"
@@ -892,8 +894,7 @@ class DashboardService:
             mode = self.ledger.get_dashboard_setting("execution_mode", "dry_run") or "dry_run"
             profile = self.ledger.get_dashboard_setting("strategy_profile", "alpha") or "alpha"
             profile = profile.strip().lower()
-            if profile not in {"alpha", "beta"}:
-                profile = "alpha"
+            profile = normalize_strategy_profile(profile)
             headed_raw = self.ledger.get_dashboard_setting(
                 "customer_login_headed", "1" if customer_login_headed() else "0"
             )
@@ -917,8 +918,8 @@ class DashboardService:
 
             if patch.strategy_profile is not None:
                 profile = patch.strategy_profile.strip().lower()
-                if profile not in {"alpha", "beta"}:
-                    raise ValueError("strategy_profile must be alpha or beta")
+                if profile not in VALID_STRATEGY_PROFILES:
+                    raise ValueError(f"strategy_profile must be one of {VALID_STRATEGY_PROFILES}")
                 self.ledger.set_dashboard_setting("strategy_profile", profile)
                 self.ledger.log_activity(
                     f"Strategy profile switched to {profile.title()}",
@@ -3268,7 +3269,14 @@ class DashboardService:
                     except Exception:
                         pass
 
-                self._set_scan(phase="strategy", message="Evaluating strategy window…")
+                self._set_scan(
+                    phase="strategy",
+                    message=f"Evaluating {settings.strategy_profile.title()} strategy window…",
+                )
+                self.ledger.log_activity(
+                    f"Strategy evaluation started · profile={settings.strategy_profile}",
+                    category="scan",
+                )
                 result = evaluate_window(
                     candidates,
                     settings,

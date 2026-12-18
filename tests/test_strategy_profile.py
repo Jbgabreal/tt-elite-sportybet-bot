@@ -79,3 +79,42 @@ def test_strategy_profile_isolation(ledger) -> None:
     habibat.set_dashboard_setting("strategy_profile", "alpha")
     assert owner.get_dashboard_setting("strategy_profile") == "beta"
     assert habibat.get_dashboard_setting("strategy_profile") == "alpha"
+
+
+def test_gamma_enforces_negative_opponent_form_from_persisted_browser_settings(tmp_path, tmp_settings, ledger) -> None:
+    from tt_elite_bot.web.service import DashboardService
+
+    svc = DashboardService(tmp_settings)
+    svc.ledger.set_dashboard_setting("strategy_profile", "gamma")
+    browser_settings = svc.settings_for_browser()
+    assert browser_settings.strategy_profile == "gamma"
+
+    for net in (0, 1):
+        clean, rejected, _ = verify_legs_h2h(
+            [make_match("A", "B", "A", 1.70)], _client(net), ledger,
+            settings=browser_settings,
+        )
+        assert not clean and "[gamma]" in rejected[0].reason
+
+    clean, rejected, _ = verify_legs_h2h(
+        [make_match("A", "B", "A", 1.70)], _client(None), ledger,
+        settings=browser_settings,
+    )
+    assert not clean and "opponent same-day form unavailable [gamma]" in rejected[0].reason
+
+    for net in (-1, -2):
+        clean, rejected, _ = verify_legs_h2h(
+            [make_match("A", "B", "A", 1.70)], _client(net), ledger,
+            settings=browser_settings,
+        )
+        assert len(clean) == 1 and not rejected
+
+
+def test_strategy_api_models_accept_gamma() -> None:
+    from tt_elite_bot.web.connection import ConnectionAutomationRequest
+    from tt_elite_bot.web.schemas import DashboardSettingsUpdate
+
+    assert DashboardSettingsUpdate(strategy_profile="gamma").strategy_profile == "gamma"
+    assert ConnectionAutomationRequest(
+        auto_scan_enabled=True, strategy_profile="gamma", stake_pct=0.05
+    ).strategy_profile == "gamma"
