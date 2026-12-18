@@ -324,6 +324,7 @@ class SummaryTicketOut(BaseModel):
     bet_type: str = ""
     placed_at: Optional[str] = None
     settled_at: Optional[str] = None
+    legs: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class SummaryPnlOut(BaseModel):

@@ -4525,6 +4525,7 @@ class DashboardService:
             bet_type=str(row.get("bet_type") or ""),
             placed_at=row.get("placed_at"),
             settled_at=row.get("settled_at"),
+            legs=list(row.get("legs") or []),
         )
 
     def get_summary(self) -> SummaryOut:
