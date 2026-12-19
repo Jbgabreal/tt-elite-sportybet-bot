@@ -354,6 +354,14 @@ class DashboardService:
         self._dash.telegram_clean_leg_alerts = bool(value)
 
     @property
+    def _place_accas(self) -> bool:
+        return bool(getattr(self._dash, "place_accas", True))
+
+    @_place_accas.setter
+    def _place_accas(self, value: bool) -> None:
+        self._dash.place_accas = bool(value)
+
+    @property
     def _telegram_forward_override_set(self) -> bool:
         return self._dash.telegram_forward_override_set
 
@@ -859,6 +867,11 @@ class DashboardService:
             self._telegram_clean_leg_alerts = bool(
                 self.base_settings.telegram_clean_leg_alerts
             )
+        # Default True when unset so existing accounts keep live-acca behavior.
+        if "place_accas" in raw:
+            self._place_accas = raw.get("place_accas", "1") == "1"
+        else:
+            self._place_accas = True
         if "telegram_forward_chat_ids" in raw:
             from tt_elite_bot.config import parse_telegram_forward_chat_ids
 
@@ -911,6 +924,7 @@ class DashboardService:
                 telegram_forward_chat_ids=",".join(
                     self._resolved_forward_chat_ids()
                 ),
+                place_accas=self._place_accas,
                 strategy=self._strategy_from_settings(self._settings_for_customer()),
             )
 
@@ -1013,6 +1027,18 @@ class DashboardService:
                 self.ledger.log_activity(
                     "Telegram clean-leg alerts "
                     + ("ON" if self._telegram_clean_leg_alerts else "OFF"),
+                    category="settings",
+                )
+
+            if patch.place_accas is not None:
+                self._place_accas = bool(patch.place_accas)
+                self.ledger.set_dashboard_setting(
+                    "place_accas",
+                    "1" if self._place_accas else "0",
+                )
+                self.ledger.log_activity(
+                    "Place acca bets "
+                    + ("ON" if self._place_accas else "OFF (book/share only for owner)"),
                     category="settings",
                 )
 
@@ -2168,6 +2194,7 @@ class DashboardService:
         balance_ngn: float,
         live_auto: bool,
         booking_codes: list[str],
+        forward_telegram: bool = False,
     ) -> tuple[AccaOut, dict[str, Any]]:
         """
         Dry-run: Book Bet only → capture booking code → paper ticket.
@@ -2175,9 +2202,14 @@ class DashboardService:
 
         Live Auto-Place: preflight (no lock) → acquire lock → add legs →
         set stake → Place Bet → Confirm → read booking/share code from the
-        success modal → persist LIVE ticket. Book Bet is never used live.
+        success modal → persist LIVE ticket. Book Bet is never used live
+        unless ``live_auto`` is False (paper book path), e.g. owner with
+        ``place_accas=False``.
         Duplicate locks are released on every non-placed outcome (abort,
         drift, failure, exception) and kept only when the bet is placed.
+
+        ``forward_telegram`` forces group forwarding for paper bookings
+        (owner place_accas=off while still in live mode).
 
         Returns ``(AccaOut, place_meta)`` where place_meta has reason_code,
         place_clicked, conflict_match_keys, combo_signature.
@@ -2328,18 +2360,29 @@ class DashboardService:
                     mode="paper",
                     bet_type=bet_type,
                 )
-                place_message = (
-                    f"Booking code {code} captured (dry-run {bet_type})"
-                )
+                if forward_telegram:
+                    place_message = (
+                        f"Booking code {code} captured "
+                        f"(paper {bet_type}; live place skipped)"
+                    )
+                    alert_mode = "paper"
+                    alert_dry_run = False
+                else:
+                    place_message = (
+                        f"Booking code {code} captured (dry-run {bet_type})"
+                    )
+                    alert_mode = "dry_run"
+                    alert_dry_run = True
                 try:
                     TelegramNotifier(self.effective_settings()).alert_booking(
                         booking_code=code or "unknown",
                         stake_ngn=plan.stake_ngn,
                         ticket=ticket,
-                        mode="dry_run",
-                        dry_run=True,
+                        mode=alert_mode,
+                        dry_run=alert_dry_run,
                         played_legs=book_legs,
                         played_total_odds=booking_odds,
+                        forward=True if forward_telegram else None,
                     )
                 except Exception as exc:
                     logger.warning("Telegram dry-run booking alert failed: %s", exc)
@@ -2922,7 +2965,21 @@ class DashboardService:
                         break
 
         # --- Accas second --------------------------------------------------
-        max_acca_rounds = max(3, len(clean_legs))
+        # place_accas=False: non-owner customers skip accas entirely; owner
+        # still builds/books the qualifying acca (paper) and Telegram-shares.
+        place_accas = bool(self._place_accas)
+        is_owner = self.customer_id == OWNER_CUSTOMER_ID
+        book_accas_only = (not place_accas) and is_owner
+        skip_accas = (not place_accas) and (not is_owner)
+        if skip_accas:
+            self.ledger.log_activity(
+                "place_accas=OFF: skipping accas for non-owner customer "
+                f"(customer_id={self.customer_id})",
+                level="info",
+                category="place",
+            )
+        max_acca_rounds = 0 if skip_accas else max(3, len(clean_legs))
+        booked_any = False
         for _round in range(max_acca_rounds):
             if self.ledger.is_auto_place_paused():
                 break
@@ -2941,7 +2998,7 @@ class DashboardService:
                 bet_type=BET_TYPE_ACCA,
             )
             if not tickets:
-                if not placed_any:
+                if not placed_any and not booked_any:
                     last_reason = (
                         f"PASS_EXCLUDED: no acca ≥{settings.min_acca_odds:.2f} "
                         f"from {len(available)} available legs"
@@ -2971,23 +3028,43 @@ class DashboardService:
                 )
                 status = "PASS"
                 break
-            self.ledger.log_activity(
-                (
-                    f"Live acca: {ticket.label} "
-                    f"legs={ticket_leg_labels(ticket)} "
-                    f"odds={ticket.total_odds:.2f} bal=₦{bal:.2f}"
-                ),
-                level="info",
-                category="place",
-            )
-            acca_out, meta = self._process_qualify_ticket(
-                driver=driver,
-                guards=guards,
-                ticket=ticket,
-                balance_ngn=bal,
-                live_auto=True,
-                booking_codes=booking_codes,
-            )
+            if book_accas_only:
+                self.ledger.log_activity(
+                    (
+                        f"Book-only acca (place_accas=OFF): {ticket.label} "
+                        f"legs={ticket_leg_labels(ticket)} "
+                        f"odds={ticket.total_odds:.2f} bal=₦{bal:.2f}"
+                    ),
+                    level="info",
+                    category="place",
+                )
+                acca_out, meta = self._process_qualify_ticket(
+                    driver=driver,
+                    guards=guards,
+                    ticket=ticket,
+                    balance_ngn=bal,
+                    live_auto=False,
+                    booking_codes=booking_codes,
+                    forward_telegram=True,
+                )
+            else:
+                self.ledger.log_activity(
+                    (
+                        f"Live acca: {ticket.label} "
+                        f"legs={ticket_leg_labels(ticket)} "
+                        f"odds={ticket.total_odds:.2f} bal=₦{bal:.2f}"
+                    ),
+                    level="info",
+                    category="place",
+                )
+                acca_out, meta = self._process_qualify_ticket(
+                    driver=driver,
+                    guards=guards,
+                    ticket=ticket,
+                    balance_ngn=bal,
+                    live_auto=True,
+                    booking_codes=booking_codes,
+                )
             pending[acca_out.id] = ticket
             stakes[acca_out.id] = acca_out.stake_ngn
             placed_out.append(acca_out)
@@ -3003,6 +3080,17 @@ class DashboardService:
                     conflict_bucket=acca_conflicts,
                 )
                 continue
+            if book_accas_only and acca_out.booking_code:
+                # Paper-booked owner acca: block re-booking same combo / legs.
+                booked_any = True
+                self._block_acca_legs(
+                    ticket,
+                    booking_code=acca_out.booking_code or "",
+                    ticket_id=getattr(acca_out, "ticket_id", None),
+                    source="placed_acca",
+                    conflict_bucket=acca_conflicts,
+                )
+                continue
             if _handle_failure(ticket, acca_out, meta, bet_type=BET_TYPE_ACCA):
                 last_reason = (
                     self.ledger.get_auto_place_pause_reason()
@@ -3010,13 +3098,24 @@ class DashboardService:
                 )
                 break
 
-        if placed_any:
+        if placed_any or booked_any:
             status = "QUALIFY"
             n_ok = sum(1 for a in placed_out if a.placed)
-            summary = (
-                f"LIVE placed {n_ok}/{len(placed_out)} ticket(s) "
-                f"(singles then accas)"
+            n_booked = sum(
+                1
+                for a in placed_out
+                if (not a.placed) and a.booking_code and (a.place_mode == "paper")
             )
+            if book_accas_only and n_booked:
+                summary = (
+                    f"LIVE placed {n_ok} single(s); "
+                    f"booked {n_booked} acca(s) (place_accas=OFF)"
+                )
+            else:
+                summary = (
+                    f"LIVE placed {n_ok}/{len(placed_out)} ticket(s) "
+                    f"(singles then accas)"
+                )
             # Preserve mid-loop stop reason (admin pause / KS / lifecycle).
             stop = (last_reason or "").strip()
             stop_l = stop.lower()

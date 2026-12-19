@@ -25,6 +25,7 @@
     "daily-profit-target-pct",
     "daily-profit-target-ngn",
     "place-clean-singles",
+    "place-accas",
     "prefer-two-folds",
     "skip-open-bets",
     "chase-streaks",
@@ -324,6 +325,9 @@
     }
     if ($("place-clean-singles")) {
       $("place-clean-singles").checked = settings.strategy.place_clean_singles !== false;
+    }
+    if ($("place-accas")) {
+      $("place-accas").checked = settings.place_accas !== false;
     }
     $("prefer-two-folds").checked = !!settings.strategy.prefer_two_folds;
     if ($("skip-open-bets")) {
@@ -835,6 +839,7 @@
       telegram_forward_chat_ids: $("telegram-forward-chats")
         ? $("telegram-forward-chats").value.trim()
         : "",
+      place_accas: $("place-accas") ? $("place-accas").checked : true,
       sync_loss_streak: !!$("sync-loss-streak").checked,
       strategy: {
         stake_pct: Number($("stake-pct").value || 0.025),
