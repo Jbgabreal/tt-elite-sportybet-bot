@@ -72,6 +72,8 @@ class CustomerDashboardState:
     telegram_clean_leg_alerts: bool = False
     telegram_forward_override_set: bool = False
     telegram_forward_chat_ids: list[str] = field(default_factory=list)
+    # Default True so existing accounts keep live-acca behavior until toggled off.
+    place_accas: bool = True
     # Per-customer strategy overlay (never mutate shared base_settings).
     strategy_overrides: dict[str, Any] = field(default_factory=dict)
     scan_lock: threading.Lock = field(default_factory=threading.Lock)

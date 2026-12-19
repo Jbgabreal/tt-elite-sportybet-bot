@@ -118,6 +118,8 @@ class DashboardSettingsOut(BaseModel):
     telegram_clean_leg_alerts: bool = True
     # Comma-separated extra chats for live placement forwards (group ids negative).
     telegram_forward_chat_ids: str = ""
+    # When False in live mode: customers skip accas; owner books + Telegram shares.
+    place_accas: bool = True
     strategy: StrategySettingsOut = Field(default_factory=StrategySettingsOut)
 
 
@@ -132,6 +134,7 @@ class DashboardSettingsUpdate(BaseModel):
     customer_login_headed: Optional[bool] = None
     telegram_clean_leg_alerts: Optional[bool] = None
     telegram_forward_chat_ids: Optional[str] = None
+    place_accas: Optional[bool] = None
     strategy: Optional[StrategySettingsOut] = None
     # Manual override for consecutive-loss streak (Settings sync).
     loss_streak_override: Optional[int] = Field(default=None, ge=0, le=50)

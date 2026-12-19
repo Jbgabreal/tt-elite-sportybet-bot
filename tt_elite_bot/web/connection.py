@@ -108,6 +108,7 @@ class ConnectionAutomationRequest(BaseModel):
     min_balance_ngn: Optional[float] = Field(default=None, ge=0.0)
     floor_to_min_stake: Optional[bool] = None
     strategy_profile: Optional[str] = None
+    place_accas: Optional[bool] = None
 
     @field_validator("strategy_profile")
     @classmethod
@@ -341,6 +342,7 @@ class ConnectionService:
                     "rounding_rule": str(settings.strategy.rounding_rule),
                     "min_balance_ngn": float(settings.strategy.min_balance_ngn),
                     "floor_to_min_stake": bool(settings.strategy.floor_to_min_stake),
+                    "place_accas": bool(getattr(settings, "place_accas", True)),
                 },
             }
 
@@ -496,6 +498,7 @@ def register_connection_routes(app: FastAPI, svc: Any) -> ConnectionService:
                 strategy=strat,
                 auto_scan_enabled=bool(body.auto_scan_enabled),
                 telegram_clean_leg_alerts=False,
+                place_accas=body.place_accas,
             )
             svc.update_settings(patch)
             stake_changed = (
@@ -516,7 +519,8 @@ def register_connection_routes(app: FastAPI, svc: Any) -> ConnectionService:
                 f"auto_scan={body.auto_scan_enabled} live={body.live} "
                 f"stake_pct={body.stake_pct} mode={strat.stake_mode} "
                 f"min_stake={strat.min_stake_ngn} rounding={strat.rounding_rule} "
-                f"floor_to_min={strat.floor_to_min_stake} interval={body.interval_minutes}",
+                f"floor_to_min={strat.floor_to_min_stake} interval={body.interval_minutes} "
+                f"place_accas={svc.get_settings().place_accas}",
             )
         return _guard(conn.snapshot(cid))
 

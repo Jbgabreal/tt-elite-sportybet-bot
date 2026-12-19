@@ -990,6 +990,7 @@ class TelegramNotifier:
         kind: Optional[str] = None,
         played_legs: Optional[Sequence[Mapping[str, Any]]] = None,
         played_total_odds: Optional[float] = None,
+        forward: Optional[bool] = None,
     ) -> bool:
         """
         Booking / placed-ticket alert (main chat + optional forward chats).
@@ -998,6 +999,8 @@ class TelegramNotifier:
         placement when available; otherwise scan-time ticket odds are used.
 
         Forward/group copies omit stake and potential return (no ₦ amounts).
+        By default forwards only when ``dry_run`` is False; pass ``forward=True``
+        to also forward paper bookings (e.g. owner place_accas=off in live mode).
         """
         common = dict(
             booking_code=booking_code,
@@ -1012,9 +1015,11 @@ class TelegramNotifier:
         )
         main_text = format_booking_alert_message(**common, include_stake=True)
         ok = self.send(main_text)
-        # Forward chats: successful live placements only (never dry-run / PASS /
-        # clean-leg / settlements). Failures must not affect the main alert.
-        if ok and not dry_run:
+        # Forward chats: successful live placements by default (never PASS /
+        # clean-leg / settlements). Owner paper-booked accas may opt in via
+        # ``forward=True``. Failures must not affect the main alert.
+        do_forward = (not dry_run) if forward is None else bool(forward)
+        if ok and do_forward:
             forward_text = format_booking_alert_message(
                 **common, include_stake=False
             )
