@@ -122,8 +122,12 @@
           </select>
           <div id="delta-recovery-box" class="hint" style="display:none;margin-top:0.5rem">
             <div><strong>Delta recovery</strong>: step <span id="delta-step">1</span>,
-              cycle lost ₦<span id="delta-lost">0</span>,
-              base ₦<span id="delta-base">2500</span></div>
+              cycle lost ₦<span id="delta-lost">0</span></div>
+            <label for="delta-base-target" style="display:block;margin-top:0.35rem">
+              Delta base increment (₦)
+              <input id="delta-base-target" type="number" min="100" step="100" value="2500"
+                     style="width:7rem;margin-left:0.35rem" />
+            </label>
             <button type="button" id="delta-reset-btn" class="secondary" style="margin-top:0.35rem">Reset Delta Recovery</button>
           </div>
         </div>

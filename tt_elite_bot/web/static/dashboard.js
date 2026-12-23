@@ -19,6 +19,8 @@
     "auto-scan",
     "auto-interval",
     "execution-mode",
+    "strategy-profile",
+    "delta-base-target",
     "stake-pct",
     "min-acca-odds",
     "max-daily-bets",
@@ -410,15 +412,15 @@
     if (!box) return;
     const show = (profile || "") === "delta" || (delta && (Number(delta.step) > 1 || Number(delta.cycle_lost_ngn) > 0));
     box.style.display = show ? "block" : "none";
-    if (!delta) {
-      if ($("delta-step")) $("delta-step").textContent = "1";
-      if ($("delta-lost")) $("delta-lost").textContent = "0";
-      if ($("delta-base")) $("delta-base").textContent = "2500";
-      return;
+    const step = delta ? (delta.step ?? 1) : 1;
+    const lost = delta ? Math.round(Number(delta.cycle_lost_ngn || 0)) : 0;
+    const base = delta ? Math.round(Number(delta.base_target_ngn || 2500)) : 2500;
+    if ($("delta-step")) $("delta-step").textContent = String(step);
+    if ($("delta-lost")) $("delta-lost").textContent = String(lost);
+    // Editable base: do not clobber while the operator is typing.
+    if ($("delta-base-target") && !settingsDirty) {
+      $("delta-base-target").value = String(base);
     }
-    if ($("delta-step")) $("delta-step").textContent = String(delta.step ?? 1);
-    if ($("delta-lost")) $("delta-lost").textContent = String(Math.round(Number(delta.cycle_lost_ngn || 0)));
-    if ($("delta-base")) $("delta-base").textContent = String(Math.round(Number(delta.base_target_ngn || 2500)));
   }
 
   /**
@@ -907,6 +909,13 @@
     const streakOverride = $("loss-streak-override").value;
     if (streakOverride !== "" && streakOverride != null) {
       body.loss_streak_override = Number(streakOverride);
+    }
+    const deltaBaseEl = $("delta-base-target");
+    if (deltaBaseEl && deltaBaseEl.value !== "" && deltaBaseEl.value != null) {
+      const deltaBase = Number(deltaBaseEl.value);
+      if (Number.isFinite(deltaBase) && deltaBase >= 100) {
+        body.delta_base_target_ngn = deltaBase;
+      }
     }
     if (mode === "live") {
       body.live_confirm_phrase = $("live-phrase").value;

@@ -53,6 +53,7 @@ from tt_elite_bot.customer_lifecycle import (
 )
 from tt_elite_bot.customer_runtime import customer_scope
 from tt_elite_bot.secrets_redact import redact_secrets
+from tt_elite_bot.delta_recovery import DeltaRecoveryStore
 from tt_elite_bot.web.schemas import (
     LIVE_CONFIRM_PHRASE,
     DashboardSettingsUpdate,
@@ -109,6 +110,8 @@ class ConnectionAutomationRequest(BaseModel):
     floor_to_min_stake: Optional[bool] = None
     strategy_profile: Optional[str] = None
     place_accas: Optional[bool] = None
+    # Optional Model A base increment (₦); persisted without resetting step/cycle_lost.
+    delta_base_target_ngn: Optional[float] = Field(default=None, ge=100.0)
 
     @field_validator("strategy_profile")
     @classmethod
@@ -307,6 +310,9 @@ class ConnectionService:
                 "last_at": last.get("at"),
             }
             freshness = life.get("balance_freshness") or "unavailable"
+            delta_base = float(
+                DeltaRecoveryStore(self.svc.ledger).get_state().base_target_ngn
+            )
             return {
                 "customer_id": cid,
                 "session_status": getattr(sess, "status", "Unknown"),
@@ -343,6 +349,7 @@ class ConnectionService:
                     "min_balance_ngn": float(settings.strategy.min_balance_ngn),
                     "floor_to_min_stake": bool(settings.strategy.floor_to_min_stake),
                     "place_accas": bool(getattr(settings, "place_accas", True)),
+                    "delta_base_target_ngn": delta_base,
                 },
             }
 
@@ -499,6 +506,7 @@ def register_connection_routes(app: FastAPI, svc: Any) -> ConnectionService:
                 auto_scan_enabled=bool(body.auto_scan_enabled),
                 telegram_clean_leg_alerts=False,
                 place_accas=body.place_accas,
+                delta_base_target_ngn=body.delta_base_target_ngn,
             )
             svc.update_settings(patch)
             stake_changed = (
