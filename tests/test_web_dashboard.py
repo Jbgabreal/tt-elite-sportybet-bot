@@ -125,6 +125,93 @@ def test_dry_run_is_default_and_live_requires_dual_confirm(web_env) -> None:
     assert back.json()["live_confirmed"] is False
 
 
+def test_live_settings_save_without_reconfirm_updates_delta_base(web_env) -> None:
+    """Already-live Save Settings must not demand the phrase again (dashboard.js)."""
+    from tt_elite_bot.delta_recovery import META_BASE_TARGET
+
+    client, service, _ = web_env
+    live = client.put(
+        "/api/settings",
+        json={
+            "execution_mode": "live",
+            "live_confirm_phrase": LIVE_CONFIRM_PHRASE,
+            "live_confirm_checkbox": True,
+            "strategy_profile": "delta",
+        },
+    )
+    assert live.status_code == 200
+    assert live.json()["execution_mode"] == "live"
+    assert live.json()["live_confirmed"] is True
+
+    service._balance_ngn = 50_000.0
+
+    # Mimic dashboard.js: resubmits execution_mode=live with empty confirm fields.
+    saved = client.put(
+        "/api/settings",
+        json={
+            "execution_mode": "live",
+            "strategy_profile": "delta",
+            "delta_base_target_ngn": 2000.0,
+            "auto_scan_enabled": False,
+            "place_accas": True,
+        },
+    )
+    assert saved.status_code == 200
+    body = saved.json()
+    assert body["execution_mode"] == "live"
+    assert body["live_confirmed"] is True
+    assert body["strategy_profile"] == "delta"
+    assert body["delta_recovery"]["base_target_ngn"] == 2000.0
+    assert float(service.ledger.get_meta(META_BASE_TARGET)) == 2000.0
+
+    status = client.get("/api/status").json()
+    # Delta preview at min_acca_odds=2.0 → next stake equals base increment.
+    assert status["next_stake_ngn"] == 2000.0
+    assert status["session"]["next_stake_ngn"] == 2000.0
+
+    activity = client.get("/api/activity").json()["items"]
+    live_logs = [
+        i
+        for i in activity
+        if "LIVE AUTO-PLACE" in (i.get("message") or "")
+    ]
+    # Only the initial dry_run → live transition should log; stay-in-live must not.
+    assert len(live_logs) == 1
+
+
+def test_rejected_live_switch_does_not_partially_mutate_settings(web_env) -> None:
+    """Failed dry_run→live must not leave strategy_profile / delta base half-written."""
+    from tt_elite_bot.delta_recovery import META_BASE_TARGET, DeltaRecoveryStore
+
+    client, service, _ = web_env
+    service.ledger.set_dashboard_setting("strategy_profile", "alpha")
+    DeltaRecoveryStore(service.ledger).set_base_target(2500.0)
+    assert service.ledger.get_dashboard_setting("strategy_profile") == "alpha"
+    assert float(service.ledger.get_meta(META_BASE_TARGET)) == 2500.0
+
+    bad = client.put(
+        "/api/settings",
+        json={
+            "execution_mode": "live",
+            "live_confirm_phrase": "",
+            "live_confirm_checkbox": False,
+            "strategy_profile": "delta",
+            "delta_base_target_ngn": 2000.0,
+            "customer_login_headed": False,
+        },
+    )
+    assert bad.status_code == 400
+    detail = bad.json().get("detail", "")
+    assert "ENABLE LIVE AUTO-PLACE" in detail or "Live Auto-Place" in detail
+
+    assert service.ledger.get_dashboard_setting("strategy_profile") == "alpha"
+    assert float(service.ledger.get_meta(META_BASE_TARGET)) == 2500.0
+    assert service.ledger.get_dashboard_setting("execution_mode", "dry_run") == "dry_run"
+    # customer_login_headed must also remain untouched (was mutated before the raise).
+    headed = service.ledger.get_dashboard_setting("customer_login_headed")
+    assert headed in (None, "1")  # default headed; never flipped to headless
+
+
 def test_settings_persistence_strategy_knobs(web_env) -> None:
     client, service, _ = web_env
     res = client.put(
@@ -407,6 +494,33 @@ def test_dashboard_js_renders_clean_outside_sweet_spot_badge() -> None:
     # renderRejected must still show the odds-band reason as the primary hint.
     assert re.search(
         r"function renderRejected\(items\).*?r\.reason",
+        text,
+        re.DOTALL,
+    )
+
+
+def test_dashboard_js_toggles_delta_box_and_stake_pct_on_profile_change() -> None:
+    """Picking Delta in the dropdown must show the base-target box and hide stake %."""
+    text = DASHBOARD_JS.read_text(encoding="utf-8")
+    html = (
+        Path(__file__).resolve().parents[1]
+        / "tt_elite_bot"
+        / "web"
+        / "templates"
+        / "index.html"
+    ).read_text(encoding="utf-8")
+    assert 'id="stake-pct-field"' in html
+    assert 'id="stake-pct-delta-hint"' in html
+    assert 'id="delta-base-target"' in html
+    assert "strategy-profile" in text
+    assert 'addEventListener("change"' in text
+    assert "renderDeltaRecovery(delta, profile)" in text
+    assert 'stake-pct-field' in text
+    assert 'stake-pct-delta-hint' in text
+    assert "strategyProfileForUi" in text
+    # Stake % hidden only for delta; hint shown for delta.
+    assert re.search(
+        r'stake-pct-field.*?display\s*=\s*isDelta\s*\?\s*"none"',
         text,
         re.DOTALL,
     )

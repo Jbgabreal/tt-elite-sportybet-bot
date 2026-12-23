@@ -951,9 +951,40 @@ class DashboardService:
                 ),
             )
 
+    def _already_confirmed_live(self) -> bool:
+        """True when this account is already in confirmed Live Auto-Place mode."""
+        current_mode = (
+            self.ledger.get_dashboard_setting("execution_mode", "dry_run") or "dry_run"
+        ).strip().lower()
+        if current_mode != "live":
+            return False
+        if self._confirm_live:
+            return True
+        return self.ledger.get_dashboard_setting("live_confirmed", "0") == "1"
+
     def update_settings(self, patch: DashboardSettingsUpdate) -> DashboardSettingsOut:
         with self._lock:
-            current = self.get_settings()
+            # Validate dry_run → live confirmation BEFORE any other mutations so a
+            # rejected switch never partially writes strategy_profile / etc.
+            transitioning_into_live = False
+            if patch.execution_mode is not None:
+                mode = patch.execution_mode.strip().lower()
+                if mode not in {"dry_run", "live"}:
+                    raise ValueError("execution_mode must be dry_run or live")
+                if mode == "live":
+                    if not self._already_confirmed_live():
+                        phrase_ok = (
+                            (patch.live_confirm_phrase or "").strip()
+                            == LIVE_CONFIRM_PHRASE
+                        )
+                        box_ok = bool(patch.live_confirm_checkbox)
+                        if not (phrase_ok and box_ok):
+                            raise PermissionError(
+                                "Switching to Live Auto-Place requires typing "
+                                f"'{LIVE_CONFIRM_PHRASE}' and checking the safety box"
+                            )
+                        transitioning_into_live = True
+                # else: dry_run — no confirmation required
 
             if patch.strategy_profile is not None:
                 profile = patch.strategy_profile.strip().lower()
@@ -991,26 +1022,17 @@ class DashboardService:
 
             if patch.execution_mode is not None:
                 mode = patch.execution_mode.strip().lower()
-                if mode not in {"dry_run", "live"}:
-                    raise ValueError("execution_mode must be dry_run or live")
                 if mode == "live":
-                    phrase_ok = (
-                        (patch.live_confirm_phrase or "").strip() == LIVE_CONFIRM_PHRASE
-                    )
-                    box_ok = bool(patch.live_confirm_checkbox)
-                    if not (phrase_ok and box_ok):
-                        raise PermissionError(
-                            "Switching to Live Auto-Place requires typing "
-                            f"'{LIVE_CONFIRM_PHRASE}' and checking the safety box"
+                    if transitioning_into_live:
+                        self._confirm_live = True
+                        self.ledger.set_dashboard_setting("live_confirmed", "1")
+                        self.ledger.set_dashboard_setting("execution_mode", "live")
+                        self.ledger.log_activity(
+                            "Execution mode set to LIVE AUTO-PLACE (explicit confirmation)",
+                            level="warning",
+                            category="settings",
                         )
-                    self._confirm_live = True
-                    self.ledger.set_dashboard_setting("live_confirmed", "1")
-                    self.ledger.set_dashboard_setting("execution_mode", "live")
-                    self.ledger.log_activity(
-                        "Execution mode set to LIVE AUTO-PLACE (explicit confirmation)",
-                        level="warning",
-                        category="settings",
-                    )
+                    # Already confirmed live: keep mode; do not re-log or re-demand phrase.
                 else:
                     self._confirm_live = False
                     self.ledger.set_dashboard_setting("live_confirmed", "0")

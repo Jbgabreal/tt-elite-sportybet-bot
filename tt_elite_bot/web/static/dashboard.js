@@ -409,9 +409,19 @@
 
   function renderDeltaRecovery(delta, profile) {
     const box = $("delta-recovery-box");
-    if (!box) return;
-    const show = (profile || "") === "delta" || (delta && (Number(delta.step) > 1 || Number(delta.cycle_lost_ngn) > 0));
-    box.style.display = show ? "block" : "none";
+    const isDelta = (profile || "") === "delta";
+    const show =
+      isDelta ||
+      (delta && (Number(delta.step) > 1 || Number(delta.cycle_lost_ngn) > 0));
+    if (box) box.style.display = show ? "block" : "none";
+    // Delta ignores % of balance — hide stake % and show a short hint instead.
+    if ($("stake-pct-field")) {
+      $("stake-pct-field").style.display = isDelta ? "none" : "";
+    }
+    if ($("stake-pct-delta-hint")) {
+      $("stake-pct-delta-hint").style.display = isDelta ? "block" : "none";
+    }
+    if (!delta && !isDelta) return;
     const step = delta ? (delta.step ?? 1) : 1;
     const lost = delta ? Math.round(Number(delta.cycle_lost_ngn || 0)) : 0;
     const base = delta ? Math.round(Number(delta.base_target_ngn || 2500)) : 2500;
@@ -421,6 +431,14 @@
     if ($("delta-base-target") && !settingsDirty) {
       $("delta-base-target").value = String(base);
     }
+  }
+
+  /** Prefer the dropdown while the operator has unsaved profile edits. */
+  function strategyProfileForUi(serverProfile) {
+    if (settingsDirty && $("strategy-profile")) {
+      return $("strategy-profile").value || serverProfile || "";
+    }
+    return serverProfile || ($("strategy-profile") && $("strategy-profile").value) || "";
   }
 
   /**
@@ -435,7 +453,9 @@
     $("session-detail").textContent = sess.detail || "";
     renderDeltaRecovery(
       status.delta_recovery || (status.settings && status.settings.delta_recovery),
-      (status.settings && status.settings.strategy_profile) || ""
+      strategyProfileForUi(
+        (status.settings && status.settings.strategy_profile) || ""
+      )
     );
 
     const ks = status.kill_switch;
@@ -982,6 +1002,21 @@
   });
 
   wireSettingsDirtyTracking();
+  // Immediate Delta box + stake-% toggle when the operator picks a profile
+  // (do not wait for Save /api/settings round-trip).
+  if ($("strategy-profile")) {
+    $("strategy-profile").addEventListener("change", () => {
+      const profile = $("strategy-profile").value || "";
+      const delta = {
+        step: Number(($("delta-step") && $("delta-step").textContent) || 1),
+        cycle_lost_ngn: Number(($("delta-lost") && $("delta-lost").textContent) || 0),
+        base_target_ngn: Number(
+          ($("delta-base-target") && $("delta-base-target").value) || 2500
+        ),
+      };
+      renderDeltaRecovery(delta, profile);
+    });
+  }
   refreshAll().catch((err) => toast(err.message));
   statusTimer = setInterval(() => {
     api("/api/status")
