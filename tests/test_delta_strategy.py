@@ -72,6 +72,18 @@ def test_delta_is_a_valid_strategy_profile() -> None:
     assert ConnectionAutomationRequest(
         auto_scan_enabled=True, strategy_profile="delta", stake_pct=0.05
     ).strategy_profile == "delta"
+    from pydantic import ValidationError
+
+    req = ConnectionAutomationRequest(
+        auto_scan_enabled=False,
+        stake_pct=0.05,
+        delta_base_target_ngn=1500.0,
+    )
+    assert req.delta_base_target_ngn == 1500.0
+    with pytest.raises(ValidationError):
+        ConnectionAutomationRequest(
+            auto_scan_enabled=False, stake_pct=0.05, delta_base_target_ngn=50.0
+        )
 
 
 def test_delta_leg_filtering_matches_gamma(tmp_settings: Settings, ledger: Ledger) -> None:
@@ -433,3 +445,95 @@ def test_delta_isolation_between_customers(tmp_path: Path, tmp_settings: Setting
     assert habibat.get_dashboard_setting("strategy_profile") == "delta"
     assert DeltaRecoveryStore(owner).get_state().step == 1
     assert DeltaRecoveryStore(habibat).get_state().step == 2
+
+
+def test_connection_automation_syncs_delta_base_without_resetting_cycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wagerly automation sync may change ₦ base while a recovery cycle is open."""
+    import json
+
+    from fastapi.testclient import TestClient
+
+    from tt_elite_bot.config import load_settings
+    from tt_elite_bot.customer_runtime import customer_scope
+    from tt_elite_bot.jwt_auth import ROLE_CUSTOMER, mint_test_token
+    from tt_elite_bot.web.app import create_app
+
+    secret = "test-hmac-secret-key-32bytes-min!!"
+    monkeypatch.setenv("WAGERLY_JWT_KEYS", json.dumps({"k1": secret}))
+    monkeypatch.setenv("WAGERLY_JWT_KID", "k1")
+    monkeypatch.setenv("ALLOW_LOCALHOST_OWNER_FALLBACK", "1")
+
+    settings = load_settings(
+        sqlite_path=tmp_path / "delta_conn.db",
+        user_data_dir=tmp_path / ".browser_profile",
+        artifacts_dir=tmp_path / "artifacts",
+    )
+    svc = DashboardService(settings)
+    client = TestClient(create_app(service=svc))
+    cid = "habibat-test"
+
+    def headers() -> dict[str, str]:
+        # Fresh JWT per call — engine jti is single-use.
+        tok = mint_test_token(
+            secret=secret, kid="k1", customer_id=cid, role=ROLE_CUSTOMER
+        )
+        return {"Authorization": f"Bearer {tok}"}
+
+    svc._lifecycle.ensure_customer(cid)
+    svc._lifecycle.set_flags(cid, connection_ready=True)
+    with customer_scope(cid):
+        svc.ledger.set_dashboard_setting("strategy_profile", "delta")
+        store = DeltaRecoveryStore(svc.ledger)
+        store.set_state(
+            DeltaRecoveryState(step=3, cycle_lost_ngn=6200.0, base_target_ngn=2500.0)
+        )
+
+    payload = {
+        "auto_scan_enabled": False,
+        "stake_pct": 0.05,
+        "interval_minutes": 20,
+        "live": False,
+        "strategy_profile": "delta",
+        "delta_base_target_ngn": 1500.0,
+    }
+    r = client.post("/api/connection/automation", json=payload, headers=headers())
+    assert r.status_code == 200, r.text
+    auto = r.json()["automation"]
+    assert auto["delta_base_target_ngn"] == 1500.0
+
+    with customer_scope(cid):
+        state = DeltaRecoveryStore(svc.ledger).get_state()
+    assert state.base_target_ngn == 1500.0
+    assert state.step == 3
+    assert state.cycle_lost_ngn == 6200.0
+
+    # Omitted field leaves base (and cycle) unchanged.
+    omit_base = {k: v for k, v in payload.items() if k != "delta_base_target_ngn"}
+    omit_base["interval_minutes"] = 30
+    r2 = client.post(
+        "/api/connection/automation",
+        json=omit_base,
+        headers=headers(),
+    )
+    assert r2.status_code == 200, r2.text
+    assert r2.json()["automation"]["delta_base_target_ngn"] == 1500.0
+    with customer_scope(cid):
+        state2 = DeltaRecoveryStore(svc.ledger).get_state()
+    assert state2.base_target_ngn == 1500.0
+    assert state2.step == 3
+    assert state2.cycle_lost_ngn == 6200.0
+
+    # GET status also surfaces the current base.
+    r3 = client.get("/api/connection", headers=headers())
+    assert r3.status_code == 200
+    assert r3.json()["automation"]["delta_base_target_ngn"] == 1500.0
+
+    # Reject below-floor values.
+    bad = client.post(
+        "/api/connection/automation",
+        json={**payload, "delta_base_target_ngn": 50.0},
+        headers=headers(),
+    )
+    assert bad.status_code == 422
