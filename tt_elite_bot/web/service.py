@@ -21,6 +21,11 @@ from tt_elite_bot.balance_guard import (
     evaluate_balance_for_placement,
 )
 from tt_elite_bot.config import ExecutionMode, Settings, load_settings
+from tt_elite_bot.delta_recovery import (
+    DEFAULT_DELTA_BASE_TARGET_NGN,
+    DeltaRecoveryStore,
+    compute_delta_stake_ngn,
+)
 from tt_elite_bot.strategy_profiles import VALID_STRATEGY_PROFILES, normalize_strategy_profile
 from tt_elite_bot.customer import OWNER_CUSTOMER_ID, validate_customer_id
 from tt_elite_bot.credential_login import customer_login_headed
@@ -99,6 +104,7 @@ from tt_elite_bot.web.schemas import (
     DailyCapsOut,
     DashboardSettingsOut,
     DashboardSettingsUpdate,
+    DeltaRecoveryOut,
     HistoryOut,
     KillSwitchOut,
     LegBlockOut,
@@ -440,7 +446,14 @@ class DashboardService:
                     "(execution_mode=live + confirmed required)"
                 )
             settings = self.effective_settings()
-            if cid == OWNER_CUSTOMER_ID:
+            # 5R kill switch is owner-only and never applies under delta.
+            if (
+                cid == OWNER_CUSTOMER_ID
+                and normalize_strategy_profile(
+                    getattr(settings, "strategy_profile", "alpha")
+                )
+                != "delta"
+            ):
                 guards = Guardrails(settings, self.ledger)
                 ks = guards.check_kill_switch(enforce=True)
                 if not ks.allowed:
@@ -700,28 +713,34 @@ class DashboardService:
             profile = profile.strip().lower()
             profile = normalize_strategy_profile(profile)
             strat = self.get_settings().strategy
-            return self.base_settings.model_copy(
-                update={
-                    **self._strategy_update_dict(strat),
-                    "strategy_profile": profile,
-                    "mode": ExecutionMode.LIVE if mode == "live" else ExecutionMode.DRY_RUN,
-                    "interval_minutes": self._auto_scan_interval,
-                    "telegram_clean_leg_alerts": self._telegram_clean_leg_alerts,
-                    "telegram_forward_chat_ids": self._resolved_forward_chat_ids(),
-                    # D10: non-owner customers never use the owner's Telegram
-                    # bot/chat/group (no customer bets in Bukola's group).
-                    **(
-                        {}
-                        if self.customer_id == OWNER_CUSTOMER_ID
-                        else {
-                            "telegram_bot_token": "",
-                            "telegram_chat_id": "",
-                            "telegram_forward_chat_ids": [],
-                            "telegram_clean_leg_alerts": False,
-                        }
-                    ),
-                }
-            )
+            updates: dict[str, Any] = {
+                **self._strategy_update_dict(strat),
+                "strategy_profile": profile,
+                "mode": ExecutionMode.LIVE if mode == "live" else ExecutionMode.DRY_RUN,
+                "interval_minutes": self._auto_scan_interval,
+                "telegram_clean_leg_alerts": self._telegram_clean_leg_alerts,
+                "telegram_forward_chat_ids": self._resolved_forward_chat_ids(),
+            }
+            # Delta: 2-fold accas only (no singles, never stretch to 3-folds).
+            if profile == "delta":
+                updates["place_clean_singles"] = False
+                updates["max_acca_legs"] = 2
+                updates["prefer_two_folds"] = True
+                updates["min_acca_odds"] = max(
+                    2.0, float(getattr(strat, "min_acca_odds", 2.0) or 2.0)
+                )
+            # D10: non-owner customers never use the owner's Telegram
+            # bot/chat/group (no customer bets in Bukola's group).
+            if self.customer_id != OWNER_CUSTOMER_ID:
+                updates.update(
+                    {
+                        "telegram_bot_token": "",
+                        "telegram_chat_id": "",
+                        "telegram_forward_chat_ids": [],
+                        "telegram_clean_leg_alerts": False,
+                    }
+                )
+            return self.base_settings.model_copy(update=updates)
 
     @staticmethod
     def _migrate_persisted_strategy(data: dict) -> tuple[dict, bool]:
@@ -913,6 +932,7 @@ class DashboardService:
             headed_raw = self.ledger.get_dashboard_setting(
                 "customer_login_headed", "1" if customer_login_headed() else "0"
             )
+            delta_payload = self._delta_recovery_payload()
             return DashboardSettingsOut(
                 strategy_profile=profile,
                 auto_scan_enabled=self._auto_scan_enabled,
@@ -926,6 +946,9 @@ class DashboardService:
                 ),
                 place_accas=self._place_accas,
                 strategy=self._strategy_from_settings(self._settings_for_customer()),
+                delta_recovery=(
+                    DeltaRecoveryOut(**delta_payload) if delta_payload else None
+                ),
             )
 
     def update_settings(self, patch: DashboardSettingsUpdate) -> DashboardSettingsOut:
@@ -1101,6 +1124,30 @@ class DashboardService:
                     category="settings",
                 )
 
+            store = DeltaRecoveryStore(self.ledger)
+            if patch.delta_base_target_ngn is not None:
+                state = store.set_base_target(float(patch.delta_base_target_ngn))
+                self.ledger.log_activity(
+                    f"Delta base target set to ₦{state.base_target_ngn:.0f}",
+                    category="settings",
+                )
+            if patch.reset_delta_recovery:
+                state = store.reset(
+                    base_target_ngn=(
+                        float(patch.delta_base_target_ngn)
+                        if patch.delta_base_target_ngn is not None
+                        else None
+                    )
+                )
+                self.ledger.log_activity(
+                    (
+                        "Delta recovery reset via settings: "
+                        f"step={state.step} cycle_lost=₦{state.cycle_lost_ngn:.0f} "
+                        f"base=₦{state.base_target_ngn:.0f}"
+                    ),
+                    category="settings",
+                )
+
             return self.get_settings()
 
     def _history_int_meta(self, key: str) -> int:
@@ -1139,8 +1186,15 @@ class DashboardService:
 
         streak = max(0, raw_streak - offset)
         self.ledger.set_consecutive_losses(streak)
+        delta_profile = (
+            normalize_strategy_profile(
+                getattr(settings, "strategy_profile", "alpha")
+            )
+            == "delta"
+        )
         # Only the owner's personal bot uses the 5R Bet History kill switch.
-        if self.customer_id == OWNER_CUSTOMER_ID:
+        # Delta never trips or is blocked by 5R.
+        if self.customer_id == OWNER_CUSTOMER_ID and not delta_profile:
             if streak >= max_streak:
                 if not self.ledger.is_kill_switch_active():
                     self.ledger.activate_kill_switch(
@@ -1170,8 +1224,23 @@ class DashboardService:
             return None
         settings = self.effective_settings()
         guards = Guardrails(settings, self.ledger)
-        plan = guards.size_stake(balance, share=1.0)
+        # Delta stake depends on combined odds; preview at min_acca_odds floor.
+        odds = None
+        if guards.is_delta_profile():
+            odds = float(getattr(settings, "min_acca_odds", 2.0) or 2.0)
+        plan = guards.size_stake(balance, share=1.0, total_odds=odds)
         return plan.stake_ngn
+
+    def _delta_recovery_payload(self) -> Optional[dict[str, Any]]:
+        """Expose Model A state when on delta, or when a cycle is in progress."""
+        store = DeltaRecoveryStore(self.ledger)
+        state = store.get_state()
+        profile = normalize_strategy_profile(
+            self.ledger.get_dashboard_setting("strategy_profile", "alpha")
+        )
+        if profile == "delta" or state.step > 1 or state.cycle_lost_ngn > 0:
+            return state.as_dict()
+        return None
 
     def _ledger_open_ticket_count(self) -> int:
         return sum(
@@ -1471,23 +1540,31 @@ class DashboardService:
             live_enforced = (
                 settings.execution_mode == "live" and settings.live_confirmed
             )
+            delta_profile = settings.strategy_profile == "delta"
             telegram = TelegramNotifier(self.effective_settings())
             configured = telegram.configured
             telegram.close()
-            note = (
-                "5R halt is active and enforced — scans and live placement blocked."
-                if live_enforced and ks_active
-                else (
-                    "5R halt policy is enforced in Live Auto-Place "
-                    "(execution_mode=live + confirmed); "
-                    "dry-run still tracks the streak and shows warnings only."
-                    if live_enforced
+            if delta_profile:
+                note = (
+                    "Delta profile: 5R consecutive-loss kill switch is bypassed; "
+                    "Model A recovery staking + one open 2-fold at a time."
+                )
+                live_enforced = False
+            else:
+                note = (
+                    "5R halt is active and enforced — scans and live placement blocked."
+                    if live_enforced and ks_active
                     else (
-                        "5R halt is enforced in live automated mode only; "
-                        "dry-run still tracks the streak and shows this warning."
+                        "5R halt policy is enforced in Live Auto-Place "
+                        "(execution_mode=live + confirmed); "
+                        "dry-run still tracks the streak and shows warnings only."
+                        if live_enforced
+                        else (
+                            "5R halt is enforced in live automated mode only; "
+                            "dry-run still tracks the streak and shows this warning."
+                        )
                     )
                 )
-            )
             eff = self.effective_settings()
             scan = self._scan
             # Present scan / schedule clocks in SITE_TIMEZONE (UTC stays in DB).
@@ -1553,6 +1630,11 @@ class DashboardService:
                 auto_place_paused=self.ledger.is_auto_place_paused(),
                 auto_place_pause_reason=self.ledger.get_auto_place_pause_reason(),
                 daily_caps=DailyCapsOut(**progress),
+                delta_recovery=(
+                    DeltaRecoveryOut(**delta_rec)
+                    if (delta_rec := self._delta_recovery_payload())
+                    else None
+                ),
                 site_timezone=(
                     str(getattr(eff, "site_timezone", "") or "").strip()
                     or getattr(site_tz_from_settings(eff), "key", "")
@@ -2214,11 +2296,17 @@ class DashboardService:
         Returns ``(AccaOut, place_meta)`` where place_meta has reason_code,
         place_clicked, conflict_match_keys, combo_signature.
         """
-        # Each single/acca is sized from the full stake_pct of current balance.
-        plan = guards.size_stake(balance_ngn, share=1.0)
+        # Each single/acca is sized from the full stake_pct of current balance
+        # (delta uses Model A recovery sizing against combined odds).
+        plan = guards.size_stake(
+            balance_ngn,
+            share=1.0,
+            total_odds=float(getattr(ticket, "total_odds", 0.0) or 0.0),
+        )
         bet_type = getattr(ticket, "bet_type", None) or (
             "single" if len(ticket.legs) == 1 else "acca"
         )
+        delta_mode = guards.is_delta_profile()
         # Singles cannot clear the multi-leg acca odds floor.
         min_total = 1.0 if bet_type == "single" else None
         acca_id = str(uuid.uuid4())
@@ -2252,6 +2340,16 @@ class DashboardService:
                 level="warning",
                 category="place",
             )
+            if delta_mode and (
+                "insufficient balance" in place_message.lower()
+                or "delta stake" in place_message.lower()
+            ):
+                self._alert_placement(
+                    reason_code=REASON_PREFLIGHT,
+                    detail=place_message,
+                    legs=ticket_leg_labels(ticket),
+                    next_action="wait for balance / settlement; no partial stake",
+                )
             return (
                 self._serialize_ticket(
                     ticket,
@@ -2360,6 +2458,7 @@ class DashboardService:
                     mode="paper",
                     bet_type=bet_type,
                 )
+                # Paper/dry-run bookings do not advance Model A recovery.
                 if forward_telegram:
                     place_message = (
                         f"Booking code {code} captured "
@@ -2504,6 +2603,8 @@ class DashboardService:
                 bet_type=bet_type,
                 sportybet_ticket_id=sb_tid,
             )
+            if delta_mode:
+                DeltaRecoveryStore(self.ledger).mark_owned_ticket(ticket_id)
             self.ledger.increment_daily_bet(plan.stake_ngn)
             self.ledger.reset_infra_failure_streak()
             placed = True
@@ -2679,6 +2780,9 @@ class DashboardService:
         Re-reads balance before each bet. Exact-duplicate locks are bet-type
         keyed so an open/placed single does not block that leg in an acca.
         Rebuilds remaining accas after dropping conflicting acca legs.
+
+        ``delta``: 2-fold accas only, one ticket per cycle, and sequential
+        gating (skip while any open/unsettled ledger ticket exists).
         """
         placed_out: list[AccaOut] = []
         pending: dict[str, AccaTicket] = {}
@@ -2692,6 +2796,23 @@ class DashboardService:
         last_reason = "No qualifying singles/accas after rebuilds"
         status = "PASS"
         placed_any = False
+        delta_mode = (
+            normalize_strategy_profile(
+                getattr(settings, "strategy_profile", "alpha")
+            )
+            == "delta"
+        )
+        if delta_mode and self.ledger.has_open_tickets():
+            last_reason = (
+                "Delta sequential gate: open/unsettled ticket still pending "
+                "(wait for Bet History settlement before next 2-fold)"
+            )
+            self.ledger.log_activity(
+                last_reason,
+                level="info",
+                category="place",
+            )
+            return placed_out, pending, stakes, booking_codes, "PASS", last_reason
 
         def _refresh_balance_for_place() -> Optional[float]:
             """
@@ -3079,6 +3200,12 @@ class DashboardService:
                     source="placed_acca",
                     conflict_bucket=acca_conflicts,
                 )
+                if delta_mode:
+                    last_reason = (
+                        f"Delta: placed one 2-fold acca ({ticket.label}); "
+                        "waiting for settlement before next ticket"
+                    )
+                    break
                 continue
             if book_accas_only and acca_out.booking_code:
                 # Paper-booked owner acca: block re-booking same combo / legs.
@@ -3090,12 +3217,17 @@ class DashboardService:
                     source="placed_acca",
                     conflict_bucket=acca_conflicts,
                 )
+                if delta_mode:
+                    break
                 continue
             if _handle_failure(ticket, acca_out, meta, bet_type=BET_TYPE_ACCA):
                 last_reason = (
                     self.ledger.get_auto_place_pause_reason()
                     or acca_out.place_message
                 )
+                break
+            # Delta places at most one 2-fold attempt per scan cycle.
+            if delta_mode:
                 break
 
         if placed_any or booked_any:
@@ -4565,6 +4697,19 @@ class DashboardService:
         )
         return MessageOut(ok=True, message="Kill switch cleared; streak reset to 0")
 
+    def reset_delta_recovery(
+        self, *, base_target_ngn: Optional[float] = None
+    ) -> MessageOut:
+        """Manual reset of Model A recovery state (step=1, lost=0)."""
+        store = DeltaRecoveryStore(self.ledger)
+        state = store.reset(base_target_ngn=base_target_ngn)
+        msg = (
+            "Delta recovery reset: step=1, cycle_lost=₦0, "
+            f"base_target=₦{state.base_target_ngn:.0f}"
+        )
+        self.ledger.log_activity(msg, category="risk")
+        return MessageOut(ok=True, message=msg)
+
     def test_telegram(self) -> MessageOut:
         settings = self.effective_settings()
         notifier = TelegramNotifier(settings)
@@ -5024,6 +5169,23 @@ class DashboardService:
                     )
             except Exception as exc:
                 logger.info("PongData settlement skipped: %s", exc)
+
+        # Idempotent Model A recovery updates for delta-owned tickets settled
+        # via SportyBet / PongData paths (bypass on_ticket_settled).
+        try:
+            applied = self.ledger.sync_delta_recovery_from_settled_tickets()
+            summary["delta_recovery_applied"] = int(applied)
+            if applied:
+                state = DeltaRecoveryStore(self.ledger).get_state()
+                self.ledger.log_activity(
+                    (
+                        f"Delta recovery synced for {applied} ticket(s): "
+                        f"step={state.step} cycle_lost=₦{state.cycle_lost_ngn:.0f}"
+                    ),
+                    category="settle",
+                )
+        except Exception as exc:
+            logger.info("Delta recovery sync skipped: %s", exc)
 
         return summary
 

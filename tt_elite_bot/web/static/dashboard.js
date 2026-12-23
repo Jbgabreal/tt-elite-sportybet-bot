@@ -302,6 +302,7 @@
     $("auto-interval").value = settings.auto_scan_interval_minutes;
     $("execution-mode").value = settings.execution_mode;
     if ($("strategy-profile")) $("strategy-profile").value = settings.strategy_profile || "alpha";
+    renderDeltaRecovery(settings.delta_recovery, settings.strategy_profile);
     $("live-confirm-box").classList.toggle("on", settings.execution_mode === "live" && !settings.live_confirmed);
     $("stake-pct").value = settings.strategy.stake_pct;
     if ($("min-acca-odds")) {
@@ -404,6 +405,22 @@
     `;
   }
 
+  function renderDeltaRecovery(delta, profile) {
+    const box = $("delta-recovery-box");
+    if (!box) return;
+    const show = (profile || "") === "delta" || (delta && (Number(delta.step) > 1 || Number(delta.cycle_lost_ngn) > 0));
+    box.style.display = show ? "block" : "none";
+    if (!delta) {
+      if ($("delta-step")) $("delta-step").textContent = "1";
+      if ($("delta-lost")) $("delta-lost").textContent = "0";
+      if ($("delta-base")) $("delta-base").textContent = "2500";
+      return;
+    }
+    if ($("delta-step")) $("delta-step").textContent = String(delta.step ?? 1);
+    if ($("delta-lost")) $("delta-lost").textContent = String(Math.round(Number(delta.cycle_lost_ngn || 0)));
+    if ($("delta-base")) $("delta-base").textContent = String(Math.round(Number(delta.base_target_ngn || 2500)));
+  }
+
   /**
    * Update status chrome (session, kill switch, scan badge, countdown).
    * Settings form sync is opt-in so the 5s poll does not clobber unsaved edits.
@@ -414,6 +431,10 @@
     $("session-balance").textContent = naira(sess.balance_ngn ?? status.balance_ngn);
     $("session-stake").textContent = naira(sess.next_stake_ngn ?? status.next_stake_ngn);
     $("session-detail").textContent = sess.detail || "";
+    renderDeltaRecovery(
+      status.delta_recovery || (status.settings && status.settings.delta_recovery),
+      (status.settings && status.settings.strategy_profile) || ""
+    );
 
     const ks = status.kill_switch;
     const ksState = ks.active && ks.enforced
@@ -913,6 +934,18 @@
       toast(err.message);
     }
   });
+
+  if ($("delta-reset-btn")) {
+    $("delta-reset-btn").addEventListener("click", async () => {
+      try {
+        const out = await api("/api/delta-recovery/reset", { method: "POST", body: "{}" });
+        toast(out.message);
+        await refreshAll();
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+  }
 
   $("btn-telegram").addEventListener("click", async () => {
     try {

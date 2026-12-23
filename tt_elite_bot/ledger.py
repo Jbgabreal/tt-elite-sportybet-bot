@@ -858,6 +858,48 @@ class Ledger:
     def set_consecutive_losses(self, count: int) -> None:
         self.set_meta("consecutive_losses", str(max(0, count)))
 
+    def sync_delta_recovery_from_settled_tickets(
+        self, *, limit: int = 200
+    ) -> int:
+        """
+        Apply Model A delta recovery for settled delta-owned tickets.
+
+        Idempotent: already-processed ticket ids are skipped. Used after
+        SportyBet / PongData bulk settlement paths that bypass
+        ``Guardrails.on_ticket_settled``.
+        """
+        from tt_elite_bot.delta_recovery import DeltaRecoveryStore
+
+        store = DeltaRecoveryStore(self)
+        applied = 0
+        for row in self.list_tickets(limit=limit):
+            if str(row.get("status") or "").lower() != "settled":
+                continue
+            tid = str(row.get("ticket_id") or "").strip()
+            if not tid or not store.is_owned_ticket(tid):
+                continue
+            if store.is_processed(tid):
+                continue
+            result = str(row.get("result") or "").strip().lower()
+            if result not in {"win", "loss", "void"}:
+                continue
+            ok, _ = store.apply_settlement(
+                ticket_id=tid,
+                result=result,
+                stake_ngn=float(row.get("stake_ngn") or 0.0),
+                require_owned=True,
+            )
+            if ok:
+                applied += 1
+        return applied
+
+    def has_open_tickets(self, *, limit: int = 500) -> bool:
+        """True when this customer has any ledger ticket still status=open."""
+        for row in self.list_tickets(limit=limit):
+            if str(row.get("status") or "").lower() == "open":
+                return True
+        return False
+
     # --- tickets ---
 
     def record_open_ticket(

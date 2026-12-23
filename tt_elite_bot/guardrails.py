@@ -7,8 +7,14 @@ from dataclasses import dataclass, field
 from typing import Optional, Sequence
 
 from tt_elite_bot.config import ExecutionMode, Settings
+from tt_elite_bot.delta_recovery import (
+    DEFAULT_DELTA_BASE_TARGET_NGN,
+    DeltaRecoveryStore,
+    compute_delta_stake_ngn,
+)
 from tt_elite_bot.ledger import Ledger
 from tt_elite_bot.strategy import AccaTicket, CleanLeg, live_odds_rejection_reason
+from tt_elite_bot.strategy_profiles import normalize_strategy_profile
 
 
 VALID_STAKE_MODES = ("percentage", "fixed")
@@ -112,13 +118,24 @@ class Guardrails:
 
         return getattr(self.ledger, "customer_id", OWNER_CUSTOMER_ID) == OWNER_CUSTOMER_ID
 
+    def _strategy_profile(self) -> str:
+        return normalize_strategy_profile(
+            getattr(self.settings, "strategy_profile", "alpha")
+        )
+
+    def is_delta_profile(self) -> bool:
+        return self._strategy_profile() == "delta"
+
     def kill_switch_enforced(self) -> bool:
         """
         5R halt applies only to the owner's personal bot in automated live mode.
 
         Wagerly customer accounts are isolated from the owner's 5R kill switch
         and governed by per-customer lifecycle, pause, and Guard gates.
+        The ``delta`` strategy profile never uses the 5R kill switch.
         """
+        if self.is_delta_profile():
+            return False
         if not self._is_owner_account():
             return False
         return self.settings.mode == ExecutionMode.LIVE
@@ -129,9 +146,12 @@ class Guardrails:
 
         Applies only to the owner account; non-owner Wagerly customers are
         never blocked by the personal 5R kill switch.
+        ``delta`` always bypasses the 5R kill switch (no block, no trip).
         When ``enforce`` is None, enforcement follows ``settings.mode`` (live only).
         Pass ``enforce=True`` to force a hard check (tests / explicit callers).
         """
+        if self.is_delta_profile():
+            return GuardDecision(allowed=True)
         if not self._is_owner_account():
             return GuardDecision(allowed=True)
         should_enforce = self.kill_switch_enforced() if enforce is None else enforce
@@ -148,13 +168,26 @@ class Guardrails:
 
         ``mode=test_single`` tickets settle for P&L/history but do **not**
         feed the 5R streak or daily loss cap used by auto-place.
+        ``delta`` skips 5R streak updates entirely and applies Model A recovery
+        state transitions when the ticket is delta-owned.
         """
         mode = self.ledger.get_ticket_mode(ticket_id) or ""
         settled = self.ledger.settle_ticket(ticket_id, result)
+        # Always attempt idempotent delta recovery for owned tickets so a
+        # mid-cycle profile switch cannot strand Model A state.
+        DeltaRecoveryStore(self.ledger).apply_settlement(
+            ticket_id=ticket_id,
+            result=result,
+            stake_ngn=float(settled.stake_ngn or 0.0),
+            require_owned=True,
+        )
         if mode == "test_single":
             return self.ledger.get_consecutive_losses(), False
         if result == "loss":
             self.ledger.add_daily_loss(settled.stake_ngn)
+        if self.is_delta_profile():
+            # Delta never trips or advances the 5R kill-switch streak.
+            return self.ledger.get_consecutive_losses(), False
         streak, tripped = self.ledger.apply_settlement_to_streak(
             result, self.settings.max_consecutive_losses
         )
@@ -165,7 +198,13 @@ class Guardrails:
 
     # --- stake ---
 
-    def size_stake(self, balance_ngn: float, share: float = 1.0) -> StakePlan:
+    def size_stake(
+        self,
+        balance_ngn: float,
+        share: float = 1.0,
+        *,
+        total_odds: Optional[float] = None,
+    ) -> StakePlan:
         """
         Size stake for a ticket.
 
@@ -177,10 +216,55 @@ class Guardrails:
         Non-owner Wagerly customers use their configured customer stake
         settings (percentage or fixed mode, rounding rule, min/max stake,
         optional floor-up to min_stake_ngn, and min_balance_ngn).
+
+        When ``strategy_profile == "delta"``, uses Model A full-loss recovery
+        sizing from durable ledger state and ``total_odds`` (required for a
+        non-zero stake). Round UP to the nearest ₦100.
         """
         if balance_ngn < 0:
             balance_ngn = 0.0
         share = max(0.0, min(1.0, share))
+
+        if self.is_delta_profile():
+            store = DeltaRecoveryStore(self.ledger)
+            state = store.get_state()
+            # Prefer persisted base; seed from settings when still at default meta.
+            settings_base = float(
+                getattr(self.settings, "delta_base_target_ngn", DEFAULT_DELTA_BASE_TARGET_NGN)
+                or DEFAULT_DELTA_BASE_TARGET_NGN
+            )
+            if abs(state.base_target_ngn - DEFAULT_DELTA_BASE_TARGET_NGN) < 1e-9 and (
+                abs(settings_base - DEFAULT_DELTA_BASE_TARGET_NGN) > 1e-9
+            ):
+                state = store.set_base_target(settings_base)
+            odds = float(total_odds or 0.0)
+            raw = 0.0
+            stake = 0.0
+            if odds > 1.0:
+                stake = compute_delta_stake_ngn(
+                    step=state.step,
+                    cycle_lost_ngn=state.cycle_lost_ngn,
+                    base_target_ngn=state.base_target_ngn,
+                    odds=odds,
+                )
+                raw = (state.cycle_lost_ngn + state.step * state.base_target_ngn) / (
+                    odds - 1.0
+                )
+            max_stake = float(getattr(self.settings, "max_stake_ngn", 50_000.0) or 0.0)
+            capped = False
+            if max_stake > 0 and stake > max_stake:
+                stake = max_stake
+                capped = True
+            floored = stake < float(getattr(self.settings, "min_stake_ngn", 100.0) or 100.0)
+            insufficient = balance_ngn <= 0 or stake <= 0 or balance_ngn < stake
+            return StakePlan(
+                balance_ngn=balance_ngn,
+                raw_stake_ngn=round(float(raw), 2),
+                stake_ngn=float(stake),
+                capped=capped,
+                floored=floored or insufficient,
+                share=share,
+            )
 
         if self._is_owner_account():
             raw = balance_ngn * self.settings.stake_pct * share
@@ -253,6 +337,19 @@ class Guardrails:
     def below_min_stake_reason(self, plan: StakePlan) -> Optional[str]:
         """Human reason when stake cannot be placed due to min-stake or balance safety."""
         min_stake = float(self.settings.min_stake_ngn)
+        if self.is_delta_profile():
+            if plan.stake_ngn <= 0:
+                return "Delta Model A stake is ₦0 (odds must be > 1.00)"
+            if plan.balance_ngn <= 0 or plan.balance_ngn < plan.stake_ngn:
+                return (
+                    f"Insufficient balance ₦{plan.balance_ngn:,.2f} for delta stake "
+                    f"₦{plan.stake_ngn:.0f} (Model A; no partial stake)"
+                )
+            if min_stake > 0 and plan.stake_ngn < min_stake:
+                return (
+                    f"Delta stake ₦{plan.stake_ngn:.0f} below minimum ₦{min_stake:.0f}"
+                )
+            return None
         if self._is_owner_account():
             if plan.stake_ngn >= min_stake:
                 return None
@@ -561,7 +658,11 @@ class Guardrails:
             if not live.allowed:
                 return live
 
-        stake = self.size_stake(balance_ngn, share=ticket.stake_share)
+        stake = self.size_stake(
+            balance_ngn,
+            share=ticket.stake_share,
+            total_odds=float(getattr(ticket, "total_odds", 0.0) or 0.0),
+        )
         below = self.below_min_stake_reason(stake)
         if below:
             return GuardDecision(allowed=False, reasons=[below], stake=stake)

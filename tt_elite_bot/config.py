@@ -56,6 +56,9 @@ class ExecutionMode(str, Enum):
 
 class Settings(BaseSettings):
     strategy_profile: str = "alpha"
+    # Delta (Model A) full-loss-recovery base increment (₦). Per-customer
+    # overrides live in ledger meta ``delta_base_target_ngn``.
+    delta_base_target_ngn: float = 2500.0
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

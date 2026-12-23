@@ -110,11 +110,15 @@ def test_gamma_enforces_negative_opponent_form_from_persisted_browser_settings(t
         assert len(clean) == 1 and not rejected
 
 
-def test_strategy_api_models_accept_gamma() -> None:
+def test_strategy_api_models_accept_gamma_and_delta() -> None:
     from tt_elite_bot.web.connection import ConnectionAutomationRequest
     from tt_elite_bot.web.schemas import DashboardSettingsUpdate
 
     assert DashboardSettingsUpdate(strategy_profile="gamma").strategy_profile == "gamma"
+    assert DashboardSettingsUpdate(strategy_profile="delta").strategy_profile == "delta"
     assert ConnectionAutomationRequest(
         auto_scan_enabled=True, strategy_profile="gamma", stake_pct=0.05
     ).strategy_profile == "gamma"
+    assert ConnectionAutomationRequest(
+        auto_scan_enabled=True, strategy_profile="delta", stake_pct=0.05
+    ).strategy_profile == "delta"
