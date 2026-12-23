@@ -430,6 +430,15 @@ def create_app(
         with _with_customer(ctx):
             return svc.reset_kill_switch()
 
+    @app.post("/api/delta-recovery/reset", response_model=MessageOut)
+    def api_reset_delta_recovery(
+        request: Request,
+        ctx: CustomerContext = Depends(require_customer),
+    ) -> MessageOut:
+        request.state.customer = ctx
+        with _with_customer(ctx):
+            return svc.reset_delta_recovery()
+
     @app.post("/api/telegram/test", response_model=MessageOut)
     def api_telegram_test(
         request: Request,

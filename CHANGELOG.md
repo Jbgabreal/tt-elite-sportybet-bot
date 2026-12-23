@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Added — Delta strategy profile (Model A · ₦2,500 · 2-folds only)
+
+- New per-customer `strategy_profile=delta` (display: Delta). Isolated from
+  `alpha` / `beta` / `gamma` — Bukola can enable it on `habibat-test` only.
+- Leg filtering matches Gamma: opponent same-day net must be `<= -1`, fail-closed
+  when opponent form is unverified; odds band / H2H / own same-day vetoes unchanged.
+- Places **2-fold accas only** (no singles), one ticket per scan cycle, combined
+  odds `>= 2.00`.
+- Sequential gate: skips placement while any open/unsettled ledger ticket exists
+  (fail-closed on uncertain settlement).
+- Model A full-loss-recovery staking (`raw = (L + k·base) / (odds−1)`, ceil to
+  ₦100). Durable SQLite meta (`delta_recovery_step`, `delta_cycle_lost_ngn`,
+  `delta_base_target_ngn`, owned/processed ticket ids) with idempotent settlement
+  sync. Insufficient balance skips placement (no partial stake) and alerts.
+- 5R consecutive-loss kill switch is bypassed for `delta` only.
+- Dashboard/API: profile dropdown, recovery state on status/settings, reset via
+  `/api/delta-recovery/reset` or settings `reset_delta_recovery`.
+- Tests: `tests/test_delta_strategy.py`.
+
 ### Fixed — customer login when the profile is already signed in to SportyBet
 
 - Cause: retrying the Wagerly login for `habibat-test` (~16:00 ET, 2026-12-17)

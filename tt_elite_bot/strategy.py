@@ -50,7 +50,11 @@ from tt_elite_bot.h2h import (
     selection_in_name,
 )
 from tt_elite_bot.ledger import Ledger
-from tt_elite_bot.strategy_profiles import normalize_strategy_profile
+from tt_elite_bot.strategy_profiles import (
+    NEGATIVE_OPPONENT_FORM_PROFILES,
+    OPPONENT_FORM_PROFILES,
+    normalize_strategy_profile,
+)
 
 
 @dataclass(frozen=True)
@@ -1457,22 +1461,29 @@ def verify_legs_h2h(
                 fade_cold_opp=fade_cold,
             )
 
-        # Beta/Gamma add deliberately narrow hard vetoes. Alpha is unchanged.
-        if strategy_profile in {"beta", "gamma"}:
+        # Beta/Gamma/Delta add deliberately narrow hard vetoes. Alpha is unchanged.
+        # Delta uses the same opponent-form rules as Gamma (net must be <= -1).
+        if strategy_profile in OPPONENT_FORM_PROFILES:
             if opp_same_day_net is None:
                 if same_day_fail_closed:
                     rejected.append(_rej(f"opponent same-day form unavailable [{strategy_profile}]"))
                     continue
             elif (
                 (strategy_profile == "beta" and opp_same_day_net >= 1)
-                or (strategy_profile == "gamma" and opp_same_day_net >= 0)
+                or (
+                    strategy_profile in NEGATIVE_OPPONENT_FORM_PROFILES
+                    and opp_same_day_net >= 0
+                )
             ):
                 rejected.append(
                     _rej(
                         (
                             f"opponent in-form same-day (net +{opp_same_day_net} > 0) [beta]"
                             if strategy_profile == "beta"
-                            else f"opponent not negative same-day (net {opp_same_day_net:+d} > -1) [gamma]"
+                            else (
+                                f"opponent not negative same-day "
+                                f"(net {opp_same_day_net:+d} > -1) [{strategy_profile}]"
+                            )
                         )
                     )
                 )

@@ -108,6 +108,14 @@ class LegBlockOut(BaseModel):
     session_date: str = ""
 
 
+class DeltaRecoveryOut(BaseModel):
+    """Model A full-loss-recovery state for the ``delta`` strategy profile."""
+
+    step: int = 1
+    cycle_lost_ngn: float = 0.0
+    base_target_ngn: float = 2500.0
+
+
 class DashboardSettingsOut(BaseModel):
     strategy_profile: str = "alpha"
     auto_scan_enabled: bool = False
@@ -121,6 +129,7 @@ class DashboardSettingsOut(BaseModel):
     # When False in live mode: customers skip accas; owner books + Telegram shares.
     place_accas: bool = True
     strategy: StrategySettingsOut = Field(default_factory=StrategySettingsOut)
+    delta_recovery: Optional[DeltaRecoveryOut] = None
 
 
 class DashboardSettingsUpdate(BaseModel):
@@ -140,6 +149,10 @@ class DashboardSettingsUpdate(BaseModel):
     loss_streak_override: Optional[int] = Field(default=None, ge=0, le=50)
     # When true, next Refresh/Scan should pull streak from SportyBet Bet History.
     sync_loss_streak: Optional[bool] = None
+    # Optional Model A base increment override (₦); applied when provided.
+    delta_base_target_ngn: Optional[float] = Field(default=None, ge=100.0)
+    # When true, reset Model A recovery to step=1 / cycle_lost=0.
+    reset_delta_recovery: Optional[bool] = None
 
     @field_validator("strategy_profile")
     @classmethod
@@ -323,6 +336,7 @@ class StatusOut(BaseModel):
     auto_place_paused: bool = False
     auto_place_pause_reason: str = ""
     daily_caps: DailyCapsOut = Field(default_factory=DailyCapsOut)
+    delta_recovery: Optional[DeltaRecoveryOut] = None
     # User-facing clocks use SITE_TIMEZONE; storage remains UTC.
     site_timezone: str = "America/Toronto"
     site_timezone_abbr: str = "EST"
