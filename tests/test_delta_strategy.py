@@ -286,18 +286,82 @@ def test_sync_delta_recovery_from_settled_tickets(ledger: Ledger) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_delta_sequential_gate_blocks_while_open(
-    tmp_path: Path, tmp_settings: Settings
-) -> None:
+def _delta_live_svc(tmp_path: Path, tmp_settings: Settings, *, name: str) -> DashboardService:
     settings = tmp_settings.model_copy(
         update={
-            "sqlite_path": tmp_path / "seq.db",
+            "sqlite_path": tmp_path / f"{name}.db",
             "strategy_profile": "delta",
             "execution_mode": ExecutionMode.LIVE,
+            # Match Delta dashboard floor (legacy 3.00 migrates to 2.00).
+            "min_acca_odds": 2.00,
         }
     )
     svc = DashboardService(settings)
     svc.ledger.set_dashboard_setting("strategy_profile", "delta")
+    return svc
+
+
+def _delta_place_settings(svc: DashboardService) -> Settings:
+    """Effective Delta settings with a qualifying 2-fold odds floor."""
+    return svc.effective_settings().model_copy(update={"min_acca_odds": 2.00})
+
+
+def _two_clean_legs() -> list[CleanLeg]:
+    return [
+        _clean("A1", "B1", "A1", 1.50, mid="m1"),
+        _clean("A2", "B2", "A2", 1.55, mid="m2"),
+    ]
+
+
+def test_has_open_owned_tickets_scopes_to_delta_owned_and_mode(
+    ledger: Ledger,
+) -> None:
+    store = DeltaRecoveryStore(ledger)
+    ledger.record_open_ticket(
+        "stale-pre-delta",
+        booking_code="STALE1",
+        total_odds=2.4,
+        stake_ngn=1000.0,
+        legs=[{"match_id": "1", "selection": "A", "odds": 1.5}],
+        mode="live",
+        bet_type="acca",
+    )
+    assert store.has_open_owned_tickets(modes={"live"}) is False
+
+    ledger.record_open_ticket(
+        "delta-live",
+        booking_code="DLIVE1",
+        total_odds=2.5,
+        stake_ngn=1700.0,
+        legs=[{"match_id": "2", "selection": "B", "odds": 1.5}],
+        mode="live",
+        bet_type="acca",
+    )
+    store.mark_owned_ticket("delta-live")
+    assert "delta-live" in store.get_owned_ticket_ids()
+    assert store.has_open_owned_tickets(modes={"live"}) is True
+    assert store.has_open_owned_tickets(modes={"dry_run", "paper"}) is False
+
+    ledger.record_open_ticket(
+        "delta-paper",
+        booking_code="DPAPR1",
+        total_odds=2.5,
+        stake_ngn=1700.0,
+        legs=[{"match_id": "3", "selection": "C", "odds": 1.5}],
+        mode="paper",
+        bet_type="acca",
+    )
+    store.mark_owned_ticket("delta-paper")
+    assert store.has_open_owned_tickets(modes={"dry_run", "paper"}) is True
+
+    ledger.settle_ticket("delta-live", "win")
+    assert store.has_open_owned_tickets(modes={"live"}) is False
+
+
+def test_delta_sequential_gate_blocks_while_delta_owned_open(
+    tmp_path: Path, tmp_settings: Settings
+) -> None:
+    svc = _delta_live_svc(tmp_path, tmp_settings, name="seq")
     svc.ledger.record_open_ticket(
         "open-1",
         booking_code="OPEN01",
@@ -307,17 +371,15 @@ def test_delta_sequential_gate_blocks_while_open(
         mode="live",
         bet_type="acca",
     )
-    legs = [
-        _clean("A1", "B1", "A1", 1.50, mid="m1"),
-        _clean("A2", "B2", "A2", 1.55, mid="m2"),
-    ]
-    guards = Guardrails(svc.effective_settings(), svc.ledger)
+    DeltaRecoveryStore(svc.ledger).mark_owned_ticket("open-1")
+    place_settings = _delta_place_settings(svc)
+    guards = Guardrails(place_settings, svc.ledger)
     driver = MagicMock()
     placed, pending, stakes, codes, status, reason = svc._live_rebuild_place_loop(
         driver=driver,
         guards=guards,
-        settings=svc.effective_settings(),
-        clean_legs=legs,
+        settings=place_settings,
+        clean_legs=_two_clean_legs(),
         balance_ngn=50_000.0,
         open_bet_keys=set(),
         booking_codes=[],
@@ -328,12 +390,48 @@ def test_delta_sequential_gate_blocks_while_open(
     driver.place_bet.assert_not_called()
 
 
-def test_delta_resumes_after_settlement(tmp_path: Path, tmp_settings: Settings) -> None:
-    settings = tmp_settings.model_copy(
-        update={"sqlite_path": tmp_path / "resume.db", "strategy_profile": "delta"}
+def test_delta_sequential_gate_ignores_stale_non_delta_open(
+    tmp_path: Path, tmp_settings: Settings
+) -> None:
+    """Pre-Delta / non-owned open rows must not permanently block Delta."""
+    svc = _delta_live_svc(tmp_path, tmp_settings, name="stale")
+    svc.ledger.record_open_ticket(
+        "stale-gamma",
+        booking_code="GAMMA1",
+        total_odds=3.2,
+        stake_ngn=500.0,
+        legs=[{"match_id": "19", "selection": "Z", "odds": 1.6}],
+        mode="live",
+        bet_type="acca",
     )
-    svc = DashboardService(settings)
-    svc.ledger.set_dashboard_setting("strategy_profile", "delta")
+    assert svc.ledger.has_open_tickets() is True
+    assert (
+        DeltaRecoveryStore(svc.ledger).has_open_owned_tickets(modes={"live"})
+        is False
+    )
+    place_settings = _delta_place_settings(svc)
+    guards = Guardrails(place_settings, svc.ledger)
+    driver = MagicMock()
+    _placed, _pending, _stakes, _codes, status, reason = svc._live_rebuild_place_loop(
+        driver=driver,
+        guards=guards,
+        settings=place_settings,
+        clean_legs=_two_clean_legs(),
+        balance_ngn=50_000.0,
+        open_bet_keys=set(),
+        booking_codes=[],
+    )
+    assert "sequential gate" not in reason.lower()
+    # Gate cleared; placement may still PASS for unrelated mock/driver reasons.
+    assert status in {"PASS", "QUALIFY"}
+
+
+@pytest.mark.parametrize("settle_result", ["win", "loss"])
+def test_delta_resumes_after_owned_settlement(
+    tmp_path: Path, tmp_settings: Settings, settle_result: str
+) -> None:
+    svc = _delta_live_svc(tmp_path, tmp_settings, name=f"resume-{settle_result}")
+    store = DeltaRecoveryStore(svc.ledger)
     svc.ledger.record_open_ticket(
         "open-2",
         booking_code="OPEN02",
@@ -343,9 +441,76 @@ def test_delta_resumes_after_settlement(tmp_path: Path, tmp_settings: Settings) 
         mode="live",
         bet_type="acca",
     )
+    store.mark_owned_ticket("open-2")
+    assert store.has_open_owned_tickets(modes={"live"}) is True
     assert svc.ledger.has_open_tickets() is True
-    svc.ledger.settle_ticket("open-2", "win")
+
+    place_settings = _delta_place_settings(svc)
+    guards = Guardrails(place_settings, svc.ledger)
+    driver = MagicMock()
+    _p, _pend, _st, _c, status, reason = svc._live_rebuild_place_loop(
+        driver=driver,
+        guards=guards,
+        settings=place_settings,
+        clean_legs=_two_clean_legs(),
+        balance_ngn=50_000.0,
+        open_bet_keys=set(),
+        booking_codes=[],
+    )
+    assert status == "PASS"
+    assert "sequential gate" in reason.lower()
+    driver.place_bet.assert_not_called()
+
+    svc.ledger.settle_ticket("open-2", settle_result)
+    assert store.has_open_owned_tickets(modes={"live"}) is False
     assert svc.ledger.has_open_tickets() is False
+
+    _p2, _pend2, _st2, _c2, status2, reason2 = svc._live_rebuild_place_loop(
+        driver=driver,
+        guards=guards,
+        settings=place_settings,
+        clean_legs=_two_clean_legs(),
+        balance_ngn=50_000.0,
+        open_bet_keys=set(),
+        booking_codes=[],
+    )
+    assert "sequential gate" not in reason2.lower()
+    assert status2 in {"PASS", "QUALIFY"}
+
+
+def test_delta_sequential_gate_not_reported_without_qualifying_two_fold(
+    tmp_path: Path, tmp_settings: Settings
+) -> None:
+    """0/1 clean legs keep the normal PASS reason even with a Delta-owned open."""
+    svc = _delta_live_svc(tmp_path, tmp_settings, name="nolegs")
+    svc.ledger.record_open_ticket(
+        "delta-open",
+        booking_code="DOPEN1",
+        total_odds=2.4,
+        stake_ngn=1700.0,
+        legs=[{"match_id": "9", "selection": "X", "odds": 1.5}],
+        mode="live",
+        bet_type="acca",
+    )
+    DeltaRecoveryStore(svc.ledger).mark_owned_ticket("delta-open")
+    place_settings = _delta_place_settings(svc)
+    guards = Guardrails(place_settings, svc.ledger)
+    driver = MagicMock()
+
+    for clean_legs in ([], [_clean("A1", "B1", "A1", 1.50, mid="m1")]):
+        _p, _pend, _st, _c, status, reason = svc._live_rebuild_place_loop(
+            driver=driver,
+            guards=guards,
+            settings=place_settings,
+            clean_legs=clean_legs,
+            balance_ngn=50_000.0,
+            open_bet_keys=set(),
+            booking_codes=[],
+        )
+        assert status == "PASS"
+        assert "sequential gate" not in reason.lower()
+        assert "no acca" in reason.lower() or "available legs" in reason.lower()
+    driver.place_bet.assert_not_called()
 
 
 def test_delta_bypasses_5r_kill_switch(tmp_settings: Settings, ledger: Ledger) -> None:

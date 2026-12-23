@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Fixed — Delta sequential gate scoped to owned open live tickets
+
+- Cause: `has_open_tickets()` treated every `status=open` ledger row as a
+  blocker, so stale pre-Delta Gamma/Beta/Alpha (or paper) tickets permanently
+  blocked Delta on `owner`. The gate also ran before 2-fold qualification, so
+  0/1 clean-leg scans showed the sequential-gate message instead of the real
+  clean-leg / no-acca PASS reason.
+- Gate now uses `DeltaRecoveryStore.has_open_owned_tickets(modes={"live"})` and
+  only fires after a qualifying Delta 2-fold is ready to place.
+- Tests: `tests/test_delta_strategy.py`.
+
 ### Added — Delta strategy profile (Model A · ₦2,500 · 2-folds only)
 
 - New per-customer `strategy_profile=delta` (display: Delta). Isolated from
@@ -10,8 +21,10 @@
   when opponent form is unverified; odds band / H2H / own same-day vetoes unchanged.
 - Places **2-fold accas only** (no singles), one ticket per scan cycle, combined
   odds `>= 2.00`.
-- Sequential gate: skips placement while any open/unsettled ledger ticket exists
-  (fail-closed on uncertain settlement).
+- Sequential gate: skips placement while a **Delta-owned** open/unsettled *live*
+  ledger ticket exists (fail-closed on uncertain settlement). Pre-Delta /
+  non-Delta open rows are ignored. The gate only fires after a qualifying
+  2-fold is ready to place — 0/1 clean-leg scans keep the normal PASS reason.
 - Model A full-loss-recovery staking (`raw = (L + k·base) / (odds−1)`, ceil to
   ₦100). Durable SQLite meta (`delta_recovery_step`, `delta_cycle_lost_ngn`,
   `delta_base_target_ngn`, owned/processed ticket ids) with idempotent settlement
