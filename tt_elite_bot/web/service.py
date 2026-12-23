@@ -2804,7 +2804,8 @@ class DashboardService:
         Rebuilds remaining accas after dropping conflicting acca legs.
 
         ``delta``: 2-fold accas only, one ticket per cycle, and sequential
-        gating (skip while any open/unsettled ledger ticket exists).
+        gating (skip while a Delta-owned open/unsettled *live* ticket exists —
+        only after a qualifying 2-fold is ready to place).
         """
         placed_out: list[AccaOut] = []
         pending: dict[str, AccaTicket] = {}
@@ -2824,17 +2825,6 @@ class DashboardService:
             )
             == "delta"
         )
-        if delta_mode and self.ledger.has_open_tickets():
-            last_reason = (
-                "Delta sequential gate: open/unsettled ticket still pending "
-                "(wait for Bet History settlement before next 2-fold)"
-            )
-            self.ledger.log_activity(
-                last_reason,
-                level="info",
-                category="place",
-            )
-            return placed_out, pending, stakes, booking_codes, "PASS", last_reason
 
         def _refresh_balance_for_place() -> Optional[float]:
             """
@@ -3147,6 +3137,29 @@ class DashboardService:
                         f"from {len(available)} available legs"
                     )
                 break
+            # Delta sequential gate: only after a qualifying 2-fold exists, and
+            # only for Delta-owned open *live* tickets (ignore pre-Delta /
+            # Gamma/Beta/Alpha / stale paper rows in ``tickets``).
+            if delta_mode and DeltaRecoveryStore(self.ledger).has_open_owned_tickets(
+                modes={"live"}
+            ):
+                last_reason = (
+                    "Delta sequential gate: open/unsettled ticket still pending "
+                    "(wait for Bet History settlement before next 2-fold)"
+                )
+                self.ledger.log_activity(
+                    last_reason,
+                    level="info",
+                    category="place",
+                )
+                return (
+                    placed_out,
+                    pending,
+                    stakes,
+                    booking_codes,
+                    "PASS",
+                    last_reason,
+                )
             ticket = tickets[0]
             life_block = self.assert_placement_lifecycle_allowed()
             if life_block:

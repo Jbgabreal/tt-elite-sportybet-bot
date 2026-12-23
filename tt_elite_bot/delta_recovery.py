@@ -199,9 +199,52 @@ class DeltaRecoveryStore:
             owned.append(tid)
             self._save_id_list(META_OWNED, owned)
 
+    def get_owned_ticket_ids(self) -> list[str]:
+        """Return Delta-owned ticket ids recorded in ``META_OWNED``."""
+        return self._id_list(META_OWNED)
+
     def is_owned_ticket(self, ticket_id: str) -> bool:
         tid = str(ticket_id or "").strip()
-        return bool(tid) and tid in self._id_list(META_OWNED)
+        return bool(tid) and tid in self.get_owned_ticket_ids()
+
+    def has_open_owned_tickets(
+        self,
+        *,
+        modes: Optional[set[str] | frozenset[str] | list[str] | tuple[str, ...]] = None,
+        limit: int = 500,
+    ) -> bool:
+        """
+        True when at least one Delta-owned ticket for this customer is still
+        ``status == "open"``.
+
+        When ``modes`` is set, only tickets whose ``mode`` is in that set
+        count (e.g. ``{"live"}`` for live sequential gating;
+        ``{"dry_run", "paper"}`` for dry-run / paper ownership checks).
+        Pre-Delta / non-Delta open rows are ignored because they are not in
+        ``META_OWNED``.
+        """
+        owned = set(self.get_owned_ticket_ids())
+        if not owned:
+            return False
+        mode_filter: Optional[set[str]] = None
+        if modes is not None:
+            mode_filter = {
+                str(m).strip().lower() for m in modes if str(m or "").strip()
+            }
+            if not mode_filter:
+                mode_filter = None
+        for row in self.ledger.list_tickets(limit=limit):
+            tid = str(row.get("ticket_id") or "").strip()
+            if not tid or tid not in owned:
+                continue
+            if str(row.get("status") or "").lower() != "open":
+                continue
+            if mode_filter is not None:
+                mode = str(row.get("mode") or "dry_run").strip().lower() or "dry_run"
+                if mode not in mode_filter:
+                    continue
+            return True
+        return False
 
     def is_processed(self, ticket_id: str) -> bool:
         tid = str(ticket_id or "").strip()
